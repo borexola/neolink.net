@@ -4,6 +4,12 @@ Release notes for Neolink.NET. Releasing works by tagging `vX.Y.Z`: the docker
 workflow bakes the tag into the app as its version (see "Versioning & releases"
 in docs/development.md). Paste the matching section below into the GitHub release.
 
+## 1.2.7
+
+### Fixed
+
+- **The camera picker on the wall stays inside the window.** Opened near an edge it now moves to fit, and a long camera list scrolls instead of running off the screen (#77).
+
 ## 1.2.6
 
 Chime silent time in Home Assistant (beta), one-press copy of a detection zone to every detection type, a Timeline that lists quickly after a restart, and a Test connection that waits for sleeping battery cameras.

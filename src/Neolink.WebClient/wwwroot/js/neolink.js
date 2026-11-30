@@ -2916,6 +2916,25 @@
         window.addEventListener('resize', () => document.querySelectorAll('.campanel').forEach(clampInto));
     })();
 
+    // The wall's camera picker opens at the pointer, so near an edge it would hang off the
+    // window. Fitted here on insertion: a round trip to the server would show it cut off first.
+    (function () {
+        const MARGIN = 8;
+        const fit = () => {
+            const menu = document.querySelector('.ctx-menu');
+            if (!menu) return;
+            // Layout sizes, not the bounding box: the opening animation scales the box.
+            const maxLeft = document.documentElement.clientWidth - menu.offsetWidth - MARGIN;
+            const maxTop = window.innerHeight - menu.offsetHeight - MARGIN;
+            const left = Math.max(MARGIN, Math.min(parseFloat(menu.style.left) || 0, maxLeft));
+            const top = Math.max(MARGIN, Math.min(parseFloat(menu.style.top) || 0, maxTop));
+            if (left + 'px' !== menu.style.left) menu.style.left = left + 'px';
+            if (top + 'px' !== menu.style.top) menu.style.top = top + 'px';
+        };
+        new MutationObserver(fit).observe(document.body, { childList: true, subtree: true });
+        window.addEventListener('resize', fit);
+    })();
+
     // PWA service worker (see sw.js, install support + offline screen, no
     // caching). Registered only when the app is served from the origin root:
     // under a base-path proxy (HA ingress) the prefix is a rotating per-session
