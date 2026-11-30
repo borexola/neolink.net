@@ -93,6 +93,8 @@ public sealed class SdFill
     private readonly RecordingSettings _settings;
     private readonly CancellationToken _shutdown;
     private readonly Dictionary<string, Cam> _cams = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Fills in flight by event id; the result says whether the copy arrived.</summary>
+    private readonly Dictionary<string, TaskCompletionSource<bool>> _pending = new();
 
     public SdFill(EventStore store, RecordingSettings settings, CancellationToken shutdown)
     {
@@ -115,7 +117,27 @@ public sealed class SdFill
         Cam? cam;
         lock (_cams) _cams.TryGetValue(rec.Camera, out cam);
         if (cam == null || !Enabled(rec.Camera)) return;
-        _ = Task.Run(() => RunAsync(cam, rec));
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_pending) _pending[rec.Id] = done;
+        _ = Task.Run(async () =>
+        {
+            try { await RunAsync(cam, rec).ConfigureAwait(false); }
+            finally
+            {
+                lock (_pending) _pending.Remove(rec.Id);
+                done.TrySetResult(rec.HasCameraClip);
+            }
+        });
+    }
+
+    /// <summary>Waits up to <paramref name="patience"/> for this event's camera copy; false when none is coming in time.</summary>
+    public async Task<bool> WaitAsync(EventRecord rec, TimeSpan patience)
+    {
+        TaskCompletionSource<bool>? done;
+        lock (_pending) _pending.TryGetValue(rec.Id, out done);
+        if (done == null) return rec.HasCameraClip;
+        var first = await Task.WhenAny(done.Task, Task.Delay(patience, _shutdown)).ConfigureAwait(false);
+        return first == done.Task && done.Task.Result;
     }
 
     private async Task RunAsync(Cam cam, EventRecord rec)

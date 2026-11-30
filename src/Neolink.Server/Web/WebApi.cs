@@ -302,6 +302,7 @@ public static class WebApi
         string? WebhookBodyMode = null, string? WebhookBodyTemplate = null,
         List<string>? WebhookHeaders = null, string? WebhookPreset = null,
         bool? WebhookServerAlerts = null, string? PublicUrl = null,
+        bool? WebhookEventAnimation = null,
         string? EventSnapshotMode = null,
         bool? OfflineAttachSnapshots = null, int? OfflineSnapshotCount = null,
         int? OfflineSnapshotLookbackMinutes = null);
@@ -1914,6 +1915,7 @@ public static class WebApi
                     webhookHeaders = s.WebhookHeaders,
                     webhookPreset = s.WebhookPreset,
                     webhookServerAlerts = s.WebhookServerAlerts,
+                    webhookEventAnimation = s.WebhookEventAnimation,
                     publicUrl = s.PublicUrl,
                     cameras = cameras.Select(c => c.Name).ToList(),
                 };
@@ -1983,6 +1985,7 @@ public static class WebApi
                         : req.WebhookHeaders.Take(20).Select(h => h.Length > 500 ? h[..500] : h).ToList(),
                     WebhookPreset = Cap(req.WebhookPreset ?? cur.WebhookPreset, 40),
                     WebhookServerAlerts = req.WebhookServerAlerts ?? cur.WebhookServerAlerts,
+                    WebhookEventAnimation = req.WebhookEventAnimation ?? cur.WebhookEventAnimation,
                     PublicUrl = Cap((req.PublicUrl ?? cur.PublicUrl).Trim(), 2000),
                 };
             }

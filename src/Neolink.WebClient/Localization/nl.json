@@ -1594,5 +1594,7 @@
  "This zone was copied here": "Deze zone is hierheen gekopieerd",
  "Zone saved for {0}. Not saved for {1}.": "Zone opgeslagen voor {0}. Niet opgeslagen voor {1}.",
  "Zone saved to the camera for {0}.": "Zone opgeslagen in de camera voor {0}.",
- "{0} uses a different grid, so the zone was fitted to it.": "{0} gebruikt een ander raster, dus de zone is daaraan aangepast."
+ "{0} uses a different grid, so the zone was fitted to it.": "{0} gebruikt een ander raster, dus de zone is daaraan aangepast.",
+ "Animated preview of the event (GIF)": "Bewegende voorvertoning van de gebeurtenis (GIF)",
+ "Sends the event as a short moving image, with the seconds before the detection included, so you see what happened and not only one moment of it. ntfy, Discord and the JSON preset carry it. With Send after at 0 it covers the whole event and, on cameras that fetch their own copy of each event, shows that copy; the notification then waits up to 90 seconds for it.": "Verstuurt de gebeurtenis als een kort bewegend beeld, inclusief de seconden vóór de detectie, zodat u ziet wat er gebeurde en niet slechts één moment. ntfy, Discord en de JSON-voorinstelling sturen het mee. Met 'Versturen na' op 0 omvat het de hele gebeurtenis en toont het, bij camera's die hun eigen kopie van elke gebeurtenis ophalen, die kopie; de melding wacht daar dan tot 90 seconden op."
 }

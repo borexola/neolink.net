@@ -38,6 +38,7 @@ internal static class WebhookSender
     {
         long bytes = 0;
         if (alert.Attachments != null) foreach (var a in alert.Attachments) bytes += a.Data.LongLength;
+        if (alert.Animation != null) bytes += alert.Animation.Data.LongLength;
         var total = TimeSpan.FromSeconds(15) + TimeSpan.FromSeconds(bytes * 4.0 / 3.0 / 32_000);
         return total > TimeSpan.FromMinutes(10) ? TimeSpan.FromMinutes(10) : total;
     }
@@ -81,7 +82,8 @@ internal static class WebhookSender
         var req = new HttpRequestMessage(method, s.WebhookUrl.Trim());
 
         var mode = s.WebhookBodyMode;
-        var first = alert.Attachments is { Count: > 0 } att ? att[0] : null;
+        // The moving image is the better single picture, so it is the one a snapshot body carries.
+        var first = alert.Animation ?? (alert.Attachments is { Count: > 0 } att ? att[0] : null);
         bool snapshotFallback = mode == "snapshot" && first == null;
         if (snapshotFallback) mode = "text";
 
@@ -114,6 +116,10 @@ internal static class WebhookSender
             if (name.Equals("Click", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("X-Click", StringComparison.OrdinalIgnoreCase)) hasClickLine = true;
             var v = HeaderValue(Render(value, alert, serverName, jsonEscape: false, link));
+            // ntfy shows an attachment by its name: a GIF sent as "snapshot.jpg" would not play.
+            if (mode == "snapshot" && alert.Animation != null
+                && (name.Equals("X-Filename", StringComparison.OrdinalIgnoreCase) || name.Equals("Filename", StringComparison.OrdinalIgnoreCase)))
+                v = HeaderValue(Path.ChangeExtension(v, ".gif"));
             if (!req.Headers.TryAddWithoutValidation(name, v))
             {
                 req.Content.Headers.Remove(name);
@@ -171,6 +177,8 @@ internal static class WebhookSender
             snapshots = alert.Attachments is { Count: > 0 } att
                 ? att.Select(a => Convert.ToBase64String(a.Data)).ToList()
                 : null,
+            animation = alert.Animation == null ? null : Convert.ToBase64String(alert.Animation.Data),
+            animationType = alert.Animation?.ContentType,
         };
         return new StringContent(JsonSerializer.Serialize(payload, JsonOpts), Encoding.UTF8, "application/json");
     }
@@ -182,6 +190,12 @@ internal static class WebhookSender
             Render(Template(s.WebhookBodyTemplate, DefaultMultipartTemplate), alert, serverName,
                 jsonEscape: true, Link(s, alert)),
             Encoding.UTF8, "application/json"), "payload_json");
+        if (alert.Animation is { } moving)
+        {
+            var part = new ByteArrayContent(moving.Data);
+            part.Headers.ContentType = new MediaTypeHeaderValue(moving.ContentType);
+            mp.Add(part, "file0", SmtpSender.HeaderSafeName(moving.Name));
+        }
         if (alert.Attachments != null)
             for (int i = 0; i < alert.Attachments.Count; i++)
             {

@@ -9422,6 +9422,277 @@ public static class SelfTest
             AssertEq(Notifications.SmtpSender.HeaderSafeName("\r\n"), "attachment");
         });
 
+        Test("webhook: an animated preview rides each body shape and leaves the snapshots alone", () =>
+        {
+            var ev = new Notifications.EventInfo("Driveway", new[] { "person" }, DateTime.UtcNow.AddSeconds(-30), 30, Ongoing: false);
+            var jpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 9, 9, 0xFF, 0xD9 };
+            var gif = "GIF89a-moving"u8.ToArray();
+            var plain = new Notifications.Alert("event:1", false, "subj", "Person: Driveway", "body text",
+                Attachments: new[] { new Notifications.EmailAttachment("Driveway-1.jpg", "image/jpeg", jpeg) },
+                Channels: Notifications.AlertChannels.Webhook, Event: ev);
+            var moving = plain with { Animation = new Notifications.EmailAttachment("Driveway-event.gif", "image/gif", gif) };
+            static string Body(HttpRequestMessage r) => r.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+
+            // ntfy shape: the moving image is the body, and its file name says so.
+            var s = new Notifications.NotificationSettings
+            {
+                WebhookUrl = "http://127.0.0.1:1/hook",
+                WebhookBodyMode = "snapshot",
+                WebhookHeaders = new() { "X-Title: {title}", "X-Filename: snapshot.jpg" },
+            };
+            using (var r = Notifications.WebhookSender.BuildRequest(s, "", moving, "selftest"))
+            {
+                AssertEq(r.Content!.Headers.ContentType!.MediaType, "image/gif");
+                AssertSeq(r.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult(), gif);
+                AssertEq(string.Join(",", r.Headers.GetValues("X-Filename")), "snapshot.gif");
+            }
+            using (var r = Notifications.WebhookSender.BuildRequest(s, "", plain, "selftest"))
+            {
+                AssertEq(r.Content!.Headers.ContentType!.MediaType, "image/jpeg");
+                AssertEq(string.Join(",", r.Headers.GetValues("X-Filename")), "snapshot.jpg");
+            }
+            // An event with no snapshot at all still sends its moving image.
+            using (var r = Notifications.WebhookSender.BuildRequest(s, "", moving with { Attachments = null }, "selftest"))
+                AssertEq(r.Content!.Headers.ContentType!.MediaType, "image/gif");
+
+            // Discord shape: one more file, ahead of the snapshots.
+            s.WebhookBodyMode = "multipart";
+            s.WebhookHeaders = new();
+            using (var r = Notifications.WebhookSender.BuildRequest(s, "", moving, "selftest"))
+            {
+                var body = Body(r);
+                int gifAt = body.IndexOf("Driveway-event.gif", StringComparison.Ordinal);
+                int jpgAt = body.IndexOf("Driveway-1.jpg", StringComparison.Ordinal);
+                Assert(gifAt > 0 && jpgAt > gifAt, "the moving image is the first file, the snapshot follows");
+            }
+
+            // JSON shape: two new fields; snapshots as they always were.
+            s.WebhookBodyMode = "json";
+            using (var r = Notifications.WebhookSender.BuildRequest(s, "", moving, "selftest"))
+            {
+                var root = System.Text.Json.JsonDocument.Parse(Body(r)).RootElement;
+                AssertEq(root.GetProperty("animation").GetString(), Convert.ToBase64String(gif));
+                AssertEq(root.GetProperty("animationType").GetString(), "image/gif");
+                AssertEq(root.GetProperty("snapshots").GetArrayLength(), 1);
+                AssertEq(root.GetProperty("snapshots")[0].GetString(), Convert.ToBase64String(jpeg));
+            }
+            using (var r = Notifications.WebhookSender.BuildRequest(s, "", plain, "selftest"))
+                Assert(!Body(r).Contains("\"animation"), "without a moving image the payload is what it was");
+
+            Assert(Notifications.WebhookSender.TimeoutFor(moving with { Animation = moving.Animation! with { Data = new byte[4_000_000] } })
+                   > Notifications.WebhookSender.TimeoutFor(plain) + TimeSpan.FromSeconds(60),
+                "the delivery budget counts the moving image");
+        });
+
+        Test("event animation: the filter spans the clip, and an oversized result is rebuilt smaller once", () =>
+        {
+            // 60 s into 40 frames at 8 fps is a 12x speed-up; a clip shorter than the animation is not slowed down.
+            Assert(Notifications.EventAnimation.ClipFilter(60, 40, 480).StartsWith("setpts=PTS/12,fps=8,scale=480:-2:", StringComparison.Ordinal),
+                Notifications.EventAnimation.ClipFilter(60, 40, 480));
+            Assert(Notifications.EventAnimation.ClipFilter(2, 40, 320).StartsWith("setpts=PTS/1,fps=8,scale=320:-2:", StringComparison.Ordinal),
+                Notifications.EventAnimation.ClipFilter(2, 40, 320));
+            Assert(Notifications.EventAnimation.StillsFilter(480).StartsWith("scale=480:-2:", StringComparison.Ordinal), "stills are only scaled");
+
+            static byte[] Gif(int size) { var b = new byte[size]; "GIF89a"u8.CopyTo(b); return b; }
+            var asked = new List<(int Frames, int Width)>();
+            var fits = Notifications.EventAnimation.FitAsync((f, w) => { asked.Add((f, w)); return Task.FromResult(Gif(900)); }, 1000)
+                .GetAwaiter().GetResult();
+            AssertEq(fits?.Length ?? 0, 900);
+            AssertEq(asked.Count, 1);
+            AssertEq(asked[0], (Notifications.EventAnimation.Frames, Notifications.EventAnimation.Width));
+
+            asked.Clear();
+            var second = Notifications.EventAnimation.FitAsync((f, w) => { asked.Add((f, w)); return Task.FromResult(Gif(w > 400 ? 5000 : 800)); }, 1000)
+                .GetAwaiter().GetResult();
+            AssertEq(second?.Length ?? 0, 800);
+            AssertEq(asked.Count, 2);
+            Assert(asked[1].Frames < asked[0].Frames && asked[1].Width < asked[0].Width, "the second pass is smaller both ways");
+
+            Assert(Notifications.EventAnimation.FitAsync((f, w) => Task.FromResult(Gif(5000)), 1000).GetAwaiter().GetResult() == null,
+                "still too large after the smaller pass: no moving image");
+            Assert(Notifications.EventAnimation.FitAsync((f, w) => Task.FromResult(new byte[10]), 1000).GetAwaiter().GetResult() == null,
+                "ffmpeg output that is not a GIF is not sent");
+        });
+
+        Test("event animation: a finished clip and tapped frames both become a GIF (needs ffmpeg)", () =>
+        {
+            if (Ffmpeg.ExePath is not { } ffmpeg)
+            {
+                Console.WriteLine("    (no ffmpeg, skipped)");
+                return;
+            }
+            var clip = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}.mp4");
+            try
+            {
+                // An ordinary MP4, index at the end: the shape of a finished clip and of a camera's own file.
+                var psi = new System.Diagnostics.ProcessStartInfo(ffmpeg) { RedirectStandardError = true, UseShellExecute = false };
+                foreach (var a in new[] { "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=640x360:rate=10:duration=12", "-pix_fmt", "yuv420p", "-g", "20", clip })
+                    psi.ArgumentList.Add(a);
+                using (var p = System.Diagnostics.Process.Start(psi)!)
+                {
+                    var err = p.StandardError.ReadToEnd();
+                    p.WaitForExit();
+                    if (p.ExitCode != 0 || !File.Exists(clip))
+                    {
+                        Console.WriteLine($"    (this ffmpeg cannot make the test clip, skipped: {err.Trim().Split('\n').LastOrDefault()})");
+                        return;
+                    }
+                }
+                static int FramesIn(byte[] gif)
+                {
+                    int n = 0;
+                    for (int i = 0; i + 3 < gif.Length; i++)
+                        if (gif[i] == 0x21 && gif[i + 1] == 0xF9 && gif[i + 2] == 0x04) n++;
+                    return n;
+                }
+                var fromClip = Notifications.EventAnimation.FromClipAsync(ffmpeg, clip, 12, 24, 320).GetAwaiter().GetResult();
+                Assert(Notifications.EventAnimation.IsGif(fromClip), "the clip came out as a GIF");
+                Assert(FramesIn(fromClip) is >= 20 and <= 40, $"about 24 frames across the clip, got {FramesIn(fromClip)}");
+
+                var stills = Notifications.EventEmailer.SampleClipAsync(ffmpeg, clip, 0, 12, 6).GetAwaiter().GetResult();
+                AssertEq(stills.Count, 6);
+                var fromStills = Notifications.EventAnimation.FromJpegsAsync(ffmpeg, stills, 320).GetAwaiter().GetResult();
+                Assert(Notifications.EventAnimation.IsGif(fromStills), "tapped frames came out as a GIF");
+                Assert(FramesIn(fromStills) >= 6, $"one GIF frame per still, got {FramesIn(fromStills)}");
+                Console.WriteLine($"    clip GIF {fromClip.Length / 1024} KB, stills GIF {fromStills.Length / 1024} KB");
+            }
+            finally
+            {
+                try { File.Delete(clip); } catch { }
+            }
+        });
+
+        Test("event webhook: a finished event arrives as a moving image, from the camera's copy when there is one (needs ffmpeg)", () =>
+        {
+            if (Ffmpeg.ExePath is not { } ffmpeg)
+            {
+                Console.WriteLine("    (no ffmpeg, skipped)");
+                return;
+            }
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            using var stop = new CancellationTokenSource();
+            try
+            {
+                bool Clip(string path, string size)
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo(ffmpeg) { RedirectStandardError = true, UseShellExecute = false };
+                    foreach (var a in new[] { "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        $"testsrc2=size={size}:rate=10:duration=8", "-pix_fmt", "yuv420p", "-g", "20", path })
+                        psi.ArgumentList.Add(a);
+                    using var p = System.Diagnostics.Process.Start(psi)!;
+                    p.StandardError.ReadToEnd();
+                    p.WaitForExit();
+                    return p.ExitCode == 0 && File.Exists(path);
+                }
+                var wide = Path.Combine(dir, "wide.mp4");   // 16:9, stands for Neolink's own preview
+                var tall = Path.Combine(dir, "tall.mp4");   // 4:3, stands for the camera's own copy
+                if (!Clip(wide, "640x360") || !Clip(tall, "640x480"))
+                {
+                    Console.WriteLine("    (this ffmpeg cannot make the test clips, skipped)");
+                    return;
+                }
+
+                // A bare HTTP endpoint: keeps each request's head and body, answers 200.
+                server.Start();
+                int port = ((System.Net.IPEndPoint)server.LocalEndpoint).Port;
+                var received = new System.Collections.Concurrent.BlockingCollection<(string Head, byte[] Body)>();
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (true)
+                        {
+                            using var client = await server.AcceptTcpClientAsync(stop.Token);
+                            var stream = client.GetStream();
+                            var all = new List<byte>();
+                            var chunk = new byte[65536];
+                            int headEnd = -1, length = 0;
+                            while (headEnd < 0 || all.Count < headEnd + 4 + length)
+                            {
+                                int n = await stream.ReadAsync(chunk, stop.Token);
+                                if (n <= 0) break;
+                                all.AddRange(chunk.AsSpan(0, n).ToArray());
+                                if (headEnd >= 0) continue;
+                                headEnd = Encoding.ASCII.GetString(all.ToArray()).IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                if (headEnd < 0) continue;
+                                var m = System.Text.RegularExpressions.Regex.Match(Encoding.ASCII.GetString(all.ToArray(), 0, headEnd),
+                                    @"Content-Length:\s*(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                                length = m.Success ? int.Parse(m.Groups[1].Value) : 0;
+                            }
+                            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), stop.Token);
+                            var bytes = all.ToArray();
+                            received.Add((Encoding.ASCII.GetString(bytes, 0, Math.Max(0, headEnd)), bytes[Math.Min(bytes.Length, headEnd + 4)..]));
+                        }
+                    }
+                    catch { /* stopped */ }
+                });
+
+                var store = new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir));
+                store.Save(new Notifications.NotificationSettings
+                {
+                    WebhookEnabled = true,
+                    WebhookUrl = $"http://127.0.0.1:{port}/hook",
+                    WebhookBodyMode = "snapshot",
+                    WebhookHeaders = new() { "X-Title: {title}", "X-Filename: snapshot.jpg" },
+                    WebhookEventAnimation = true,
+                    EventEmailDelaySeconds = 0,
+                    EventCooldownMinutes = 0,
+                }, null);
+                var notifier = new Notifications.Notifier(store, "selftest");
+                _ = Task.Run(() => notifier.RunAsync(stop.Token));
+                var recSettings = new Recording.RecordingSettings(dir);
+                recSettings.Update("Cam", events: null, continuous: null, eventTypes: null, setEventTypes: false, webhookEvents: true);
+                var events = new Recording.EventStore(Path.Combine(dir, "rec"));
+                var emailer = new Notifications.EventEmailer(store, notifier, recSettings, events);
+
+                Recording.EventRecord Finished(int secondsAgo)
+                {
+                    var rec = events.Create("Cam", DateTime.UtcNow.AddSeconds(-secondsAgo - 8), new[] { "person" });
+                    rec.EndUtc = DateTime.UtcNow.AddSeconds(-secondsAgo);
+                    rec.Ongoing = false;
+                    Directory.CreateDirectory(events.EventDir(rec));
+                    File.Copy(wide, Path.Combine(events.EventDir(rec), "preview.mp4"));
+                    rec.HasPreview = true;
+                    events.Save(rec);
+                    return rec;
+                }
+                static int GifHeight(byte[] gif) => gif[8] | gif[9] << 8;
+
+                // No camera copy: Neolink's own low-res twin of the clip is what moves.
+                emailer.OnEventClosed(Finished(1));
+                Assert(received.TryTake(out var own, TimeSpan.FromSeconds(60)), "the webhook must arrive");
+                Assert(Notifications.EventAnimation.IsGif(own.Body), "its body is the moving image");
+                Assert(own.Head.Contains("Content-Type: image/gif", StringComparison.OrdinalIgnoreCase), own.Head);
+                Assert(own.Head.Contains("X-Filename: snapshot.gif", StringComparison.OrdinalIgnoreCase), own.Head);
+                AssertEq(GifHeight(own.Body), 270);
+
+                // A camera copy that lands while the webhook waits is the one shown.
+                TimeSpan asked = default;
+                emailer.CameraCopy = (rec, patience) =>
+                {
+                    asked = patience;
+                    File.Copy(tall, Path.Combine(events.EventDir(rec), "camera.mp4"));
+                    rec.HasCameraClip = true;
+                    rec.CameraClipSeconds = 8;
+                    return Task.FromResult(true);
+                };
+                emailer.OnEventClosed(Finished(0));
+                Assert(received.TryTake(out var copy, TimeSpan.FromSeconds(60)), "the second webhook must arrive");
+                AssertEq(asked, Notifications.EventEmailer.CameraCopyPatience);
+                Assert(Notifications.EventAnimation.IsGif(copy.Body), "its body is the moving image");
+                AssertEq(GifHeight(copy.Body), 360);
+            }
+            finally
+            {
+                stop.Cancel();
+                try { server.Stop(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
         Test("webhook: placeholders, headers and body modes build the right request", () =>
         {
             var ev = new Notifications.EventInfo("Driveway", new[] { "person" },

@@ -35,3 +35,25 @@ the password, so this protects it against casual disk/backup exposure but **not*
 against someone who already has full read access to the server's files (they'd
 have both the key and the ciphertext). That trade-off is unavoidable for any
 self-hosted app that sends its own authenticated email.
+
+## Animated preview on event webhooks
+
+Detection events can go to a webhook as well as to email (ntfy, Discord, Gotify,
+Slack or your own endpoint), set up on the same page. A snapshot shows one
+moment, and for a person who walked past before the camera reported them, that
+moment is an empty scene. Switch on **Animated preview of the event (GIF)** in
+the webhook settings and the webhook carries the event as a short moving image
+instead: up to 40 frames, 480 pixels wide, with the seconds before the detection
+included. Off by default.
+
+- **What it shows** depends on *Send after*. With a delay, it covers the
+  pre-roll and the event so far. At 0 (send when the event ends) it covers the
+  whole event, and on a camera with **Fetch the camera's own copy of each event**
+  switched on it shows that copy, which starts before Neolink's own recording
+  did. The notification then waits up to 90 seconds for the copy to arrive.
+- **Which presets carry it:** ntfy (as the image), Discord (as the first file)
+  and JSON (as `animation`, base64, with `animationType`; `snapshots` is
+  unchanged). The Slack and Gotify presets send text only.
+- **Size:** a preview over 8 MB is rebuilt smaller, and left out if it is still
+  too large; the webhook then goes out with its snapshots as before. It needs
+  ffmpeg, which the Docker image includes.

@@ -2511,6 +2511,15 @@
                                     <button class="chip @(_notif.WebhookServerAlerts ? "" : "chip-off")"
                                             @onclick="() => _notif.WebhookServerAlerts = !_notif.WebhookServerAlerts">@(_notif.WebhookServerAlerts ? T["on"] : T["off"])</button>
                                 </div>
+                                <div class="control-row">
+                                    <span>@T["Animated preview of the event (GIF)"] <span class="new-tag">@T["NEW"]</span></span>
+                                    <button class="chip @(_notif.WebhookEventAnimation ? "" : "chip-off")"
+                                            @onclick="() => _notif.WebhookEventAnimation = !_notif.WebhookEventAnimation">@(_notif.WebhookEventAnimation ? T["on"] : T["off"])</button>
+                                </div>
+                                @if (_notif.WebhookEventAnimation)
+                                {
+                                    <div class="notice small">@T["Sends the event as a short moving image, with the seconds before the detection included, so you see what happened and not only one moment of it. ntfy, Discord and the JSON preset carry it. With Send after at 0 it covers the whole event and, on cameras that fetch their own copy of each event, shows that copy; the notification then waits up to 90 seconds for it."]</div>
+                                }
                                 <div class="control-row"><span>@T["Server address for links (optional)"]</span>
                                     <input class="notif-input" placeholder="https://cams.example.com"
                                            title="@T["This server as YOU reach it (it cannot see past Docker or a reverse proxy itself). When set, each event notification links back to its clip: ntfy opens it on tap, other targets get a {link} to tap or click."]"
@@ -3623,6 +3632,7 @@
         webhookHeaders = _notif.WebhookHeaders,
         webhookPreset = _notif.WebhookPreset,
         webhookServerAlerts = _notif.WebhookServerAlerts,
+        webhookEventAnimation = _notif.WebhookEventAnimation,
         publicUrl = _notif.PublicUrl,
     };
 

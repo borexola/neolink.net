@@ -107,6 +107,8 @@ public sealed class NotificationSettings
     public string WebhookPreset { get; set; } = "json";
     /// <summary>Send server alerts (storage, offline…) to the webhook too.</summary>
     public bool WebhookServerAlerts { get; set; } = true;
+    /// <summary>Event webhooks carry an animated GIF of the event's footage.</summary>
+    public bool WebhookEventAnimation { get; set; }
     /// <summary>The server's address as the USER reaches it (proxy, Docker and
     /// NAT hide it from the server itself). Optional; when set, webhook
     /// notifications carry a link that opens the event. "" = no links.</summary>
@@ -158,6 +160,7 @@ public sealed class NotificationSettings
         WebhookHeaders = new(WebhookHeaders),
         WebhookPreset = WebhookPreset,
         WebhookServerAlerts = WebhookServerAlerts,
+        WebhookEventAnimation = WebhookEventAnimation,
         PublicUrl = PublicUrl,
     };
 }

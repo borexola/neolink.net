@@ -741,10 +741,12 @@ foreach (var cam in config.Cameras)
                     span => HoldOne(camServices, span));
                 var emailer = eventEmailer;
                 var filler = sdFill;
+                emailer.CameraCopy ??= filler.WaitAsync;
                 recorder.OnEventClosed = rec =>
                 {
-                    emailer.OnEventClosed(rec);
+                    // The fill registers first: the notification may wait for the camera's copy.
                     filler.OnEventClosed(rec);
+                    emailer.OnEventClosed(rec);
                 };
                 recorderSink = recorder.OnMotion;
                 eventRecorder = recorder;

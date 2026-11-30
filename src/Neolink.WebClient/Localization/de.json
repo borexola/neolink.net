@@ -1594,5 +1594,7 @@
  "This zone was copied here": "Diese Zone wurde hierher kopiert",
  "Zone saved for {0}. Not saved for {1}.": "Zone gespeichert für {0}. Nicht gespeichert für {1}.",
  "Zone saved to the camera for {0}.": "Zone in der Kamera gespeichert für {0}.",
- "{0} uses a different grid, so the zone was fitted to it.": "{0} verwendet ein anderes Raster, daher wurde die Zone daran angepasst."
+ "{0} uses a different grid, so the zone was fitted to it.": "{0} verwendet ein anderes Raster, daher wurde die Zone daran angepasst.",
+ "Animated preview of the event (GIF)": "Animierte Vorschau des Ereignisses (GIF)",
+ "Sends the event as a short moving image, with the seconds before the detection included, so you see what happened and not only one moment of it. ntfy, Discord and the JSON preset carry it. With Send after at 0 it covers the whole event and, on cameras that fetch their own copy of each event, shows that copy; the notification then waits up to 90 seconds for it.": "Sendet das Ereignis als kurzes bewegtes Bild, einschließlich der Sekunden vor der Erkennung, damit Sie sehen, was passiert ist, und nicht nur einen Moment davon. ntfy, Discord und die JSON-Voreinstellung übertragen es. Steht „Senden nach“ auf 0, deckt es das gesamte Ereignis ab und zeigt bei Kameras, die ihre eigene Kopie jedes Ereignisses holen, diese Kopie; die Benachrichtigung wartet dann bis zu 90 Sekunden darauf."
 }

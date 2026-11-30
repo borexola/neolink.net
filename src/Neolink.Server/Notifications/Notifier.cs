@@ -20,10 +20,12 @@ public sealed record EventInfo(string Camera, IReadOnlyList<string> Labels,
 /// (e.g. "storage", "camera:Driveway"); <paramref name="Recovery"/> marks the
 /// paired "resolved" message. <paramref name="Brief"/> is the push-length text
 /// a webhook prefers over <paramref name="Body"/>: a phone notification wants
-/// "Person on Driveway at 14:32", not the email's story.</summary>
+/// "Person on Driveway at 14:32", not the email's story.
+/// <paramref name="Animation"/> is the event as a moving image, for webhooks only.</summary>
 public sealed record Alert(string Key, bool Recovery, string Subject, string Headline,
     string Body, string? Context = null, IReadOnlyList<EmailAttachment>? Attachments = null,
-    AlertChannels Channels = AlertChannels.All, EventInfo? Event = null, string? Brief = null);
+    AlertChannels Channels = AlertChannels.All, EventInfo? Event = null, string? Brief = null,
+    EmailAttachment? Animation = null);
 
 /// <summary>A file riding along with an email (event snapshots).</summary>
 public sealed record EmailAttachment(string Name, string ContentType, byte[] Data);

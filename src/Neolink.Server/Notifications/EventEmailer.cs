@@ -59,6 +59,12 @@ public sealed class EventEmailer
     /// suspends the cooldown. Null leaves every decision to the camera settings.</summary>
     public Func<EmergencySettings>? Emergency { get; set; }
 
+    /// <summary>Waits for the camera's own copy of an ended event (SD fill); false when none is coming in time.</summary>
+    public Func<EventRecord, TimeSpan, Task<bool>>? CameraCopy { get; set; }
+
+    /// <summary>How long a finished event's webhook waits for the camera's copy before it animates Neolink's own footage.</summary>
+    internal static readonly TimeSpan CameraCopyPatience = TimeSpan.FromSeconds(90);
+
     /// <summary>The camera's record-stream hub, for in-memory snapshot capture.</summary>
     public void RegisterHub(string camera, IStreamHub hub)
     {
@@ -207,13 +213,21 @@ public sealed class EventEmailer
         DateTime? trigger, AlertChannels channels)
     {
         int want = Math.Clamp(s.EventSnapshots, 1, 50);
+        bool animate = s.WebhookEventAnimation && channels.HasFlag(AlertChannels.Webhook);
+        // A finished event can show the camera's own recording, which starts before Neolink's did.
+        if (animate && !rec.Ongoing && CameraCopy is { } copy)
+            await copy(rec, CameraCopyPatience).ConfigureAwait(false);
         // Sampled once so the duration line, attachments and closing note agree.
         bool ongoing = rec.Ongoing;
         var end = ongoing ? DateTime.UtcNow : rec.EndUtc;
         double skip = trigger is { } t && t > rec.StartUtc ? (t - rec.StartUtc).TotalSeconds : 0;
         double span = Math.Max(1, (end - rec.StartUtc).TotalSeconds - skip);
-        var (attachments, why) = await SnapshotsAsync(rec, want, skip, span, s.EventSnapshotMode)
+        var (attachments, why, tapFrames) = await SnapshotsAsync(rec, want, skip, span, s.EventSnapshotMode)
             .ConfigureAwait(false);
+        var animation = animate
+            ? await AnimationAsync(rec, ongoing, Math.Max(1, (end - rec.StartUtc).TotalSeconds),
+                s.EventSnapshotMode, tapFrames).ConfigureAwait(false)
+            : null;
 
         var labels = rec.Labels.Count > 0 ? string.Join(" + ", rec.Labels) : "detection";
         var local = rec.StartUtc.ToLocalTime();
@@ -246,7 +260,61 @@ public sealed class EventEmailer
             Attachments: attachments.Count > 0 ? attachments : null,
             Channels: channels,
             Event: new EventInfo(rec.Camera, rec.Labels.ToArray(), rec.StartUtc, seconds, ongoing, rec.Id),
-            Brief: $"{Cap(labels)} on {rec.Camera} at {local:HH:mm}"));
+            Brief: $"{Cap(labels)} on {rec.Camera} at {local:HH:mm}",
+            Animation: animation));
+    }
+
+    /// <summary>The event as a GIF from the best footage there is: the camera's own copy, else Neolink's
+    /// clip with its pre-roll, else the frames tapped in memory. Null when none of it animates.</summary>
+    private async Task<EmailAttachment?> AnimationAsync(EventRecord rec, bool ongoing, double seconds,
+        string mode, List<byte[]>? tapFrames)
+    {
+        if (Media.Ffmpeg.ExePath is not { } ffmpeg)
+        {
+            Log.Info($"{rec.Camera}: the webhook goes without its animated preview: that needs ffmpeg, and none was found");
+            return null;
+        }
+        var dir = _events.EventDir(rec);
+        string? source = null;
+        var camera = Path.Combine(dir, "camera.mp4");
+        if (rec.HasCameraClip && File.Exists(camera))
+        {
+            source = camera;
+            seconds = rec.CameraClipSeconds ?? seconds;
+        }
+        // Memory capture promises never to open a clip that is still being written.
+        else if (!(ongoing && string.Equals(mode, "memory", StringComparison.OrdinalIgnoreCase)))
+        {
+            // The sub-stream twin decodes in a fraction of the time and is plenty for a GIF.
+            var preview = Path.Combine(dir, "preview.mp4");
+            var clip = Path.Combine(dir, "clip.mp4");
+            source = rec.HasPreview && File.Exists(preview) ? preview
+                : rec.HasClip && File.Exists(clip) ? clip : null;
+        }
+        try
+        {
+            byte[]? gif = null;
+            if (source != null)
+                gif = await EventAnimation.FitAsync((frames, width) =>
+                    EventAnimation.FromClipAsync(ffmpeg, source, seconds, frames, width)).ConfigureAwait(false);
+            else if (tapFrames is { Count: > 1 })
+                gif = await EventAnimation.FitAsync((frames, width) =>
+                    EventAnimation.FromJpegsAsync(ffmpeg, PickEvenly(tapFrames, frames), width)).ConfigureAwait(false);
+            if (gif == null)
+            {
+                Log.Info($"{rec.Camera}: the webhook goes without its animated preview: " +
+                         (source == null && tapFrames is not { Count: > 1 }
+                             ? "this event has no footage to animate"
+                             : $"it came out empty or above {EventAnimation.MaxBytes / (1024 * 1024)} MB"));
+                return null;
+            }
+            return new EmailAttachment($"{EventStore.SafeName(rec.Camera)}-event.gif", "image/gif", gif);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"{rec.Camera}: could not build the webhook's animated preview ({Log.Flatten(ex)}): sending without it");
+            return null;
+        }
     }
 
     private static string Cap(string s) =>
@@ -255,11 +323,12 @@ public sealed class EventEmailer
     /// <summary>Evenly spaced JPEG frames from the event's footage (the clip
     /// minus <paramref name="skipSeconds"/> of pre-roll); the thumbnail when
     /// the clip or ffmpeg is unavailable; empty only when both are.</summary>
-    private async Task<(List<EmailAttachment> Attachments, Shortfall Why)> SnapshotsAsync(
+    private async Task<(List<EmailAttachment> Attachments, Shortfall Why, List<byte[]>? TapFrames)> SnapshotsAsync(
         EventRecord rec, int want, double skipSeconds, double spanSeconds, string mode)
     {
         var dir = _events.EventDir(rec);
         var result = new List<EmailAttachment>();
+        List<byte[]>? tapFrames = null; // every frame the memory tap decoded, for the animated preview
         var safe = EventStore.SafeName(rec.Camera);
         var why = Shortfall.None;
         bool memory = string.Equals(mode, "memory", StringComparison.OrdinalIgnoreCase);
@@ -293,9 +362,9 @@ public sealed class EventEmailer
             {
                 try
                 {
-                    var frames = PickEvenly(
-                        await DecodeMemoryAsync(ff, tap, SelectForDecode(aus, MaxDecodedFrames))
-                            .ConfigureAwait(false), want);
+                    tapFrames = await DecodeMemoryAsync(ff, tap, SelectForDecode(aus, MaxDecodedFrames))
+                        .ConfigureAwait(false);
+                    var frames = PickEvenly(tapFrames, want);
                     for (int i = 0; i < frames.Count; i++)
                         result.Add(new EmailAttachment($"{safe}-{i + 1}.jpg", "image/jpeg", frames[i]));
                     if (frames.Count < want)
@@ -335,7 +404,7 @@ public sealed class EventEmailer
                          $"({Log.Flatten(ex)}): attaching the thumbnail instead");
             }
         }
-        if (result.Count > 0) return (result, why);
+        if (result.Count > 0) return (result, why, tapFrames);
 
         var thumb = Path.Combine(dir, "thumb.jpg");
         if (rec.HasThumb && File.Exists(thumb))
@@ -352,7 +421,7 @@ public sealed class EventEmailer
                 Log.Debug($"{rec.Camera}: event thumbnail unreadable for email: {Log.Flatten(ex)}");
             }
         }
-        return (result, why);
+        return (result, why, tapFrames);
     }
 
     /// <summary>Should a detection that started at <paramref name="detectionUtc"/>
@@ -384,7 +453,7 @@ public sealed class EventEmailer
             int want = Math.Clamp(s.OfflineSnapshotCount, 1, 10);
             double span = Math.Max(1, (rec.EndUtc - rec.StartUtc).TotalSeconds);
             // Always samples the clip: the live tap the event used is long gone.
-            var (shots, _) = await SnapshotsAsync(rec, want, 0, span, "clip").ConfigureAwait(false);
+            var (shots, _, _) = await SnapshotsAsync(rec, want, 0, span, "clip").ConfigureAwait(false);
             return shots;
         }
         catch (Exception ex)
@@ -481,7 +550,17 @@ public sealed class EventEmailer
             });
 
     private static async Task<List<byte[]>> RunDecodeAsync(string ffmpeg, string[] inputArgs,
-        string videoFilter, Func<Stream, CancellationToken, Task> feedSource)
+        string videoFilter, Func<Stream, CancellationToken, Task> feedSource) =>
+        Ai.AiPreroll.SplitJpegs(await RunFfmpegAsync(ffmpeg, inputArgs, new[]
+        {
+            "-vf", videoFilter,
+            "-frames:v", MaxDecodedFrames.ToString(),
+            "-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1",
+        }, feedSource).ConfigureAwait(false));
+
+    /// <summary>One bounded ffmpeg run, fed on stdin and read from stdout.</summary>
+    internal static async Task<byte[]> RunFfmpegAsync(string ffmpeg, string[] inputArgs,
+        string[] outputArgs, Func<Stream, CancellationToken, Task> feedSource)
     {
         var psi = new ProcessStartInfo(ffmpeg)
         {
@@ -497,12 +576,7 @@ public sealed class EventEmailer
             // can starve the camera pumps on a small box, and a starved session
             // is a dropped session, which cuts the very recording being sampled.
             "-threads", "2",
-        }.Concat(inputArgs).Concat(new[]
-        {
-            "-vf", videoFilter,
-            "-frames:v", MaxDecodedFrames.ToString(),
-            "-q:v", "4", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1",
-        })) psi.ArgumentList.Add(a);
+        }.Concat(inputArgs).Concat(outputArgs)) psi.ArgumentList.Add(a);
 
         using var p = Process.Start(psi)!;
         try { p.PriorityClass = ProcessPriorityClass.BelowNormal; }
@@ -547,7 +621,7 @@ public sealed class EventEmailer
                 .Select(l => l.Trim()).LastOrDefault(l => l.Length > 0);
             throw new IOException(err ?? $"ffmpeg exit code {p.ExitCode}");
         }
-        return Ai.AiPreroll.SplitJpegs(stdout.ToArray());
+        return stdout.ToArray();
     }
 
     /// <summary>Exactly <paramref name="want"/> items spread across the list

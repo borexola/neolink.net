@@ -6,6 +6,10 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ## 1.2.7
 
+### Added
+
+- **Animated preview on event webhooks.** Switch on *Animated preview of the event (GIF)* and ntfy, Discord and JSON webhooks carry the event as a short moving image that includes the seconds before the detection, from the camera's own copy when there is one (#76).
+
 ### Fixed
 
 - **The camera picker on the wall stays inside the window.** Opened near an edge it now moves to fit, and a long camera list scrolls instead of running off the screen (#77).
