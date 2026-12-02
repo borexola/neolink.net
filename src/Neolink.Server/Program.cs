@@ -1147,6 +1147,33 @@ if (aiDescriber != null && mqtt is { } aiBridge)
 if (mqtt is { } bridgeToRun)
     tasks.Add(Task.Run(() => bridgeToRun.RunAsync(shutdown.Token)));
 
+// Optional OIDC sign-in. The client secret comes from the ENVIRONMENT only —
+// never from config.json, an API response or this log — so it is read here and
+// nowhere else. Enabled-without-secret fails loudly instead of quietly closing
+// a door the operator asked to open (and --demo stays a shared showroom: no
+// identity-provider door into it).
+OidcOptions? oidcOptions = null;
+if (config.Ui.Oidc.Enabled)
+{
+    oidcOptions = new OidcOptions
+    {
+        Enabled = true,
+        Authority = config.Ui.Oidc.Authority ?? "",
+        ClientId = config.Ui.Oidc.ClientId ?? "",
+        DisplayName = config.Ui.Oidc.DisplayName ?? "",
+        Scopes = config.Ui.Oidc.Scopes.Count > 0 ? new List<string>(config.Ui.Oidc.Scopes) : new() { "openid", "profile", "email" },
+        AutoRedirect = config.Ui.Oidc.AutoRedirect,
+        ProvisionUsers = config.Ui.Oidc.ProvisionUsers,
+        AdminClaimName = config.Ui.Oidc.AdminClaim?.Name,
+        AdminClaimValues = config.Ui.Oidc.AdminClaim is { } ac ? new List<string>(ac.Values) : new List<string>(),
+        ClientSecret = Environment.GetEnvironmentVariable(OidcOptions.SecretEnvVar) ?? "",
+    };
+    var oidcProblem = OidcOptions.Validate(oidcOptions, demo: demoMode);
+    if (oidcProblem != null)
+        return Fail($"OIDC sign-in is misconfigured: {oidcProblem}");
+    Log.Info("OIDC sign-in enabled (authorization-code flow; accounts map by issuer + subject)");
+}
+
 // Web API (camera list + fMP4 live streams for browsers); guarded like the cameras.
 if (config.WebPort > 0)
 {
@@ -1215,6 +1242,8 @@ if (config.WebPort > 0)
         OnCameraChanged = mqtt == null ? null : mqtt.RepublishCameraAsync,
         CameraState = cameraState,
         Logins = cameraLogins,
+        Oidc = oidcOptions,
+        StateDir = stateDir,
     };
 
     tasks.Add(Task.Run(async () =>

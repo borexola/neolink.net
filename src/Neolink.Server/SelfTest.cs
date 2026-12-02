@@ -2,6 +2,8 @@
 // Licensed under the GNU Affero General Public License v3.0; see the LICENSE file
 // in the repository root.
 using System.Buffers.Binary;
+using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
 using Neolink.Bc;
@@ -12153,6 +12155,431 @@ public static class SelfTest
             }
         });
 
+        Test("oidc config: JSON + TOML parsing, off by default, clear validation failures", () =>
+        {
+            var tmp = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}.json");
+            var tmpToml = Path.ChangeExtension(tmp, ".toml");
+            try
+            {
+                // Off by default: without the section every door stays closed.
+                File.WriteAllText(tmp, """{ "cameras": [] }""");
+                Assert(!NeolinkConfig.Load(tmp).Ui.Oidc.Enabled, "OIDC is disabled when the section is absent");
+
+                // JSON dialect: nested "ui"."oidc"; the usual leniency (case-insensitive,
+                // snake/kebab) applies to its keys too.
+                File.WriteAllText(tmp, """
+                    { "cameras": [], "ui": { "oidc": {
+                        "enabled": true,
+                        "Authority": "https://auth.example.com/",
+                        "client-id": "neolink",
+                        "display_name": "Authelia",
+                        "scopes": ["openid", "email"],
+                        "auto-redirect": true,
+                        "provisionUsers": false,
+                        "admin_claim": { "name": "groups", "values": ["admins"] } } } }
+                    """);
+                var o = NeolinkConfig.Load(tmp).Ui.Oidc;
+                Assert(o.Enabled && o.AutoRedirect && !o.ProvisionUsers, "the switches parse");
+                AssertEq(o.Authority, "https://auth.example.com/");
+                AssertEq(o.ClientId, "neolink");
+                AssertEq(o.DisplayName, "Authelia");
+                AssertEq(string.Join(",", o.Scopes), "openid,email");
+                AssertEq(o.AdminClaim?.Name, "groups");
+                AssertEq(o.AdminClaim is null ? null : string.Join(",", o.AdminClaim.Values), "admins");
+
+                // TOML dialect (legacy): MiniToml reads flat tables only, so under [ui] the
+                // settings are oidc_* keys. A loopback http authority is the escape hatch for
+                // a local test provider and must parse fine.
+                File.WriteAllText(tmpToml, """
+                    [ui]
+                    oidc_enabled = true
+                    oidc_authority = "http://127.0.0.1:9443"
+                    oidc_client_id = "neolink"
+                    oidc_scopes = ["openid"]
+                    oidc_provision_users = true
+                    """);
+                var t = NeolinkConfig.Load(tmpToml).Ui.Oidc;
+                Assert(t.Enabled && t.ProvisionUsers, "the TOML switches parse");
+                AssertEq(t.Authority, "http://127.0.0.1:9443");
+                AssertEq(t.ClientId, "neolink");
+                AssertEq(string.Join(",", t.Scopes), "openid");
+
+                // Misconfigurations fail at load with a clear reason, never silently:
+                void ExpectFormat(string json, string needle)
+                {
+                    File.WriteAllText(tmp, json);
+                    bool rejected = false; string? msg = null;
+                    try { NeolinkConfig.Load(tmp); } catch (FormatException ex) { rejected = true; msg = ex.Message; }
+                    Assert(rejected && msg != null && msg.Contains(needle), $"a config missing {needle} is rejected ({msg})");
+                }
+                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true } } }""", "authority is required");
+                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "http://idp.example.com", "client_id": "x" } } }""", "must use https");
+                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "not a url" } } }""", "not a valid http(s) address");
+                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "https://idp.example.com" } } }""", "client_id is required");
+                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "https://idp.example.com", "client_id": "x", "scopes": ["profile"] } } }""", "openid");
+                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "https://idp.example.com", "client_id": "x", "admin_claim": { "name": "groups" } } } }""", "admin_claim.values must not be empty");
+
+                // The client secret is NOT in the file — it is the environment's. Missing or
+                // blank, startup fails with a message that names the variable and leaks nothing.
+                var opts = new Web.OidcOptions { Enabled = true, Authority = "http://127.0.0.1:9443", ClientId = "x" };
+                var noSecret = Web.OidcOptions.Validate(opts);
+                Assert(noSecret != null && noSecret.Contains(Web.OidcOptions.SecretEnvVar),
+                    "the missing-secret error names the environment variable");
+                Assert(Web.OidcOptions.Validate(new Web.OidcOptions
+                    { Enabled = true, Authority = "http://127.0.0.1:9443", ClientId = "x", ClientSecret = "   " }) != null,
+                    "a blank secret fails like a missing one");
+                Assert(Web.OidcOptions.Validate(new Web.OidcOptions { Enabled = false }) == null, "disabled needs nothing");
+                Assert(Web.OidcOptions.Validate(opts, demo: true) != null, "--demo refuses an OIDC door");
+            }
+            finally
+            {
+                try { File.Delete(tmp); } catch { }
+                try { File.Delete(tmpToml); } catch { }
+            }
+        });
+
+        Test("oidc handoff codes: single-use and short-lived", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var store = new Web.UserStore(dir);
+                var user = store.Add("alice", "correct horse battery", admin: true);
+                var hand = new Web.OidcHandoffStore(); // default 60 s life
+
+                var code = hand.Issue(user, store);
+                Assert(code.Length >= 40, "the code itself is unguessable (256 bits of randomness)");
+
+                var got = hand.Redeem(code);
+                Assert(got != null && got.Value.User == "alice" && got.Value.Admin, "a fresh code redeems for its user");
+                // The token it redeems into is an ordinary Neolink session token.
+                Assert(store.ValidateToken(got!.Value.Token) is { Name: "alice" },
+                    "the redeemed token validates against the store like a local-login token");
+
+                Assert(hand.Redeem(code) == null, "replay: the code was already spent");
+                AssertEq(hand.Redeem("never-issued"), null);
+                AssertEq(hand.Redeem(null), null);
+
+                // An unspent code dies with its life.
+                var quick = new Web.OidcHandoffStore(TimeSpan.FromMilliseconds(150));
+                var dead = quick.Issue(user, store);
+                Thread.Sleep(250);
+                Assert(quick.Redeem(dead) == null, "an expired code is worthless even if it was never spent");
+            }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        });
+
+        Test("oidc identities: issuer+subject mapping, provisioning rules, no accidental admin", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                const string iss = "https://idp.example.com";
+                var store = new Web.UserStore(dir);
+
+                // Nothing local yet, and no admin claim: the first OIDC sign-in must NOT create
+                // an account — the local first-run door has to stay reachable.
+                Assert(store.LinkOidc(iss, "sub-1", "alice", provision: true, grantAdmin: false) == null,
+                    "with no local admin yet, provisioning refuses (no accidental admin)");
+
+                store.Add("admin", "correct horse battery", admin: true);
+
+                // An unknown identity with an admin present -> a new NON-admin account…
+                var alice = store.LinkOidc(iss, "sub-1", "Alice Example", provision: true, grantAdmin: false);
+                Assert(alice is { Admin: false, Name: "AliceExample" },
+                    "the provisioned account is not an administrator (and the name is sanitized)");
+                Assert(alice!.Hash.Length == 0, "…and it carries no local password");
+                Assert(store.Verify("AliceExample", "anything") == null, "so a password login against it is impossible");
+
+                // …and every later sign-in of the same identity resolves to THAT account.
+                Assert(ReferenceEquals(store.FindByIdentity(iss, "sub-1"), alice),
+                    "issuer+subject maps back to the linked account");
+                Assert(ReferenceEquals(store.LinkOidc(iss, "sub-1", "A Different Name", provision: true, grantAdmin: false), alice),
+                    "a re-sign-in is a lookup, not a new account (later name claims never win)");
+
+                // A different subject is a different person; the pair compares EXACTLY.
+                var bob = store.LinkOidc(iss, "sub-2", null, provision: true, grantAdmin: false);
+                Assert(bob is { Admin: false } && bob.Name.StartsWith("user-"),
+                    "a useless name claim becomes a stable fingerprint username");
+                Assert(store.FindByIdentity("https://IDP.example.com", "sub-1") == null, "the issuer compares case-exactly");
+                Assert(store.FindByIdentity(iss, "SUB-1") == null, "and so does the subject");
+
+                // A colliding preferred name keeps both accounts intact: the claim sanitizes to
+                // "aliceexample", which collides with "AliceExample" case-insensitively, so it
+                // gets a stable fingerprint suffix instead of taking the other account's name.
+                var clash = store.LinkOidc(iss, "sub-3", "alice example", provision: true, grantAdmin: false);
+                Assert(clash != null && !ReferenceEquals(clash, alice),
+                    "a collision keeps both accounts intact");
+                Assert(clash!.Name.StartsWith("aliceexample-", StringComparison.OrdinalIgnoreCase),
+                    "…and the collision gets a disambiguating suffix");
+
+                // Provisioning off (the default): only admin-linked identities may sign in.
+                Assert(store.LinkOidc(iss, "sub-4", "carol", provision: false, grantAdmin: false) == null,
+                    "provisioning off refuses unknown identities");
+
+                // Claim-based admin is an explicit opt-in and it does exactly what it says.
+                Assert(store.LinkOidc(iss, "sub-5", "boss", provision: true, grantAdmin: true) is { Admin: true },
+                    "the configured claim may grant admin");
+
+                // Admin link/unlink on EXISTING accounts (what the API endpoints wrap).
+                var dave = store.Add("dave", "another pass 42", admin: false);
+                Assert(store.SetIdentity("dave", iss, "sub-6"), "an admin can attach an identity to an existing account");
+                Assert(ReferenceEquals(store.FindByIdentity(iss, "sub-6"), dave),
+                    "and that identity now signs in as that account");
+                try { store.SetIdentity("admin", iss, "sub-6"); Assert(false, "two accounts may never share one identity"); }
+                catch (ArgumentException) { }
+                try { store.UnlinkIdentity("AliceExample"); Assert(false, "unlinking the only door of a passwordless account is refused"); }
+                catch (ArgumentException) { }
+                Assert(store.UnlinkIdentity("dave"), "…but dave has a local password, so his link comes off cleanly");
+                AssertEq(store.FindByIdentity(iss, "sub-6"), null);
+
+                // Garbage in the identity fields is refused before it touches the store.
+                try { store.LinkOidc("", "sub", null, provision: true, grantAdmin: false); Assert(false, "an empty issuer is refused"); }
+                catch (ArgumentException) { }
+            }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        });
+
+        Test("oidc sign-in: full authorization-code round trip against a local stub provider", () =>
+        {
+            // The real middleware, the real HTTP API and a stub identity provider on loopback.
+            // The browser half is simulated by a cookie-keeping client that walks the redirects
+            // by hand (no auto-redirect, so every hop is asserted). Nothing about the protocol is
+            // faked: discovery, JWKS, state/correlation, nonce, PKCE and the RS256 signature are
+            // all checked by the framework against this stub's output.
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var idp = new StubIdp();
+            var cts = new CancellationTokenSource();
+            Task? serverA = null, serverB = null;
+
+            // One round trip: /oidc/start -> provider -> /signin-oidc -> the page URL.
+            // Returns whatever query landed on the page ("oidc=CODE" or "oidc_error=…").
+            System.Collections.Specialized.NameValueCollection OidcFlow(OidcBrowser br, int port)
+            {
+                using var start = br.GetAsync("/oidc/start").GetAwaiter().GetResult();
+                AssertEq((int)start.StatusCode, 302);
+                var authorizeUrl = start.Headers.Location!.ToString();
+                Assert(authorizeUrl.StartsWith(idp.Issuer + "/authorize"), "the browser goes to the provider's authorize endpoint");
+                var q = System.Web.HttpUtility.ParseQueryString(new Uri(authorizeUrl).Query);
+                AssertEq(q["client_id"], StubIdp.ClientId);
+                Assert(q["response_type"] == "code", "authorization-code flow, and nothing else");
+                AssertEq(q["redirect_uri"], $"http://127.0.0.1:{port}/signin-oidc");
+                Assert(!string.IsNullOrEmpty(q["state"]), "a state parameter is present");
+                Assert(!string.IsNullOrEmpty(q["nonce"]), "a nonce is present");
+                Assert(!string.IsNullOrEmpty(q["code_challenge"]) && q["code_challenge_method"] == "S256",
+                    "PKCE protects the code exchange");
+
+                // The provider "consents" at once and bounces the browser back to the callback.
+                var bounced = br.GetAsync(authorizeUrl).GetAwaiter().GetResult();
+                try
+                {
+                    AssertEq((int)bounced.StatusCode, 302);
+                    var cb = bounced.Headers.Location!.ToString();
+                    // The correlation + nonce cookies from /oidc/start ride along — that is what
+                    // binds this callback to its challenge.
+                    using var cbRes = br.GetAsync(cb).GetAwaiter().GetResult();
+                    AssertEq((int)cbRes.StatusCode, 302);
+                    return LandingQuery(cbRes);
+                }
+                finally { bounced.Dispose(); }
+            }
+
+            // A redirect Location may be a relative URI ("?oidc=CODE" — the server's own
+            // context), and Uri.Query only accepts absolute URIs.
+            static System.Collections.Specialized.NameValueCollection LandingQuery(HttpResponseMessage r)
+            {
+                var raw = r.Headers.Location!.OriginalString;
+                return System.Web.HttpUtility.ParseQueryString(raw.Contains('?') ? raw[(raw.IndexOf('?') + 1)..] : "");
+            }
+
+            // Kestrel readiness: /api/auth/status is outside the gate, so ANY answer means
+            // the pipeline is up (an auth-enabled server would 401 most other probes).
+            void WaitReady(HttpClient http, Task server)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult(); // surface a startup crash
+                    try { using var _ = http.GetAsync("/api/auth/status").GetAwaiter().GetResult(); return; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+            }
+
+            try
+            {
+                // ---- server A: provisioning ON ---------------------------------------------
+                var dirA = Path.Combine(dir, "a"); Directory.CreateDirectory(dirA);
+                var storeA = new Web.UserStore(dirA);
+                storeA.Add("admin", "correct horse battery", admin: true);
+                int portA = FreeTcpPort();
+                serverA = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = portA, WebUi = false,
+                    Cameras = new[] { new Web.WebCameraInfo("oidccam",
+                        new List<Web.WebStreamInfo> { new("mainStream", "/oidccam/mainStream", new Streaming.StreamHub("oidccam")) },
+                        new StubCameraControl("oidccam"), PermittedUsers: null) },
+                    Users = new Dictionary<string, string>(), RtspPort = 8654,
+                    UserStore = storeA, Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dirA, "config.json"), RestartRequested = () => { },
+                    StateDir = dirA,
+                    Oidc = new Web.OidcOptions
+                    {
+                        Enabled = true, Authority = idp.Issuer, ClientId = StubIdp.ClientId,
+                        DisplayName = "Stub IdP", ProvisionUsers = true,
+                        ClientSecret = StubIdp.Secret, // what the environment variable would hold
+                    },
+                }, cts.Token);
+
+                using (var brA = new OidcBrowser($"http://127.0.0.1:{portA}"))
+                {
+                    WaitReady(brA.Http, serverA!);
+
+                    // status reports the door: availability only — no authority, client id or error
+                    // detail that helps anyone reach the provider faster than a normal visitor.
+                    var st = GetJson(brA.Http, "/api/auth/status");
+                    Assert(st.GetProperty("oidcEnabled").GetBoolean(), "status says OIDC is available");
+                    AssertEq(st.GetProperty("oidcDisplayName").GetString(), "Stub IdP");
+                    Assert(!st.GetProperty("oidcAutoRedirect").GetBoolean(), "auto-redirect stays off (the default)");
+
+                    // The API itself still answers 401 — it never redirects a data call to the IdP.
+                    AssertEq((int)brA.Http.GetAsync("/api/cameras").Result.StatusCode, 401);
+
+                    // Flow 1: an unknown identity with provisioning ON -> a new NON-admin account.
+                    idp.Sub = "alice-123";
+                    idp.PreferredUsername = "Alice Example";
+                    var q1 = OidcFlow(brA, portA);
+                    AssertEq<string?>(q1["oidc_error"], null);
+                    var code1 = q1["oidc"]!;
+                    var ex1 = PostJson(brA.Http, "/api/auth/oidc/exchange", $$"""{"code":"{{code1}}"}""");
+                    AssertEq(ex1.GetProperty("user").GetString(), "AliceExample");
+                    Assert(!ex1.GetProperty("admin").GetBoolean(), "a provisioned account is not an administrator");
+                    var tok1 = ex1.GetProperty("token").GetString()!;
+
+                    // The token it redeems into is an ordinary Neolink session token: the existing
+                    // middleware accepts it for the API exactly as a local login would.
+                    AssertEq(GetJson(brA.Http, $"/api/cameras?token={Uri.EscapeDataString(tok1)}").GetArrayLength(), 1);
+
+                    // The handoff code was single-use: a replay (or a stranger's code) signs nobody in.
+                    AssertEq((int)PostRaw(brA.Http, "/api/auth/oidc/exchange", $$"""{"code":"{{code1}}"}""").StatusCode, 401);
+                    AssertEq((int)PostRaw(brA.Http, "/api/auth/oidc/exchange", """{"code":"never-issued"}""").StatusCode, 401);
+
+                    // The environment-only secret reached the provider's token endpoint…
+                    Assert(idp.ReceivedSecret == StubIdp.Secret, "the client secret reaches the token endpoint");
+                    // …and PKCE's verifier arrived with the code exchange.
+                    Assert(!string.IsNullOrEmpty(idp.TokenCodeVerifier), "a code_verifier rides the token request");
+
+                    // Flow 2: a second identity with no usable name -> a stable fingerprint username.
+                    idp.Sub = "bob-456";
+                    idp.PreferredUsername = "";
+                    var q2 = OidcFlow(brA, portA);
+                    var ex2 = PostJson(brA.Http, "/api/auth/oidc/exchange", $$"""{"code":"{{q2["oidc"]}}"}""");
+                    Assert(ex2.GetProperty("user").GetString()!.StartsWith("user-"),
+                        "a useless claim becomes a stable fingerprint name");
+
+                    // Flow 3: a provider that lies about the nonce is refused — the callback lands
+                    // on the non-sensitive error page, and no handoff code exists.
+                    idp.NonceBehavior = StubIdp.NonceMode.Wrong;
+                    var q3 = OidcFlow(brA, portA);
+                    AssertEq(q3["oidc_error"], "failed");
+                    Assert(q3["oidc"] == null, "a refused sign-in mints no code");
+
+                    // Flow 4: a callback whose state does not match the challenge (correlation) is
+                    // refused too: same generic page, still no code.
+                    idp.NonceBehavior = StubIdp.NonceMode.Echo;
+                    using var start4 = brA.GetAsync("/oidc/start").GetAwaiter().GetResult();
+                    AssertEq((int)start4.StatusCode, 302);
+                    var tampered = brA
+                        .GetAsync($"http://127.0.0.1:{portA}/signin-oidc?code=stub-code&state=TAMPERED")
+                        .GetAwaiter().GetResult();
+                    try
+                    {
+                        AssertEq((int)tampered.StatusCode, 302);
+                        var back4 = LandingQuery(tampered);
+                        Assert(back4["oidc_error"] == "failed",
+                            $"the mismatched state ends on the error page: {back4}");
+                        Assert(back4["oidc"] == null, "…and it mints no code");
+                    }
+                    finally { tampered.Dispose(); }
+                }
+
+                // ---- server B: provisioning OFF (the default) ------------------------------
+                var dirB = Path.Combine(dir, "b"); Directory.CreateDirectory(dirB);
+                var storeB = new Web.UserStore(dirB);
+                storeB.Add("admin", "correct horse battery", admin: true);
+                int portB = FreeTcpPort();
+                serverB = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = portB, WebUi = false,
+                    Cameras = new[] { new Web.WebCameraInfo("oidccam",
+                        new List<Web.WebStreamInfo> { new("mainStream", "/oidccam/mainStream", new Streaming.StreamHub("oidccam")) },
+                        new StubCameraControl("oidccam"), PermittedUsers: null) },
+                    Users = new Dictionary<string, string>(), RtspPort = 8654,
+                    UserStore = storeB, Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dirB, "config.json"), RestartRequested = () => { },
+                    StateDir = dirB,
+                    Oidc = new Web.OidcOptions
+                    {
+                        Enabled = true, Authority = idp.Issuer, ClientId = StubIdp.ClientId,
+                        ClientSecret = StubIdp.Secret, // ProvisionUsers stays false (the default)
+                    },
+                }, cts.Token);
+
+                using (var brB = new OidcBrowser($"http://127.0.0.1:{portB}"))
+                {
+                    WaitReady(brB.Http, serverB!);
+
+                    // An identity nobody has linked is refused with a clear, non-sensitive page error…
+                    idp.Sub = "stranger-9";
+                    var q5 = OidcFlow(brB, portB);
+                    AssertEq(q5["oidc_error"], "unknown");
+
+                    // …until an admin links it to an existing account. Local password login works
+                    // with OIDC on too: the provider is a second door, not a replacement.
+                    var login = PostJson(brB.Http, "/api/auth/login", """{"username":"admin","password":"correct horse battery"}""");
+                    var tokB = login.GetProperty("token").GetString()!;
+                    var putRes = brB.Http.Send(new HttpRequestMessage(HttpMethod.Put,
+                        $"/api/users/admin/identity?token={Uri.EscapeDataString(tokB)}")
+                    {
+                        Content = new StringContent($$"""{"issuer":"{{idp.Issuer}}","subject":"stranger-9"}""",
+                            Encoding.UTF8, "application/json"),
+                    });
+                    AssertEq((int)putRes.StatusCode, 200);
+                    putRes.Dispose();
+
+                    // …and the same identity now signs in as that account, with its own rights.
+                    var q6 = OidcFlow(brB, portB);
+                    AssertEq<string?>(q6["oidc_error"], null);
+                    var ex6 = PostJson(brB.Http, "/api/auth/oidc/exchange", $$"""{"code":"{{q6["oidc"]}}"}""");
+                    AssertEq(ex6.GetProperty("user").GetString(), "admin");
+                    Assert(ex6.GetProperty("admin").GetBoolean(), "the linked account's own rights apply");
+
+                    // …and a NON-admin may never touch the identity links.
+                    PostJson(brB.Http, $"/api/users?token={Uri.EscapeDataString(tokB)}",
+                        """{"username":"carol","password":"correct horse battery"}""");
+                    var carol = PostJson(brB.Http, "/api/auth/login", """{"username":"carol","password":"correct horse battery"}""");
+                    var tokC = carol.GetProperty("token").GetString()!;
+                    var denied = brB.Http.Send(new HttpRequestMessage(HttpMethod.Put,
+                        $"/api/users/carol/identity?token={Uri.EscapeDataString(tokC)}")
+                    {
+                        Content = new StringContent("""{"issuer":"http://x","subject":"y"}""",
+                            Encoding.UTF8, "application/json"),
+                    });
+                    AssertEq((int)denied.StatusCode, 403);
+                    denied.Dispose();
+                }
+            }
+            finally
+            {
+                cts.Cancel();
+                try { serverA?.Wait(TimeSpan.FromSeconds(15)); } catch { }
+                try { serverB?.Wait(TimeSpan.FromSeconds(15)); } catch { }
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
         if (rustRepoPath != null)
         {
             var bcSamples = Path.Combine(rustRepoPath, "crates", "core", "src", "bc", "samples");
@@ -13192,6 +13619,203 @@ public static class SelfTest
             LastIrBrightness = irBrightness;
             return Task.CompletedTask;
         }
+    }
+
+    /// <summary>A just-enough identity provider for the OIDC self-test: discovery, JWKS,
+    /// instant consent at /authorize and a token endpoint that signs real RS256 id_tokens.
+    /// The one thing it must not fake is the signature — every other check (issuer, audience,
+    /// nonce, state/correlation, PKCE) runs in the real middleware against this output.</summary>
+    private sealed class StubIdp : IDisposable
+    {
+        public const string ClientId = "neolink-stub";
+        public const string Secret = "stub-client-secret";
+
+        public enum NonceMode { Echo, Wrong }
+
+        private readonly HttpListener _listener;
+        private readonly RSA _rsa = RSA.Create(2048);
+
+        public string Issuer { get; }
+        public int Port { get; }
+
+        // What the next token request hands out.
+        public string Sub = "default-sub";
+        public string PreferredUsername = "";   // empty = omit the claim entirely
+        public NonceMode NonceBehavior = NonceMode.Echo;
+
+        // What the middleware sent us (the test asserts on these).
+        public string? AuthorizeNonce, AuthorizeCodeChallenge, TokenCodeVerifier, ReceivedSecret;
+
+        public StubIdp()
+        {
+            Port = FreeTcpPort();
+            Issuer = $"http://127.0.0.1:{Port}";
+            _listener = new HttpListener();
+            _listener.Prefixes.Add($"http://127.0.0.1:{Port}/");
+            _listener.Start();
+            _ = Task.Run(LoopAsync);
+        }
+
+        private async Task LoopAsync()
+        {
+            while (_listener.IsListening)
+            {
+                HttpListenerContext ctx;
+                try { ctx = await _listener.GetContextAsync(); }
+                catch (ObjectDisposedException) { return; }
+                catch (HttpListenerException) { return; }
+                _ = Task.Run(() => Handle(ctx));
+            }
+        }
+
+        private static string B64Url(byte[] b) =>
+            Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+        private void Handle(HttpListenerContext ctx)
+        {
+            var req = ctx.Request;
+            var res = ctx.Response;
+            try
+            {
+                var path = req.Url!.AbsolutePath;
+                if (req.HttpMethod == "GET" && path == "/.well-known/openid-configuration")
+                {
+                    SendJson(res, 200, $$"""{"issuer":"{{Issuer}}","authorization_endpoint":"{{Issuer}}/authorize","token_endpoint":"{{Issuer}}/token","jwks_uri":"{{Issuer}}/jwks","response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"]}""");
+                    return;
+                }
+                if (req.HttpMethod == "GET" && path == "/jwks")
+                {
+                    var p = _rsa.ExportParameters(false);
+                    SendJson(res, 200, $$"""{"keys":[{"kty":"RSA","kid":"stub-1","use":"sig","alg":"RS256","n":"{{B64Url(p.Modulus!)}}","e":"{{B64Url(p.Exponent!)}}"}]}""");
+                    return;
+                }
+                if (req.HttpMethod == "GET" && path == "/authorize")
+                {
+                    var q = System.Web.HttpUtility.ParseQueryString(req.Url.Query);
+                    AuthorizeNonce = q["nonce"];
+                    AuthorizeCodeChallenge = q["code_challenge"];
+                    res.StatusCode = 302; // instant consent: the code round trip starts here
+                    res.RedirectLocation = $"{q["redirect_uri"]}?code=stub-code&state={q["state"]}";
+                    res.Close();
+                    return;
+                }
+                if (req.HttpMethod == "POST" && path == "/token")
+                {
+                    string body;
+                    using (var reader = new StreamReader(req.InputStream)) body = reader.ReadToEnd();
+                    var form = System.Web.HttpUtility.ParseQueryString(body);
+                    TokenCodeVerifier = form["code_verifier"];
+                    // Client authentication arrives as HTTP Basic or in the form body; accept both.
+                    ReceivedSecret = null;
+                    var auth = req.Headers["Authorization"];
+                    if (auth != null && auth.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(auth["Basic ".Length..]));
+                        var colon = decoded.IndexOf(':');
+                        if (colon > 0) ReceivedSecret = decoded[(colon + 1)..];
+                    }
+                    ReceivedSecret ??= form["client_secret"];
+
+                    string? nonce = NonceBehavior == NonceMode.Echo ? AuthorizeNonce : "a-different-nonce";
+                    var now = DateTimeOffset.UtcNow;
+                    var claims = $"{{\"iss\":\"{Issuer}\",\"aud\":\"{ClientId}\",\"sub\":\"{Sub}\"";
+                    if (PreferredUsername.Length > 0) claims += $",\"preferred_username\":\"{PreferredUsername}\"";
+                    claims += $",\"nonce\":\"{nonce}\",\"iat\":{now.ToUnixTimeSeconds()},\"exp\":{now.AddHours(1).ToUnixTimeSeconds()}}}";
+                    var header = B64Url(Encoding.UTF8.GetBytes("""{"alg":"RS256","typ":"JWT","kid":"stub-1"}"""));
+                    var payload = B64Url(Encoding.UTF8.GetBytes(claims));
+                    var sig = B64Url(_rsa.SignData(Encoding.UTF8.GetBytes($"{header}.{payload}"),
+                        HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+                    SendJson(res, 200,
+                        $"{{\"access_token\":\"stub-access\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"{header}.{payload}.{sig}\"}}");
+                    return;
+                }
+                res.StatusCode = 404;
+                res.Close();
+            }
+            catch { try { res.Abort(); } catch { } }
+        }
+
+        private static void SendJson(HttpListenerResponse res, int status, string json)
+        {
+            var bytes = Encoding.UTF8.GetBytes(json);
+            res.StatusCode = status;
+            res.ContentType = "application/json";
+            res.ContentLength64 = bytes.Length;
+            res.OutputStream.Write(bytes, 0, bytes.Length);
+            res.Close();
+        }
+
+        public void Dispose()
+        {
+            try { _listener.Stop(); _listener.Close(); } catch { }
+            _rsa.Dispose();
+        }
+    }
+
+    /// <summary>A browser-like client for the OIDC flows: keeps cookies (the state/correlation
+    /// and nonce bindings live in them) and refuses to follow redirects, so every hop — including
+    /// the final one that lands a one-shot code in the page URL — can be asserted. Cookies are
+    /// handled by hand rather than through HttpClientHandler, because .NET's CookieContainer
+    /// follows RFC 6265 to the letter (it never sends a Secure cookie over plain http) while
+    /// real browsers accept Secure cookies from potentially-trustworthy origins — which is
+    /// exactly what http://127.0.0.1 is. The protocol cookies are issued Secure on purpose
+    /// (they must be behind the production TLS-terminating proxy), so this emulation is what
+    /// makes a loopback test provider work in the test the way it works in a real browser.</summary>
+    private sealed class OidcBrowser : IDisposable
+    {
+        private readonly CookieContainer _cookies = new();
+
+        /// <summary>The raw client for plain API calls (token in header/query, no cookies needed).</summary>
+        public HttpClient Http { get; }
+
+        public OidcBrowser(string baseAddress)
+        {
+            Http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            {
+                BaseAddress = new Uri(baseAddress),
+                Timeout = TimeSpan.FromSeconds(30),
+            };
+        }
+
+        /// <summary>A request that carries every cookie the browser would send to <paramref name="url"/>
+        /// and stores whatever Set-Cookie the answer brings (a past expiry deletes, like a browser).</summary>
+        public async Task<HttpResponseMessage> Send(HttpMethod method, string url, HttpContent? content)
+        {
+            using var req = new HttpRequestMessage(method, url) { Content = content };
+            // Cookie scoping must see the FULL uri — a bare "/oidc/start" would otherwise
+            // become a file:// uri and match nothing.
+            var uri = new Uri(url, UriKind.RelativeOrAbsolute);
+            if (!uri.IsAbsoluteUri) uri = new Uri(Http.BaseAddress!, uri);
+            // GetAllCookies + path matching by hand: the container's own GetCookieHeader would
+            // withhold every Secure cookie over plain http (RFC 6265 to the letter), but real
+            // browsers send them to potentially trustworthy origins — exactly what
+            // http://127.0.0.1 is, and where a local test provider lives.
+            var carried = _cookies.GetAllCookies().Cast<Cookie>()
+                .Where(c => (c.Expires == DateTime.MinValue || c.Expires > DateTime.UtcNow) && PathMatches(uri, c.Path))
+                .Select(c => $"{c.Name}={c.Value}")
+                .ToList();
+            if (carried.Count > 0)
+                req.Headers.TryAddWithoutValidation("Cookie", string.Join("; ", carried));
+            var res = await Http.SendAsync(req);
+            if (res.Headers.TryGetValues("Set-Cookie", out var sets))   // GetValues would throw when absent
+                foreach (var set in sets)
+                    _cookies.SetCookies(uri, set);   // the framework's own Set-Cookie parser
+            return res;
+        }
+
+        /// <summary>RFC 6265 path-match: same path, or a prefix ending in '/' (or followed by '/').</summary>
+        private static bool PathMatches(Uri uri, string cookiePath)
+        {
+            if (string.IsNullOrEmpty(cookiePath)) return true;
+            var p = uri.AbsolutePath;
+            if (p == cookiePath) return true;
+            if (!p.StartsWith(cookiePath, StringComparison.Ordinal)) return false;
+            return cookiePath.EndsWith('/') || p[cookiePath.Length] == '/';
+        }
+
+        public Task<HttpResponseMessage> GetAsync(string url) => Send(HttpMethod.Get, url, null);
+
+        public void Dispose() => Http.Dispose();
     }
 
     // ONVIF pan/tilt requests, as Frigate's client sends them.

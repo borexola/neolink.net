@@ -5749,6 +5749,18 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
 
 .auth-box input:focus { border-color: var(--accent); }
 .auth-btn { justify-content: center; padding: 8px; font-size: 14px; margin-top: 6px; }
+/* The "or" between local sign-in and the identity-provider door (ui.oidc) */
+.auth-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 10px 0 2px;
+    color: var(--muted);
+    font-size: 11px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+}
+.auth-divider::before, .auth-divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 
 
 .auth-panel { width: min(460px, 94vw); }

@@ -395,11 +395,15 @@ public sealed class ApiDetect
 
 /// <summary>GET /api/auth/status, whether/how the UI must authenticate.
 /// Language is the signed-in account's own choice (null = follows the server's);
-/// DefaultLanguage is what everyone else gets, including the sign-in screen.</summary>
+/// DefaultLanguage is what everyone else gets, including the sign-in screen.
+/// Oidc* describe the optional identity-provider door: enabled = offer the button,
+/// autoRedirect = unauthenticated pages go straight to it (with a local escape).</summary>
 public sealed record ApiAuthStatus(bool Enabled, bool SetupRequired, bool ResetAvailable,
-    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null);
+    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null,
+    bool OidcEnabled = false, bool OidcAutoRedirect = false, string? OidcDisplayName = null);
 
-/// <summary>POST /api/auth/login|setup reply.</summary>
+/// <summary>POST /api/auth/login|setup reply — and the exchange of an OIDC handoff
+/// code: same shape, because a provider sign-in ends in exactly this kind of token.</summary>
 public sealed record ApiAuthToken(string Token, string User, bool Admin);
 
 /// <summary>GET /api/users: one account row. Cameras: the only ones it may see; null = all.</summary>

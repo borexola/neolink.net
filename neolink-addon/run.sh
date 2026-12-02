@@ -155,6 +155,13 @@ mkdir -p /media/neolink 2>/dev/null || true
 build_config
 refuse_busy_ports
 if [ "$(jq -r '.log_verbose' "$OPTIONS")" = "true" ]; then APP+=(--verbose); fi
+# Optional OIDC sign-in: the app reads its client secret from the environment
+# ONLY — it never appears in config.json, API output or logs. This option is
+# that pipe; leave it empty (the default) to keep OIDC unusable on purpose.
+if [ -n "$(jq -r '.oidc_client_secret // empty' "$OPTIONS")" ]; then
+  export NEOLINK_OIDC_CLIENT_SECRET="$(jq -r '.oidc_client_secret' "$OPTIONS")"
+  log "OIDC client secret taken from the options (environment only, not written to config.json)"
+fi
 # The web UI's Restart button exits the process; the add-on's Watchdog toggle
 # (or a docker/systemd restart policy outside HA) starts it again.
 exec "${APP[@]}"

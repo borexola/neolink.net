@@ -1154,6 +1154,14 @@
                 </div>
                 @if (!_resetMode)
                 {
+                    @if (_oidcAutoPending)
+                    {
+                        @* opt-in auto-redirect is armed: say so, and keep a local door visible. *@
+                        <div class="notice">
+                            @T.F("Signing you in with {0}…", OidcDisplayNameText)<br />
+                            <a href="javascript:void(0)" @onclick="CancelOidcAutoRedirect">@T["Use local sign-in instead"]</a>
+                        </div>
+                    }
                     @* Bound on input, not change: keydown fires BEFORE the change
                        event, so an Enter pressed straight after typing would sign
                        in with the previous value. *@
@@ -1171,6 +1179,18 @@
                     @if (_resetAvailable)
                     {
                         <button class="chip chip-off" @onclick="() => { _resetMode = true; _loginError = null; }">@T["Reset admin password…"]</button>
+                    }
+                    @if (_oidcEnabled)
+                    {
+                        @if (_oidcError != null)
+                        {
+                            @* The callback refused the identity (unknown, or validation
+                               failed): generic on purpose, and the local form above is
+                               still the way in. *@
+                            <div class="notice error">@OidcErrorMessage</div>
+                        }
+                        <div class="auth-divider"><span>@T["or"]</span></div>
+                        <button class="chip auth-btn" @onclick="OidcStartAsync">@T.F("Sign in with {0}", OidcDisplayNameText)</button>
                     }
                 }
                 else
@@ -4434,6 +4454,15 @@
     private string _resetPass = "";
     private string? _loginError;
 
+    // Optional OIDC sign-in (server ui.oidc): a door next to the local login, and a
+    // one-shot handoff code that arrives in the page URL after the provider round-trip.
+    private bool _oidcEnabled;
+    private bool _oidcAutoRedirect;
+    private string? _oidcDisplayName;
+    private string? _oidcError;        // "unknown" | "failed": why the callback refused
+    private bool _oidcAutoPending;     // auto-redirect is armed, the escape link still works
+    private bool _oidcStarted;         // first-render OIDC work runs once, not per refresh
+
     // ---- UI language ----------------------------------------------------
     // The language shown on the first-run form. It starts as whatever the page
     // was already painted in, so an admin who arrived on a French-seeded server
@@ -4497,7 +4526,18 @@
             var shell = JS.InvokeAsync<bool>("neolink.isShell").AsTask();
             await LoadPersistedAsync();
             _loaded = true;
+            await ConsumeOidcHandoffAsync(); // a provider round-trip may have left its one-shot code in the URL
             await RefreshAuthAsync();
+            if (!_oidcStarted)
+            {
+                _oidcStarted = true;
+                // opt-in ui.oidc.auto_redirect: straight to the provider, with a beat and an
+                // escape back to local sign-in (the login overlay is on screen during it).
+                _oidcAutoPending = _authEnabled && _oidcEnabled && _oidcAutoRedirect && _authUser == null;
+                if (_oidcAutoPending)
+                    _ = OidcAutoRedirectAsync();
+                StateHasChanged();
+            }
             try { _coarsePointer = await coarse; } catch { }
             try { _notifPerm = await notif; } catch { }
             try { _isShell = await shell; } catch { }
@@ -4903,6 +4943,9 @@
             _resetAvailable = st.ResetAvailable;
             _authUser = st.User;
             _authAdmin = st.Admin;
+            _oidcEnabled = st.OidcEnabled;
+            _oidcAutoRedirect = st.OidcAutoRedirect;
+            _oidcDisplayName = st.OidcDisplayName;
             _showLogin = _authEnabled && _authUser == null;
             await ApplyAccountLanguageAsync(st);
             if (_authUser != null)
@@ -5008,6 +5051,8 @@
         _resetMode = false;
         _loginPass = "";
         _loginError = null;
+        _oidcError = null;   // a successful door closes the error from any earlier one
+        _oidcAutoPending = false;
         await JS.InvokeVoidAsync("neolink.lsSet", "neolink.auth",
             JsonSerializer.Serialize(new { token = _authToken, user = _authUser, admin = _authAdmin }));
         // Auth works here now: re-arm the setup prompt so a future regression
@@ -5039,6 +5084,70 @@
     }
 
     private bool _loginBusy;
+
+    // ------------------------------------------------------------ OIDC sign-in
+
+    private string OidcDisplayNameText =>
+        string.IsNullOrWhiteSpace(_oidcDisplayName) ? T["identity provider"] : _oidcDisplayName!;
+
+    private string OidcErrorMessage => _oidcError switch
+    {
+        "unknown" => T["Your identity is not linked to an account on this server. Sign in with a username and password, or ask an administrator to link it."],
+        _ => T["Sign-in through the identity provider did not complete. Try again, or sign in with a username and password."],
+    };
+
+    /// <summary>
+    /// The provider round-trip ends at GET /?oidc=CODE (and, on refusal, /?oidc_error=…).
+    /// Exchange the one-shot code for a normal session token here — and forget the URL
+    /// ever carried it BEFORE the exchange, so a reload can neither retry nor display it.
+    /// A code is single-use server-side anyway; this just keeps it out of reach.
+    /// </summary>
+    private async Task ConsumeOidcHandoffAsync()
+    {
+        var q = new Uri(Nav.Uri).Query;
+        var em = System.Text.RegularExpressions.Regex.Match(q, @"[?&]oidc_error=([^&]+)");
+        if (em.Success)
+            _oidcError = em.Groups[1].Value; // the callback says why, without any detail
+        var m = System.Text.RegularExpressions.Regex.Match(q, @"[?&]oidc=([^&]+)");
+        if (!m.Success || string.IsNullOrWhiteSpace(_server)) return;
+        await JS.InvokeVoidAsync("neolink.stripUrlParam", "oidc");
+        await JS.InvokeVoidAsync("neolink.stripUrlParam", "oidc_error");
+        try
+        {
+            var req = ApiRequest(HttpMethod.Post, "/api/auth/oidc/exchange");
+            req.Content = JsonContent.Create(new { code = Uri.UnescapeDataString(m.Groups[1].Value) });
+            using var res = await Http.SendAsync(req);
+            if (!res.IsSuccessStatusCode)
+            {
+                _loginError = T["The sign-in link expired: try again."];
+                return;
+            }
+            await AcceptTokenAsync(await res.Content.ReadFromJsonAsync<ApiAuthToken>());
+        }
+        catch
+        {
+            _loginError = T["The sign-in link could not be completed: try again."];
+        }
+    }
+
+    /// <summary>The "Sign in with …" button. The round-trip itself (state, nonce, code
+    /// redemption) is the server's OIDC middleware; the SPA just hands the browser over —
+    /// a real navigation, because the 302 points at another site.</summary>
+    private async Task OidcStartAsync() => await JS.InvokeVoidAsync("neolink.locationHref", "/oidc/start");
+
+    /// <summary>While auto-redirect is pending the login overlay says so and offers the
+    /// escape; taking it cancels the hop for good (it must not re-arm on a refresh).</summary>
+    private async Task OidcAutoRedirectAsync()
+    {
+        await Task.Delay(TimeSpan.FromSeconds(1.5));
+        if (!_oidcAutoPending || _authUser != null) return;
+        await JS.InvokeVoidAsync("neolink.locationHref", "/oidc/start");
+    }
+
+    private void CancelOidcAutoRedirect()
+    {
+        _oidcAutoPending = false;
+    }
 
     private async Task LoginAsync()
     {

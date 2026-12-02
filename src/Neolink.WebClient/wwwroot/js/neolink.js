@@ -2781,6 +2781,21 @@
         // (e.g. dismissing the "no sign-in" security banner).
         ssGet(key) { return sessionStorage.getItem(key); },
         ssSet(key, value) { sessionStorage.setItem(key, value); },
+        // A full-page navigation: for doors that leave the SPA entirely (the OIDC
+        // round-trip starts with a 302 to another site, which Blazor's router
+        // would only meet as an HTML body).
+        locationHref(url) { location.href = url; },
+        // Drop a one-shot query param (a consumed OIDC handoff code) from the
+        // address bar without reloading: history, not the URL, must forget it.
+        stripUrlParam(name) {
+            try {
+                const u = new URL(location.href);
+                if (u.searchParams.has(name)) {
+                    u.searchParams.delete(name);
+                    history.replaceState(history.state, '', u.toString());
+                }
+            } catch (e) { }
+        },
 
         // ---- UI language ----------------------------------------------------
         // A cookie, not localStorage: the circuit that renders the page is created

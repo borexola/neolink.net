@@ -22,6 +22,18 @@ public sealed class UserRecord
     public Dictionary<string, string>? Pages { get; set; }
     /// <summary>The only cameras a normal user may see; null = all of them. Admins always see all.</summary>
     public List<string>? Cameras { get; set; }
+    /// <summary>OIDC link: the identity provider's stable (issuer, subject) pair for this
+    /// account. Null on a plain local account. Deliberately tiny — no IdP token or
+    /// credential is ever stored, only which identity belongs to which account.</summary>
+    public OidcIdentity? Identity { get; set; }
+}
+
+/// <summary>The identity provider side of an OIDC-linked account: the stable pair the
+/// spec guarantees (the issuer's URL and its subject for THIS client).</summary>
+public sealed class OidcIdentity
+{
+    public string Issuer { get; set; } = "";
+    public string Subject { get; set; } = "";
 }
 
 /// <summary>
@@ -194,6 +206,123 @@ public sealed class UserStore
             SaveLocked();
             return user;
         }
+    }
+
+    // ------------------------------------------------------------------ OIDC identities
+
+    /// <summary>The account linked to this identity provider pair (issuer + subject), or null.
+    /// The comparison is EXACT: the issuer is a URL and both halves are identity material,
+    /// so one case difference is a different person.</summary>
+    public UserRecord? FindByIdentity(string issuer, string subject)
+    {
+        lock (_gate) return _users.FirstOrDefault(u => IsLinked(u, issuer, subject));
+    }
+
+    /// <summary>
+    /// Resolves an identity-provider sign-in to an account: the linked one, or — only when
+    /// provisioning is allowed AND either an admin already exists or THIS account becomes
+    /// the admin (the configured claim matched) — a new local account for the identity.
+    /// Null: an identity that must not be created (provisioning off, or no admin exists yet
+    /// and no admin claim fired — the local first-run door has to stay reachable).
+    /// A created account carries NO local password (Hash stays empty): it signs in through
+    /// its identity only, until an admin sets a password for it. It is never admin unless
+    /// <paramref name="grantAdmin"/> says so — the first OIDC user is not an administrator.
+    /// </summary>
+    public UserRecord? LinkOidc(string issuer, string subject, string? preferredName, bool provision, bool grantAdmin)
+    {
+        ValidateIdentity(issuer, subject);
+        lock (_gate)
+        {
+            var existing = _users.FirstOrDefault(u => IsLinked(u, issuer, subject));
+            if (existing != null) return existing;
+            if (!provision) return null;
+            if (_users.Count == 0 && !grantAdmin) return null;
+            var user = new UserRecord
+            {
+                Name = PickOidcName(preferredName, issuer, subject),
+                Admin = grantAdmin,
+                Identity = new OidcIdentity { Issuer = issuer, Subject = subject },
+            };
+            _users.Add(user);
+            SaveLocked();
+            return user;
+        }
+    }
+
+    /// <summary>Attaches (or replaces) the identity on an EXISTING account: how an admin links
+    /// a person who already has a local account to their IdP identity. The identity must be
+    /// free — two accounts never share one identity.</summary>
+    public bool SetIdentity(string name, string? issuer, string? subject)
+    {
+        if (issuer == null && subject == null) return UnlinkIdentity(name);
+        ValidateIdentity(issuer ?? "", subject ?? "");
+        lock (_gate)
+        {
+            var user = Find(name);
+            if (user == null) return false;
+            if (_users.Any(u => !ReferenceEquals(u, user) && IsLinked(u, issuer!, subject!)))
+                throw new ArgumentException("that identity is already linked to another account");
+            user.Identity = new OidcIdentity { Issuer = issuer!, Subject = subject! };
+            SaveLocked();
+            return true;
+        }
+    }
+
+    /// <summary>Removes the OIDC link. Refused while the account has no local password: that
+    /// identity is then the account's only door, and unlinking it would strand the person.</summary>
+    public bool UnlinkIdentity(string name)
+    {
+        lock (_gate)
+        {
+            var user = Find(name);
+            if (user == null || user.Identity == null) return false;
+            if (user.Hash.Length == 0)
+                throw new ArgumentException("set a local password for this account before unlinking its identity");
+            user.Identity = null;
+            SaveLocked();
+            return true;
+        }
+    }
+
+    private static bool IsLinked(UserRecord u, string issuer, string subject) =>
+        u.Identity != null
+        && string.Equals(u.Identity.Issuer, issuer, StringComparison.Ordinal)
+        && string.Equals(u.Identity.Subject, subject, StringComparison.Ordinal);
+
+    private static void ValidateIdentity(string issuer, string subject)
+    {
+        if (string.IsNullOrWhiteSpace(issuer))
+            throw new ArgumentException("identity provider is missing its issuer");
+        if (string.IsNullOrWhiteSpace(subject))
+            throw new ArgumentException("identity provider is missing its subject");
+        if (issuer.Length > 1024 || subject.Length > 512)
+            throw new ArgumentException("identity provider fields are too long");
+    }
+
+    /// <summary>A username for a provisioned account: the IdP's preferred name, squeezed into
+    /// this store's name rules; on a collision (or a useless claim) a stable fingerprint of
+    /// the (issuer, subject) pair keeps the result unique AND reproducible.</summary>
+    private string PickOidcName(string? preferredName, string issuer, string subject)
+    {
+        var fingerprint = Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(
+                Encoding.UTF8.GetBytes(issuer + "\u001f" + subject)))[..8].ToLowerInvariant();
+        var baseName = SanitizeOidcName(preferredName) ?? $"user-{fingerprint}";
+        if (Find(baseName) == null) return baseName;
+        return $"{baseName}-{fingerprint}";
+    }
+
+    private static string? SanitizeOidcName(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return null;
+        var s = new string(input.Trim()
+            .Where(c => char.IsAsciiLetterOrDigit(c) || (c is '_' or '-' or '.'))
+            .ToArray())
+            .Trim('.', '-');
+        if (s.Length > 32) s = s[..32].TrimEnd('.', '_', '-');
+        if (s.Length == 0) return null;
+        ValidateName(s);
+        return s;
     }
 
     // ------------------------------------------------------------------ language

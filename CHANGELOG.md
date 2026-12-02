@@ -4,6 +4,12 @@ Release notes for Neolink.NET. Releasing works by tagging `vX.Y.Z`: the docker
 workflow bakes the tag into the app as its version (see "Versioning & releases"
 in docs/development.md). Paste the matching section below into the GitHub release.
 
+## Unreleased
+
+### Added
+
+- **Optional "Sign in with …" login through your own identity provider (OIDC).** Any OpenID Connect provider that speaks the standard authorization-code flow — Keycloak, Authentik, Pocket ID and friends — can now sit next to local username/password login (`ui.oidc` in config.json). Accounts are matched on the provider's stable issuer+subject pair, never email; unknown identities may auto-provision **non-admin** accounts, and claim-based admin is an explicit opt-in. The client secret comes from the `NEOLINK_OIDC_CLIENT_SECRET` environment only — never in config.json, API output or logs (the Home Assistant add-on takes it as the masked `oidc_client_secret` option). Local login, first-run setup, admin-password reset, RTSP authentication and the bearer-token API (which still answers `401`/`403` to data calls, never a redirect) are all unchanged.
+
 ## 1.2.6
 
 Chime silent time in Home Assistant (beta), one-press copy of a detection zone to every detection type, a Timeline that lists quickly after a restart, and a Test connection that waits for sleeping battery cameras.

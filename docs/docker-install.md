@@ -110,6 +110,26 @@ docker compose up -d
 docker compose logs -f    # shows the rtsp:// and web UI URLs
 ```
 
+## Optional OIDC sign-in ("Sign in with …")
+
+The image supports an additional "Sign in with …" door next to local login,
+backed by any OpenID Connect provider (Keycloak, Authentik, Pocket ID…).
+Off by default; everything else — local login, RTSP auth, the API — is
+unchanged. Full field reference: [configuration.md](configuration.md#sign-in-with-your-own-identity-provider-oidc-optional).
+
+```yaml
+    environment:
+      - TZ=Europe/London
+      # OIDC only: the client secret lives in the environment, never in
+      # config.json or the logs. Empty/unset = OIDC stays disabled.
+      - NEOLINK_OIDC_CLIENT_SECRET=change-me
+```
+
+…and a `"ui": { "oidc": { … } }` block in `config.json`. Register a
+**confidential** client at the provider with redirect URI
+`https://<your-server>/signin-oidc` (the UI's public address; serve it over
+`https` — the callback uses secure cross-site cookies).
+
 ## Unraid
 
 An Unraid [Community Applications](https://forums.unraid.net/topic/38582-plug-in-community-applications/)

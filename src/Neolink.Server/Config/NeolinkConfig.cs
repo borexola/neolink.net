@@ -405,8 +405,50 @@ public sealed class NeolinkConfig
                 case "talk": config.Ui.Talk = prop.Value.GetBoolean(); break;
                 case "showbackgroundtasks": config.Ui.ShowBackgroundTasks = prop.Value.GetBoolean(); break;
                 case "language": config.Ui.Language = prop.Value.GetString(); break;
+                case "oidc": ParseJsonOidc(prop.Value, config.Ui.Oidc); break;
                 default:
                     Log.Warn($"Config: ignoring unknown ui option '{prop.Name}'");
+                    break;
+            }
+        }
+    }
+
+    private static void ParseJsonOidc(JsonElement el, OidcConfig oidc)
+    {
+        foreach (var prop in el.EnumerateObject())
+        {
+            switch (Key(prop.Name))
+            {
+                case "enabled": oidc.Enabled = prop.Value.GetBoolean(); break;
+                case "authority": oidc.Authority = prop.Value.GetString(); break;
+                case "clientid": oidc.ClientId = prop.Value.GetString(); break;
+                case "displayname": oidc.DisplayName = prop.Value.GetString(); break;
+                case "scopes":
+                    if (prop.Value.ValueKind == JsonValueKind.Array)
+                    {
+                        // A configured list is authoritative: it replaces the defaults, it does not grow them.
+                        oidc.Scopes.Clear();
+                        foreach (var s in prop.Value.EnumerateArray()) oidc.Scopes.Add(s.GetString() ?? "");
+                    }
+                    break;
+                case "autoredirect": oidc.AutoRedirect = prop.Value.GetBoolean(); break;
+                case "provisionusers": oidc.ProvisionUsers = prop.Value.GetBoolean(); break;
+                case "adminclaim":
+                    if (prop.Value.ValueKind == JsonValueKind.Object)
+                        foreach (var c in prop.Value.EnumerateObject())
+                            switch (Key(c.Name))
+                            {
+                                case "name": oidc.AdminClaim = new OidcAdminClaim { Name = c.Value.GetString() ?? "" }; break;
+                                case "values":
+                                    oidc.AdminClaim ??= new OidcAdminClaim();
+                                    if (c.Value.ValueKind == JsonValueKind.Array)
+                                        foreach (var v in c.Value.EnumerateArray()) oidc.AdminClaim.Values.Add(v.GetString() ?? "");
+                                    break;
+                                default: Log.Warn($"Config: ignoring unknown ui.oidc.admin_claim option '{c.Name}'"); break;
+                            }
+                    break;
+                default:
+                    Log.Warn($"Config: ignoring unknown ui.oidc option '{prop.Name}'");
                     break;
             }
         }
@@ -485,6 +527,23 @@ public sealed class NeolinkConfig
             config.Ui.Talk = MiniToml.GetBool(ui, "talk") ?? false;
             config.Ui.ShowBackgroundTasks = MiniToml.GetBool(ui, "show_background_tasks") ?? true;
             config.Ui.Language = MiniToml.GetString(ui, "language");
+            // MiniToml reads flat tables only, so the OIDC settings are oidc_* keys here
+            // (the JSON spelling is a nested "oidc" object).
+            if (MiniToml.GetBool(ui, "oidc_enabled") is { } oe) config.Ui.Oidc.Enabled = oe;
+            config.Ui.Oidc.Authority = MiniToml.GetString(ui, "oidc_authority");
+            config.Ui.Oidc.ClientId = MiniToml.GetString(ui, "oidc_client_id");
+            config.Ui.Oidc.DisplayName = MiniToml.GetString(ui, "oidc_display_name");
+            if (MiniToml.GetStringList(ui, "oidc_scopes") is { Count: > 0 } os)
+                config.Ui.Oidc.Scopes = os;
+            if (MiniToml.GetBool(ui, "oidc_auto_redirect") is { } oar) config.Ui.Oidc.AutoRedirect = oar;
+            if (MiniToml.GetBool(ui, "oidc_provision_users") is { } opu) config.Ui.Oidc.ProvisionUsers = opu;
+            var oaName = MiniToml.GetString(ui, "oidc_admin_claim_name");
+            if (oaName != null)
+            {
+                config.Ui.Oidc.AdminClaim = new OidcAdminClaim { Name = oaName };
+                if (MiniToml.GetStringList(ui, "oidc_admin_claim_values") is { } oav)
+                    config.Ui.Oidc.AdminClaim.Values = oav;
+            }
         }
 
         if (MiniToml.GetTable(root, "recording") is { } rec)
@@ -804,6 +863,26 @@ public sealed class NeolinkConfig
                 $"ui.language '{lang}' is not one of: " +
                 string.Join(", ", Neolink.WebClient.Localization.Lang.All.Select(l => l.Code)));
 
+        // OIDC sign-in (off by default). The client secret itself is checked at startup
+        // against the environment; here we catch everything a config file can get wrong.
+        if (Ui.Oidc.Enabled)
+        {
+            if (string.IsNullOrWhiteSpace(Ui.Oidc.Authority))
+                throw new FormatException("ui.oidc.authority is required when ui.oidc.enabled is true");
+            if (!Uri.TryCreate(Ui.Oidc.Authority.TrimEnd('/'), UriKind.Absolute, out var oidcUri)
+                || (oidcUri.Scheme != "http" && oidcUri.Scheme != "https"))
+                throw new FormatException($"ui.oidc.authority '{Ui.Oidc.Authority}' is not a valid http(s) address");
+            if (oidcUri.Scheme == Uri.UriSchemeHttp && !Neolink.Web.OidcOptions.IsLoopbackHost(oidcUri.Host))
+                throw new FormatException("ui.oidc.authority must use https (http is only allowed for loopback hosts " +
+                                          "such as http://127.0.0.1:8080, for a local test provider)");
+            if (string.IsNullOrWhiteSpace(Ui.Oidc.ClientId))
+                throw new FormatException("ui.oidc.client_id is required when ui.oidc.enabled is true");
+            if (!Ui.Oidc.Scopes.Any(s => string.Equals(s, "openid", StringComparison.OrdinalIgnoreCase)))
+                throw new FormatException("ui.oidc.scopes must include \"openid\"");
+            if (Ui.Oidc.AdminClaim is { Name.Length: > 0 } claim && claim.Values.Count == 0)
+                throw new FormatException("ui.oidc.admin_claim.values must not be empty when ui.oidc.admin_claim.name is set");
+        }
+
         if (Mqtt != null)
         {
             if (string.IsNullOrWhiteSpace(Mqtt.Broker))
@@ -957,6 +1036,46 @@ public sealed class UiConfig
     /// be changeable without editing a file and restarting.
     /// </summary>
     public string? Language { get; set; }
+    /// <summary>
+    /// Optional OIDC sign-in (an ADDITIONAL way into the web-UI accounts; local
+    /// password login and RTSP auth are untouched). Disabled by default; the
+    /// client secret comes from the NEOLINK_OIDC_CLIENT_SECRET environment
+    /// variable, never from this file.
+    /// </summary>
+    public OidcConfig Oidc { get; set; } = new();
+}
+
+/// <summary>Optional sign-in through an external identity provider (OIDC).
+/// The browser does the standard authorization-code round-trip against the
+/// provider; Neolink then maps the provider's stable (issuer, subject) pair to
+/// one of its own accounts and issues a regular web-UI session token.</summary>
+public sealed class OidcConfig
+{
+    public bool Enabled { get; set; }
+    /// <summary>The provider's base address (e.g. https://auth.example.com/); the OIDC discovery document is fetched from it.</summary>
+    public string? Authority { get; set; }
+    /// <summary>The client id registered with the provider for this app.</summary>
+    public string? ClientId { get; set; }
+    /// <summary>Shown on the "Sign in with …" button (e.g. "Authelia"); empty = a generic label.</summary>
+    public string? DisplayName { get; set; }
+    /// <summary>Requested scopes; must include "openid". Default: openid, profile, email.</summary>
+    public List<string> Scopes { get; set; } = new() { "openid", "profile", "email" };
+    /// <summary>Send an unauthenticated UI page straight to the provider instead of showing the login screen.</summary>
+    public bool AutoRedirect { get; set; }
+    /// <summary>Create a local (non-admin) account for an identity that has none yet. Off by default:
+    /// then only identities linked by an admin can sign in, and unknown ones get a clear error.</summary>
+    public bool ProvisionUsers { get; set; }
+    /// <summary>Optional claim whose value may mark a provisioned account as admin (explicit opt-in;
+    /// without it the first OIDC user is never an administrator).</summary>
+    public OidcAdminClaim? AdminClaim { get; set; }
+}
+
+/// <summary>An OIDC claim that grants admin when one of its values matches
+/// (e.g. name "groups", values ["admins"]).</summary>
+public sealed class OidcAdminClaim
+{
+    public string Name { get; set; } = "";
+    public List<string> Values { get; set; } = new();
 }
 
 /// <summary>MQTT / Home Assistant integration settings ("mqtt" in the config).</summary>
