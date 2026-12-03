@@ -12503,6 +12503,14 @@ public static class SelfTest
                         Assert(back4["oidc"] == null, "…and it mints no code");
                     }
                     finally { tampered.Dispose(); }
+
+                    // Flow 5: a provider that issues an empty subject is refused BEFORE any
+                    // provisioning — with no usable sub, every one of its users would collapse
+                    // onto a single account. Same generic page, no code minted.
+                    idp.Sub = "";
+                    var qBad = OidcFlow(brA, portA);
+                    AssertEq(qBad["oidc_error"], "failed");
+                    Assert(qBad["oidc"] == null, "an unusable subject mints no code");
                 }
 
                 // ---- server B: provisioning OFF (the default) ------------------------------

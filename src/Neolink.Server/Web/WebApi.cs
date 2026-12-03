@@ -597,18 +597,25 @@ public static class WebApi
                         OnTokenValidated = context =>
                         {
                             var (issuer, subject) = OidcIdentityOf(context);
-                            if (issuer.Length == 0 || subject == null)
+                            // sub is the stable half of our account key: it must be present AND
+                            // bounded. A provider that emits an empty or runaway sub would map
+                            // every one of its users onto the same Neolink account.
+                            if (issuer.Length == 0 || subject is not { Length: > 0 and <= 256 })
                             {
-                                Log.Warn("OIDC sign-in failed: the validated ID token carries no issuer or subject");
+                                Log.Warn("OIDC sign-in failed: the validated ID token carries no usable issuer or subject");
                                 context.Response.Redirect("/?oidc_error=failed");
                                 context.HandleResponse();
                                 return Task.CompletedTask;
                             }
                             var principal = context.Principal;
                             // Claim-based admin is an explicit opt-in (name + values); without it
-                            // a provisioned account is NEVER an administrator.
+                            // a provisioned account is NEVER an administrator. Providers deliver
+                            // the claim multi-valued (JSON array — Keycloak "groups", for example)
+                            // or as a single value; each value is compared exactly after trimming
+                            // surrounding whitespace (a comma-joined string is NOT split).
                             bool admin = o2.AdminClaimName is { Length: > 0 } claim
-                                && principal?.FindAll(claim).Any(c => o2.AdminClaimValues.Contains(c.Value)) == true;
+                                && principal?.FindAll(claim)
+                                    .Any(c => o2.AdminClaimValues.Any(v => v.Trim() == c.Value?.Trim())) == true;
                             var user = userStore.LinkOidc(issuer, subject,
                                 preferredName: principal?.FindFirst("preferred_username")?.Value
                                     ?? principal?.FindFirst("name")?.Value,

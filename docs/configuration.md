@@ -136,9 +136,12 @@ is deliberately **not** email. On sign-in, Neolink looks that pair up:
 Provisioned and linked accounts start out **non-admin** and with no password
 (a password can be set for them from an admin account later). The *first*
 OIDC user can therefore never take over a fresh install. If you want specific
-identities to manage, opt in explicitly with `admin_claim`: sign-ins whose
-claim `name` contains one of `values` become admins (default: no claim grants
-admin at all).
+identities to manage, opt in explicitly with `admin_claim`: a sign-in whose
+claim `name` carries a value matching one of `values` becomes an admin
+(default: no claim grants admin at all). Multi-valued claims (a JSON array,
+like Keycloak's `groups`) are matched value by value; each comparison is
+exact after trimming surrounding whitespace, and a single comma-joined string
+is not split.
 
 **Linking identities to accounts** is an admin action on the API:
 
@@ -156,7 +159,9 @@ back to Neolink. The round trip carries a short-lived (60 s), single-use
 handoff code — never the session token — so nothing sensitive rides in the
 address bar or the URL query. If the provider refuses, the callback bounces
 back to the login screen with a plain "sign-in failed" notice and the local
-login is still there. With `auto_redirect` on, unauthenticated page loads go
+login is still there. Signing out of Neolink ends your Neolink session only —
+there is no RP-initiated logout, so you stay signed in to your identity
+provider (sign out there separately if that matters). With `auto_redirect` on, unauthenticated page loads go
 straight to the provider after a 1.5-second beat that shows an escape link
 ("continue locally"); with it off (default) nothing ever happens on its own.
 The HTTP API is unaffected either way: unauthenticated calls keep getting
