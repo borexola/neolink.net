@@ -1243,6 +1243,8 @@
                                 @onclick="OpenCamerasTabAsync">@UiIcon.Render("film", 13) @T["Cameras"]</button>
                         <button class="settings-tab @(_settingsTab == "users" ? "active" : "")" role="tab"
                                 @onclick="SelectUsersTabAsync">@UiIcon.Render("user", 13) @T["Users"]</button>
+                        <button class="settings-tab @(_settingsTab == "oidc" ? "active" : "")" role="tab"
+                                @onclick='() => _settingsTab = "oidc"'>@UiIcon.Render("lock", 13) @T["Sign-in"]</button>
                     }
                     <button class="settings-tab @(_settingsTab == "connection" ? "active" : "")" role="tab"
                             @onclick="OpenConnectionTabAsync">@UiIcon.Render("activity", 13) @T["Connection"]</button>
@@ -1801,6 +1803,62 @@
                         @AdminToggle(T["Show background-process strip"], "ui.showBackgroundTasks")
                         <div class="notice small">
                             @T["The sidebar strip that shows admins live server work (footage archiving progress, and future long-running jobs). Turn off to hide it for everyone; you can also dismiss a single run from the strip itself. Applies after a restart."]
+                        </div>
+                    </div>
+                    }
+
+                    @if (_settingsTab == "oidc" && _adminConfig != null)
+                    {
+                    <div class="campanel-section">
+                        <div class="campanel-section-title">@UiIcon.Render("lock", 13) @T["SIGN-IN (OIDC)"]</div>
+                        <div class="notice small">
+                            @((MarkupString)T["An <b>additional</b> door into the same accounts: the login screen gains a button that hands the person to an identity provider (Authelia, Keycloak, …) and back. Accounts are matched by the provider's stable issuer + subject pair — never by email — and no provider credential is ever stored on this server."])
+                        </div>
+                        @AdminToggle(T["Enable sign-in via an identity provider"], "oidc.enabled")
+                        @AdminField(T["Provider address (authority)"], "oidc.authority", "text", AdminOidcAuthorityError())
+                        <div class="notice small">
+                            @T["The identity provider's base address; its /.well-known/openid-configuration is fetched from there on start."]
+                        </div>
+                        @AdminField(T["Client ID"], "oidc.clientId", "text", AdminOidcClientIdError())
+                        @AdminField(T["Button label (blank = generic)"], "oidc.displayName", "text")
+                        @AdminField(T["Scopes (comma-separated; must include openid)"], "oidc.scopes", "text", AdminOidcScopesError())
+                        <div class="notice small">
+                            @((MarkupString)T["Which claims the provider may deliver. Include your provider's group claim (Authelia: <code>groups</code>) when admin below is claim-based: some providers send such claims only in the ID token, and this app reads its claims from there."])
+                        </div>
+                        @AdminToggle(T["Create accounts for unknown identities"], "oidc.provisionUsers")
+                        <div class="notice small">
+                            @T["Off, only identities an admin has linked to an account can sign in. On, a first sign-in gets its own local account (manage it under Users)."]
+                        </div>
+                        @AdminToggle(T["Send unauthenticated visitors straight to the provider"], "oidc.autoRedirect")
+                        <div class="notice small">
+                            @T["Instead of waiting on the login screen, unauthenticated visitors are handed to the provider shortly after the page loads; a link on that screen keeps local sign-in reachable meanwhile."]
+                        </div>
+                    </div>
+
+                    <div class="campanel-section">
+                        <div class="campanel-section-title">@T["ADMIN BY CLAIM"]</div>
+                        @AdminField(T["Claim name (blank = off)"], "oidc.adminClaimName", "text", AdminOidcClaimError())
+                        @AdminField(T["Claim values (comma-separated, exact match)"], "oidc.adminClaimValues", "text")
+                        <div class="notice small">
+                            @T["A newly created account becomes an admin when its sign-in token carries this claim with one of these values; existing accounts are never promoted by it."]
+                        </div>
+                    </div>
+
+                    <div class="campanel-section">
+                        <div class="campanel-section-title">@T["CLIENT SECRET"]</div>
+                        <div class="control-row">
+                            <span>@T["Status"]</span>
+                            @if (AdminRawValue("oidc.secretConfigured") == "true")
+                            {
+                                <span>@T["set in the server's environment"]</span>
+                            }
+                            else
+                            {
+                                <span class="field-error">@T.F("NOT SET — the {0} environment variable must hold it, or sign-in cannot be enabled", "NEOLINK_OIDC_CLIENT_SECRET")</span>
+                            }
+                        </div>
+                        <div class="notice small">
+                            @((MarkupString)T["The secret travels to the identity provider only and comes from the environment: it never enters config.json, an API response or the log."])
                         </div>
                     </div>
                     }
@@ -6474,6 +6532,32 @@
         return AdminValue("mqtt.broker").Trim().Length == 0 ? "A broker host is required." : null;
     }
 
+    // OIDC: the server re-checks all of this (OidcOptions.Validate at save time,
+    // the very rules the next start uses); these put the message under the field.
+    private string? AdminOidcAuthorityError() =>
+        AdminBool("oidc.enabled") && AdminValue("oidc.authority").Trim().Length == 0
+            ? T["Required while identity-provider sign-in is on (the provider's base address, https://…)."] : null;
+
+    private string? AdminOidcClientIdError() =>
+        AdminBool("oidc.enabled") && AdminValue("oidc.clientId").Trim().Length == 0
+            ? T["Required while identity-provider sign-in is on."] : null;
+
+    private string? AdminOidcScopesError()
+    {
+        var v = AdminValue("oidc.scopes");
+        if (v.Trim().Length == 0)
+            return AdminBool("oidc.enabled") ? T["At least openid is required while sign-in is on."] : null;
+        bool hasOpenId = v.Split(new[] { ',', ';', ' ' },
+                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(s => s.Equals("openid", StringComparison.OrdinalIgnoreCase));
+        return hasOpenId ? null : T["Must include \"openid\"."];
+    }
+
+    private string? AdminOidcClaimError() =>
+        AdminValue("oidc.adminClaimName").Trim().Length > 0
+            && AdminValue("oidc.adminClaimValues").Trim().Length == 0
+            ? T["Give the claim at least one value, or clear its name."] : null;
+
     /// <summary>First validation problem across every staged-editable field, or
     /// null. Blocks Save / Save &amp; restart while non-null.</summary>
     private string? AdminSettingsError =>
@@ -6492,7 +6576,9 @@
         ?? AdminMqttBrokerError() ?? AdminIntError("mqtt.port", 1, 65535)
         ?? AdminIntError("mqtt.keepAlive", 5, 3600)
         ?? AdminIntError("mqtt.maxPacketBytes", 1024, 268_435_455)
-        ?? AdminIntError("mqtt.statsInterval", 5, 86400, alsoAllowed: 0);
+        ?? AdminIntError("mqtt.statsInterval", 5, 86400, alsoAllowed: 0)
+        ?? AdminOidcAuthorityError() ?? AdminOidcClientIdError()
+        ?? AdminOidcScopesError() ?? AdminOidcClaimError();
 
     private RenderFragment AdminField(string label, string path, string type, string? error = null) => builder =>
     {
@@ -6667,6 +6753,7 @@
         var rec = new Dictionary<string, object?>();
         var mqtt = new Dictionary<string, object?>();
         var wake = new Dictionary<string, object?>();
+        var oidc = new Dictionary<string, object?>();
 
         object? Num(string p) => double.TryParse(AdminValue(p), out var d) ? d : null;
         int? Int(string p) => int.TryParse(AdminValue(p), out var i) ? i : (int?)null;
@@ -6716,12 +6803,24 @@
                 case "wakeHints.bind": wake["bind"] = AdminValue(path); break;
                 // As text, like pushPorts: blank must reach the server to remove the key.
                 case "wakeHints.trustHours": wake["trustHours"] = AdminValue(path).Trim().Replace(',', '.'); break;
+                // Text fields: blank is meaningful (removes the key, loader default applies),
+                // so always sent once staged. Toggles ride their bool straight over.
+                case "oidc.enabled": oidc["enabled"] = AdminBool(path); break;
+                case "oidc.authority": oidc["authority"] = AdminValue(path); break;
+                case "oidc.clientId": oidc["clientId"] = AdminValue(path); break;
+                case "oidc.displayName": oidc["displayName"] = AdminValue(path); break;
+                case "oidc.scopes": oidc["scopes"] = AdminValue(path); break;
+                case "oidc.provisionUsers": oidc["provisionUsers"] = AdminBool(path); break;
+                case "oidc.autoRedirect": oidc["autoRedirect"] = AdminBool(path); break;
+                case "oidc.adminClaimName": oidc["adminClaimName"] = AdminValue(path); break;
+                case "oidc.adminClaimValues": oidc["adminClaimValues"] = AdminValue(path); break;
             }
         }
         if (ui.Count > 0) payload["ui"] = ui;
         if (rec.Count > 0) payload["recording"] = rec;
         if (mqtt.Count > 0) payload["mqtt"] = mqtt;
         if (wake.Count > 0) payload["wakeHints"] = wake;
+        if (oidc.Count > 0) payload["oidc"] = oidc;
         if (payload.Count == 0) { _adminStatus = T["No changes to save."]; return true; }
 
         try

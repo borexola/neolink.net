@@ -11808,6 +11808,86 @@ public static class SelfTest
                 AdminPut("""{"recording":{"path":"""
                     + System.Text.Json.JsonSerializer.Serialize(Path.Combine(blocker, "sub")) + "}}", 400);
 
+                // ---- OIDC sign-in, edited through the same admin-config endpoint.
+                // The report carries the file's values (loader defaults when the block is
+                // absent) plus one runtime fact: whether the client-secret env var is set —
+                // never its value. A save is checked with the SAME rules the next start uses,
+                // so it can never write a config that refuses to boot. The test owns the
+                // variable for its duration, whatever the surrounding environment holds.
+                Environment.SetEnvironmentVariable("NEOLINK_OIDC_CLIENT_SECRET", null);
+                var oidcGet = GetJson(http, $"/api/admin/config{tokenQ}").GetProperty("settings").GetProperty("oidc");
+                AssertEq(oidcGet.GetProperty("enabled").GetBoolean(), false);
+                AssertEq(oidcGet.GetProperty("authority").GetString()!, "");
+                Assert(oidcGet.GetProperty("scopes").GetString() == "openid, profile, email",
+                    "a missing scopes key reports the loader default");
+                AssertEq(oidcGet.GetProperty("secretConfigured").GetBoolean(), false);
+
+                // Enabling without the env secret is refused with the reason, and a refused
+                // save writes nothing.
+                var oidcFile = Path.Combine(dir, "config.json");
+                var oidcBefore = File.ReadAllText(oidcFile);
+                HttpResponseMessage OidcPut(string body) =>
+                    http.Send(new HttpRequestMessage(HttpMethod.Put, $"/api/admin/config{tokenQ}")
+                        { Content = new StringContent(body, Encoding.UTF8, "application/json") });
+                using (var res = OidcPut("""{"oidc":{"enabled":true,"authority":"https://auth.example.test","clientId":"neolink"}}"""))
+                {
+                    AssertEq((int)res.StatusCode, 400);
+                    Assert(res.Content.ReadAsStringAsync().Result.Contains("NEOLINK_OIDC_CLIENT_SECRET"),
+                        "the refusal names the missing environment variable");
+                }
+                Assert(File.ReadAllText(oidcFile) == oidcBefore, "a refused save writes nothing");
+
+                // A claim name without values is refused while the admin is here to read it.
+                using (var res = OidcPut("""{"oidc":{"clientId":"neolink","adminClaimName":"groups"}}"""))
+                    AssertEq((int)res.StatusCode, 400);
+
+                Environment.SetEnvironmentVariable("NEOLINK_OIDC_CLIENT_SECRET", "test-secret");
+                try
+                {
+                    // The secret's value never travels back in any response.
+                    var rawReport = http.GetStringAsync($"/api/admin/config{tokenQ}").Result;
+                    Assert(!rawReport.Contains("test-secret"), "the secret never appears in the report");
+
+                    var oidcOn = AdminPut("""{"oidc":{"enabled":true,"authority":"https://auth.example.test","clientId":"neolink","displayName":"Authelia","scopes":"openid profile email groups","adminClaimName":"groups","adminClaimValues":"neolink-admins"}}""", 200).GetProperty("oidc");
+                    AssertEq(oidcOn.GetProperty("enabled").GetBoolean(), true);
+                    AssertEq(oidcOn.GetProperty("authority").GetString()!, "https://auth.example.test");
+                    AssertEq(oidcOn.GetProperty("clientId").GetString()!, "neolink");
+                    AssertEq(oidcOn.GetProperty("scopes").GetString()!, "openid, profile, email, groups");
+                    AssertEq(oidcOn.GetProperty("adminClaimName").GetString()!, "groups");
+                    AssertEq(oidcOn.GetProperty("adminClaimValues").GetString()!, "neolink-admins");
+                    AssertEq(oidcOn.GetProperty("secretConfigured").GetBoolean(), true);
+                    var oidcSaved = File.ReadAllText(oidcFile);
+                    Assert(oidcSaved.Contains("\"client_id\": \"neolink\"") && oidcSaved.Contains("\"admin_claim\""),
+                        "the block lands in the file under its real keys");
+                    Assert(oidcSaved.Contains("storedcam"), "untouched sections survive the rewrite");
+
+                    // Scopes without openid are refused while sign-in is on (the boot check).
+                    using (var res = OidcPut("""{"oidc":{"scopes":"profile email"}}"""))
+                        AssertEq((int)res.StatusCode, 400);
+
+                    // A cleared claim name removes the whole admin_claim object: a blank
+                    // name is "off", and values without it are noise.
+                    var oidcNoClaim = AdminPut("""{"oidc":{"adminClaimName":""}}""", 200).GetProperty("oidc");
+                    AssertEq(oidcNoClaim.GetProperty("adminClaimName").GetString()!, "");
+                    AssertEq(oidcNoClaim.GetProperty("adminClaimValues").GetString()!, "");
+                    Assert(!File.ReadAllText(oidcFile).Contains("admin_claim"),
+                        "a cleared claim name removes the object");
+
+                    // Blanking scopes removes the key; the loader default applies at boot,
+                    // and that is what the report shows.
+                    var oidcNoScopes = AdminPut("""{"oidc":{"scopes":"  "}}""", 200).GetProperty("oidc");
+                    AssertEq(oidcNoScopes.GetProperty("scopes").GetString()!, "openid, profile, email");
+                    Assert(!File.ReadAllText(oidcFile).Contains("\"scopes\""),
+                        "a blanked scopes list removes the key");
+
+                    // Disabling keeps the block (the next admin can read what was set),
+                    // just off.
+                    var oidcOff = AdminPut("""{"oidc":{"enabled":false}}""", 200).GetProperty("oidc");
+                    AssertEq(oidcOff.GetProperty("enabled").GetBoolean(), false);
+                    AssertEq(oidcOff.GetProperty("clientId").GetString()!, "neolink");
+                }
+                finally { Environment.SetEnvironmentVariable("NEOLINK_OIDC_CLIENT_SECRET", null); }
+
                 // Camera connection test: a UDP camera must be tested the way the
                 // server actually connects to it. These models never listen on TCP,
                 // so testing them the TCP way timed out however healthy they were.

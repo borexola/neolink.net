@@ -451,7 +451,15 @@ public static class WebApi
         string? TrustHours = null);
     private sealed record AdminConfigRequest(string? Bind, int? BindPort, int? WebPort, string? WebBind,
         bool? WebUi, AdminUiSettings? Ui, AdminRecordingSettings? Recording, bool? RemoveRecording,
-        AdminMqttSettings? Mqtt = null, AdminWakeHintSettings? WakeHints = null);
+        AdminMqttSettings? Mqtt = null, AdminWakeHintSettings? WakeHints = null,
+        AdminOidcSettings? Oidc = null);
+    /// <summary>The ui.oidc edit from the settings page. List fields arrive as display
+    /// text (the editor is one field per list); blank text removes the key, so the
+    /// loader default applies. The client secret is deliberately NOT a field: it comes
+    /// from the NEOLINK_OIDC_CLIENT_SECRET environment variable only.</summary>
+    private sealed record AdminOidcSettings(bool? Enabled, string? Authority, string? ClientId,
+        string? DisplayName, string? Scopes, bool? ProvisionUsers, bool? AutoRedirect,
+        string? AdminClaimName, string? AdminClaimValues);
 
     public static async Task RunAsync(WebApiOptions o, CancellationToken ct)
     {
@@ -1244,6 +1252,44 @@ public static class WebApi
                 var current = NeolinkConfig.Load(o.ConfigPath);
                 if ((req.BindPort ?? current.BindPort) == (req.WebPort ?? current.WebPort))
                     throw new FormatException("RTSP port and web port must differ");
+                // OIDC is checked against the SAME rules the next start would use, so a
+                // save can never write a config that refuses to boot. Null keeps, blank
+                // text removes (the loader default then applies: the scopes default for
+                // a removed key is what the check must assume).
+                if (req.Oidc is { } oid)
+                {
+                    var cur = current.Ui.Oidc;
+                    // Claim-based admin is one setting across two fields: a blank name turns it
+                    // off, so values staged alongside a cleared name go away with it.
+                    var claimName = (oid.AdminClaimName ?? cur.AdminClaim?.Name ?? "").Trim();
+                    List<string> claimValues = oid.AdminClaimValues != null
+                        ? ConfigEditor.ParseStringList(oid.AdminClaimValues)
+                        : new List<string>(cur.AdminClaim?.Values ?? new());
+                    if ((oid.AdminClaimName != null || oid.AdminClaimValues != null)
+                        && claimName.Length > 0 && claimValues.Count == 0)
+                        throw new FormatException("admin_claim.values must not be empty when admin_claim.name is set");
+                    if (oid.Enabled ?? cur.Enabled)
+                    {
+                        var scopes = oid.Scopes == null ? cur.Scopes : ConfigEditor.ParseStringList(oid.Scopes);
+                        if (scopes.Count == 0) scopes = new List<string> { "openid", "profile", "email" };
+                        var proposed = new OidcOptions
+                        {
+                            Enabled = true,
+                            Authority = (oid.Authority ?? cur.Authority ?? "").Trim(),
+                            ClientId = (oid.ClientId ?? cur.ClientId ?? "").Trim(),
+                            Scopes = scopes,
+                            ProvisionUsers = oid.ProvisionUsers ?? cur.ProvisionUsers,
+                            AutoRedirect = oid.AutoRedirect ?? cur.AutoRedirect,
+                            AdminClaimName = claimName,
+                            AdminClaimValues = claimValues,
+                            // The editor can only see the secret of the RUNNING server;
+                            // enabling without it would brick the next start.
+                            ClientSecret = Environment.GetEnvironmentVariable(OidcOptions.SecretEnvVar) ?? "",
+                        };
+                        if (OidcOptions.Validate(proposed) is { } problem)
+                            throw new FormatException(problem);
+                    }
+                }
                 // The loader only reports an unusable path at the next start, by
                 // which time nobody is watching: reject it while the admin is here.
                 if (req.Recording?.Path is { Length: > 0 } recPath)
@@ -1273,18 +1319,72 @@ public static class WebApi
                         ConfigEditor.Set(root, "web_bind", req.WebBind.Length == 0 ? null : req.WebBind);
                     if (req.WebUi != null) ConfigEditor.Set(root, "webui", req.WebUi);
 
-                    if (req.Ui is { } u)
+                    if (req.Ui is not null || req.Oidc is not null)
                     {
                         var ui = ConfigEditor.Section(root, "ui");
-                        if (u.TrickleSpeed != null) ConfigEditor.Set(ui, "trickle_speed", u.TrickleSpeed);
-                        if (u.Talk != null) ConfigEditor.Set(ui, "talk", u.Talk);
-                        if (u.ShowBackgroundTasks != null) ConfigEditor.Set(ui, "show_background_tasks", u.ShowBackgroundTasks);
-                        if (u.StateDir != null)
-                            ConfigEditor.Set(ui, "state_dir", u.StateDir.Length == 0 ? null : u.StateDir);
-                        if (u.ResetAdminPassword != null)
+
+                        if (req.Ui is { } u)
                         {
-                            ConfigEditor.Set(ui, "reset_admin_password", u.ResetAdminPassword);
-                            ConfigEditor.Set(root, "reset_admin_password", null); // retire the legacy spelling
+                            if (u.TrickleSpeed != null) ConfigEditor.Set(ui, "trickle_speed", u.TrickleSpeed);
+                            if (u.Talk != null) ConfigEditor.Set(ui, "talk", u.Talk);
+                            if (u.ShowBackgroundTasks != null) ConfigEditor.Set(ui, "show_background_tasks", u.ShowBackgroundTasks);
+                            if (u.StateDir != null)
+                                ConfigEditor.Set(ui, "state_dir", u.StateDir.Length == 0 ? null : u.StateDir);
+                            if (u.ResetAdminPassword != null)
+                            {
+                                ConfigEditor.Set(ui, "reset_admin_password", u.ResetAdminPassword);
+                                ConfigEditor.Set(root, "reset_admin_password", null); // retire the legacy spelling
+                            }
+                        }
+
+                        // Only a request that stages at least one oidc field touches the
+                        // section; a save that cleared every field leaves it as an empty
+                        // object, which the loader reads as all defaults (disabled).
+                        if (req.Oidc is { } oid
+                            && (oid.Enabled != null || oid.Authority != null || oid.ClientId != null
+                                || oid.DisplayName != null || oid.Scopes != null || oid.ProvisionUsers != null
+                                || oid.AutoRedirect != null || oid.AdminClaimName != null || oid.AdminClaimValues != null))
+                        {
+                            var oc = ConfigEditor.Section(ui, "oidc");
+                            if (oid.Enabled != null) ConfigEditor.Set(oc, "enabled", oid.Enabled);
+                            if (oid.Authority != null)
+                                ConfigEditor.Set(oc, "authority", oid.Authority.Trim().Length == 0 ? null : oid.Authority.Trim());
+                            if (oid.ClientId != null)
+                                ConfigEditor.Set(oc, "client_id", oid.ClientId.Trim().Length == 0 ? null : oid.ClientId.Trim());
+                            if (oid.DisplayName != null)
+                                ConfigEditor.Set(oc, "display_name", oid.DisplayName.Trim().Length == 0 ? null : oid.DisplayName.Trim());
+                            if (oid.Scopes != null)
+                            {
+                                var scopes = ConfigEditor.ParseStringList(oid.Scopes);
+                                // Blank removes the key: the loader default (openid profile email) applies.
+                                ConfigEditor.Set(oc, "scopes", scopes.Count == 0 ? null
+                                    : new JsonArray(scopes.Select(s => (JsonNode)s).ToArray()));
+                            }
+                            if (oid.ProvisionUsers != null) ConfigEditor.Set(oc, "provision_users", oid.ProvisionUsers);
+                            if (oid.AutoRedirect != null) ConfigEditor.Set(oc, "auto_redirect", oid.AutoRedirect);
+                            // admin_claim is one setting across two fields; a blank name turns it
+                            // off and removes the object (values without a name are noise).
+                            if (oid.AdminClaimName != null || oid.AdminClaimValues != null)
+                            {
+                                var claimName = (oid.AdminClaimName ?? current.Ui.Oidc.AdminClaim?.Name ?? "").Trim();
+                                if (claimName.Length == 0)
+                                {
+                                    ConfigEditor.Set(oc, "admin_claim", null);
+                                }
+                                else
+                                {
+                                    // An empty values list cannot reach here: the check above
+                                    // rejected a staged name without values.
+                                    var claimValues = oid.AdminClaimValues != null
+                                        ? ConfigEditor.ParseStringList(oid.AdminClaimValues)
+                                        : new List<string>(current.Ui.Oidc.AdminClaim?.Values ?? new());
+                                    var claim = new JsonObject();
+                                    claim["name"] = claimName;
+                                    if (claimValues.Count > 0)
+                                        claim["values"] = new JsonArray(claimValues.Select(v => (JsonNode)v).ToArray());
+                                    ConfigEditor.Set(oc, "admin_claim", claim);
+                                }
+                            }
                         }
                     }
 

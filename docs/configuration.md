@@ -89,7 +89,9 @@ button next to the local login, backed by any OpenID Connect provider
 authorization-code flow). It is **off by default** and strictly **additive**:
 local username/password login, first-run setup, admin-password reset and RTSP
 authentication keep working exactly as before, and the HTTP API never redirects
-a data call to your provider (it still answers `401`/`403` as usual).
+a data call to your provider (it still answers `401`/`403` as usual). Every one
+of these options can also be edited from **Server settings → Sign-in** in the web
+UI — except the client secret, which stays in the environment only.
 
 ```jsonc
 "ui": {
