@@ -438,7 +438,12 @@ public sealed class NeolinkConfig
                         foreach (var c in prop.Value.EnumerateObject())
                             switch (Key(c.Name))
                             {
-                                case "name": oidc.AdminClaim = new OidcAdminClaim { Name = c.Value.GetString() ?? "" }; break;
+                                case "name":
+                                    // ??=, not assign: a file written {"values":[…],"name":"…"}
+                                    // must not have its values dropped by the key order.
+                                    oidc.AdminClaim ??= new OidcAdminClaim();
+                                    oidc.AdminClaim.Name = c.Value.GetString() ?? "";
+                                    break;
                                 case "values":
                                     oidc.AdminClaim ??= new OidcAdminClaim();
                                     if (c.Value.ValueKind == JsonValueKind.Array)
@@ -879,8 +884,10 @@ public sealed class NeolinkConfig
                 throw new FormatException("ui.oidc.client_id is required when ui.oidc.enabled is true");
             if (!Ui.Oidc.Scopes.Any(s => string.Equals(s, "openid", StringComparison.OrdinalIgnoreCase)))
                 throw new FormatException("ui.oidc.scopes must include \"openid\"");
-            if (Ui.Oidc.AdminClaim is { Name.Length: > 0 } claim && claim.Values.Count == 0)
-                throw new FormatException("ui.oidc.admin_claim.values must not be empty when ui.oidc.admin_claim.name is set");
+            if (Ui.Oidc.AdminClaim is { Name.Length: > 0 } claim &&
+                (claim.Values.Count == 0 || claim.Values.Any(string.IsNullOrWhiteSpace)))
+                throw new FormatException("ui.oidc.admin_claim.values must be one or more non-blank values " +
+                                           "when ui.oidc.admin_claim.name is set");
         }
 
         if (Mqtt != null)

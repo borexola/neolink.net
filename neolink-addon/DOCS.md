@@ -167,7 +167,10 @@ Two pieces, both on the add-on's Options page or in `config.json`:
 2. **The client secret** is the `oidc_client_secret` option (a `password` field,
    masked in the UI). It reaches the app as an environment variable and is
    **never written into `config.json`**, never returned by the API and never
-   logged. Leave it empty to keep OIDC off even if the block above is present.
+   logged. Leave it empty while `"enabled"` is false; if `"enabled"` is true
+   and the secret is missing, neolink refuses to start until it is set — a
+   sign-in boundary that was asked for must not silently fall back to local
+   passwords only.
 
 Register a **confidential** ("web app") client at your provider with its
 redirect URI pointed at this add-on's public address plus `/signin-oidc`.

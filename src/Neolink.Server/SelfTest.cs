@@ -12284,6 +12284,17 @@ public static class SelfTest
                 AssertEq(t.ClientId, "neolink");
                 AssertEq(string.Join(",", t.Scopes), "openid");
 
+                // Key order inside admin_claim must not matter: a file written with the
+                // values BEFORE the name loses nothing (the name used to discard them).
+                File.WriteAllText(tmp, """
+                    { "cameras": [], "ui": { "oidc": {
+                        "enabled": true, "authority": "https://idp.example.com", "client_id": "x",
+                        "admin_claim": { "values": ["admins"], "name": "groups" } } } }
+                    """);
+                var k = NeolinkConfig.Load(tmp).Ui.Oidc;
+                Assert(k.AdminClaim?.Name == "groups", "…the name survives the order");
+                Assert(string.Join(",", k.AdminClaim!.Values) == "admins", "…and so do the values");
+
                 // Misconfigurations fail at load with a clear reason, never silently:
                 void ExpectFormat(string json, string needle)
                 {
@@ -12297,7 +12308,8 @@ public static class SelfTest
                 ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "not a url" } } }""", "not a valid http(s) address");
                 ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "https://idp.example.com" } } }""", "client_id is required");
                 ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "https://idp.example.com", "client_id": "x", "scopes": ["profile"] } } }""", "openid");
-                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "https://idp.example.com", "client_id": "x", "admin_claim": { "name": "groups" } } } }""", "admin_claim.values must not be empty");
+                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "https://idp.example.com", "client_id": "x", "admin_claim": { "name": "groups" } } } }""", "must be one or more non-blank values");
+                ExpectFormat("""{ "cameras": [], "ui": { "oidc": { "enabled": true, "authority": "https://idp.example.com", "client_id": "x", "admin_claim": { "name": "groups", "values": ["   "] } } } }""", "must be one or more non-blank values");
 
                 // The client secret is NOT in the file — it is the environment's. Missing or
                 // blank, startup fails with a message that names the variable and leaks nothing.
@@ -12318,34 +12330,46 @@ public static class SelfTest
             }
         });
 
-        Test("oidc handoff codes: single-use and short-lived", () =>
+        Test("oidc handoff codes: single-use, challenge-bound and short-lived", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
             try
             {
+                const string iss = "https://idp.example.com";
                 var store = new Web.UserStore(dir);
-                var user = store.Add("alice", "correct horse battery", admin: true);
+                store.Add("alice", "correct horse battery", admin: true);
+                Assert(store.SetIdentity("alice", iss, "sub-alice"), "the test identity is linked to alice");
                 var hand = new Web.OidcHandoffStore(); // default 60 s life
 
-                var code = hand.Issue(user, store);
+                var (code, challenge) = hand.Issue(iss, "sub-alice", "Alice", adminClaimed: false);
                 Assert(code.Length >= 40, "the code itself is unguessable (256 bits of randomness)");
+                Assert(challenge.Length >= 40, "…and so is the browser half it's bound to");
 
-                var got = hand.Redeem(code);
-                Assert(got != null && got.Value.User == "alice" && got.Value.Admin, "a fresh code redeems for its user");
-                // The token it redeems into is an ordinary Neolink session token.
-                Assert(store.ValidateToken(got!.Value.Token) is { Name: "alice" },
-                    "the redeemed token validates against the store like a local-login token");
+                // The code WITHOUT its challenge (a URL copied from logs or a link) redeems
+                // nothing — and is not thereby spent for the browser that owns the cookie.
+                Assert(hand.Redeem(code, "someone-else") == null,
+                    "possession of the code alone can't be redeemed");
+                var got = hand.Redeem(code, challenge);
+                Assert(got != null && got.Value.Issuer == iss && got.Value.Subject == "sub-alice",
+                    "the code together with its challenge redeems for its identity");
+                // The endpoint turns the redeemed identity into an account and a token; do
+                // it the same way here to prove the pair carries everything that step needs.
+                var user = store.LinkOidc(got!.Value.Issuer, got.Value.Subject, got.Value.PreferredName,
+                    provision: true, grantAdmin: got.Value.AdminClaimed);
+                Assert(user is { Name: "alice" } && store.ValidateToken(store.IssueToken(user)) is { Name: "alice" },
+                    "the redeemed identity resolves to its linked account with a valid token");
 
-                Assert(hand.Redeem(code) == null, "replay: the code was already spent");
-                AssertEq(hand.Redeem("never-issued"), null);
-                AssertEq(hand.Redeem(null), null);
+                Assert(hand.Redeem(code, challenge) == null, "replay: the code was already spent");
+                AssertEq(hand.Redeem("never-issued", challenge), null);
+                AssertEq(hand.Redeem(null, challenge), null);
 
                 // An unspent code dies with its life.
                 var quick = new Web.OidcHandoffStore(TimeSpan.FromMilliseconds(150));
-                var dead = quick.Issue(user, store);
+                var (deadCode, deadChallenge) = quick.Issue(iss, "sub-dead", null, adminClaimed: false);
                 Thread.Sleep(250);
-                Assert(quick.Redeem(dead) == null, "an expired code is worthless even if it was never spent");
+                Assert(quick.Redeem(deadCode, deadChallenge) == null,
+                    "an expired code is worthless even if it was never spent");
             }
             finally { try { Directory.Delete(dir, recursive: true); } catch { } }
         });
@@ -12363,6 +12387,13 @@ public static class SelfTest
                 // an account — the local first-run door has to stay reachable.
                 Assert(store.LinkOidc(iss, "sub-1", "alice", provision: true, grantAdmin: false) == null,
                     "with no local admin yet, provisioning refuses (no accidental admin)");
+                // …and neither may it when the identity DOES match a configured admin claim:
+                // the very first account always comes through the local setup door. Refusing
+                // (not downgrading to non-admin) matters — creating anything here would close
+                // that door and could leave the system with no administrator at all.
+                Assert(store.LinkOidc(iss, "sub-0", "eve", provision: true, grantAdmin: true) == null,
+                    "an admin claim cannot create the FIRST account on a fresh install");
+                Assert(store.List().Count == 0, "…and nothing was written: the store is still empty");
 
                 store.Add("admin", "correct horse battery", admin: true);
 
@@ -12372,6 +12403,8 @@ public static class SelfTest
                     "the provisioned account is not an administrator (and the name is sanitized)");
                 Assert(alice!.Hash.Length == 0, "…and it carries no local password");
                 Assert(store.Verify("AliceExample", "anything") == null, "so a password login against it is impossible");
+                Assert(alice.Cameras is { Count: 0 },
+                    "…and it sees NO cameras until an admin grants them (default-deny, not all)");
 
                 // …and every later sign-in of the same identity resolves to THAT account.
                 Assert(ReferenceEquals(store.FindByIdentity(iss, "sub-1"), alice),
@@ -12395,6 +12428,19 @@ public static class SelfTest
                 Assert(clash!.Name.StartsWith("aliceexample-", StringComparison.OrdinalIgnoreCase),
                     "…and the collision gets a disambiguating suffix");
 
+                // …and the guarantee holds even when the suffixed name itself is taken: the
+                // generator walks candidates until one is free, so two records may never share
+                // one name no matter what an administrator named their accounts.
+                var fp = Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(
+                        Encoding.UTF8.GetBytes(iss + "\u001f" + "sub-7")))[..8].ToLowerInvariant();
+                store.Add("clash", "a password 99", admin: false);
+                store.Add($"clash-{fp}1", "another pass 42", admin: false);
+                var clash2 = store.LinkOidc(iss, "sub-7", "clash", provision: true, grantAdmin: false);
+                Assert(clash2 != null, "a doubly-taken name still provisions an account");
+                Assert(store.List().Where(x => string.Equals(x.Name, clash2!.Name, StringComparison.OrdinalIgnoreCase)).Count() == 1,
+                    "…on a name no other record carries");
+
                 // Provisioning off (the default): only admin-linked identities may sign in.
                 Assert(store.LinkOidc(iss, "sub-4", "carol", provision: false, grantAdmin: false) == null,
                     "provisioning off refuses unknown identities");
@@ -12402,6 +12448,13 @@ public static class SelfTest
                 // Claim-based admin is an explicit opt-in and it does exactly what it says.
                 Assert(store.LinkOidc(iss, "sub-5", "boss", provision: true, grantAdmin: true) is { Admin: true },
                     "the configured claim may grant admin");
+
+                // …and such an admin IS revocable through the product: an admin account may be
+                // deleted while another admin remains (the leaver's tokens die with the record),
+                // but never down to zero admins — somebody must still manage users locally.
+                Assert(store.Delete("boss"), "a claim-granted admin can be deleted while another admin exists");
+                AssertEq(store.FindByIdentity(iss, "sub-5"), null);
+                Assert(!store.Delete("admin"), "but the last remaining admin account can never be deleted");
 
                 // Admin link/unlink on EXISTING accounts (what the API endpoints wrap).
                 var dave = store.Add("dave", "another pass 42", admin: false);
@@ -12414,6 +12467,17 @@ public static class SelfTest
                 catch (ArgumentException) { }
                 Assert(store.UnlinkIdentity("dave"), "…but dave has a local password, so his link comes off cleanly");
                 AssertEq(store.FindByIdentity(iss, "sub-6"), null);
+
+                // Changing an account's identity rotates its token generation: tokens issued
+                // under the old link stop validating immediately (unlinking rotates too), and
+                // the account signs in again under whatever identity now belongs to it.
+                var eva = store.Add("eva", "one more pass 7", admin: false);
+                Assert(store.SetIdentity("eva", iss, "sub-8"), "linking eva to her identity");
+                var stale = store.IssueToken(eva);
+                store.SetIdentity("eva", iss, "sub-9"); // re-link: the old link is gone
+                AssertEq(store.ValidateToken(stale), null);
+                Assert(store.ValidateToken(store.IssueToken(store.FindByIdentity(iss, "sub-9")!)) != null,
+                    "…and she can still sign in, under the identity that now belongs to her");
 
                 // Garbage in the identity fields is refused before it touches the store.
                 try { store.LinkOidc("", "sub", null, provision: true, grantAdmin: false); Assert(false, "an empty issuer is refused"); }
@@ -12533,14 +12597,45 @@ public static class SelfTest
                     var q1 = OidcFlow(brA, portA);
                     AssertEq<string?>(q1["oidc_error"], null);
                     var code1 = q1["oidc"]!;
-                    var ex1 = PostJson(brA.Http, "/api/auth/oidc/exchange", $$"""{"code":"{{code1}}"}""");
+                    // A STOLEN copy of the code — e.g. captured from a URL-logging proxy — holds
+                    // only one half of the pair: without the challenge cookie this response set,
+                    // it redeems nothing…
+                    using var thief = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{portA}") };
+                    AssertEq((int)PostRaw(thief, "/api/auth/oidc/exchange", $$"""{"code":"{{code1}}"}""").StatusCode, 401);
+                    // …and the attempt does not burn the sign-in for the browser that owns both halves.
+                    var (ok1, ex1) = brA.PostJson("/api/auth/oidc/exchange", $$"""{"code":"{{code1}}"}""");
+                    Assert(ok1, "the browser holding both code and challenge redeems its own sign-in");
                     AssertEq(ex1.GetProperty("user").GetString(), "AliceExample");
                     Assert(!ex1.GetProperty("admin").GetBoolean(), "a provisioned account is not an administrator");
                     var tok1 = ex1.GetProperty("token").GetString()!;
 
                     // The token it redeems into is an ordinary Neolink session token: the existing
-                    // middleware accepts it for the API exactly as a local login would.
+                    // middleware accepts it for the API exactly as a local login would — and the
+                    // provisioned account sees NO cameras yet (default-deny, until granted).
+                    AssertEq(GetJson(brA.Http, $"/api/cameras?token={Uri.EscapeDataString(tok1)}").GetArrayLength(), 0);
+
+                    // Default-deny reaches the SHARED resources too: an account without camera
+                    // access may sign in, but it reads neither this host's storage summary nor
+                    // its stats until an admin grants it something (a provisioned stranger from
+                    // the whole IdP is not a household member). The bookmark writes are gated by
+                    // the same check; their endpoints need a recording root, which this stub server
+                    // deliberately has none.
+                    AssertEq((int)brA.Http.GetAsync($"/api/storage?token={Uri.EscapeDataString(tok1)}").Result.StatusCode, 403);
+
+                    // …until an admin grants them with the Users tab's per-account camera list.
+                    var adminLoginA = PostJson(brA.Http, "/api/auth/login", """{"username":"admin","password":"correct horse battery"}""");
+                    var tokAdminA = adminLoginA.GetProperty("token").GetString()!;
+                    using var grantRes = brA.Http.Send(new HttpRequestMessage(HttpMethod.Put,
+                        $"/api/users/AliceExample/cameras?token={Uri.EscapeDataString(tokAdminA)}")
+                    {
+                        Content = new StringContent("""{"cameras":["oidccam"]}""", Encoding.UTF8, "application/json"),
+                    });
+                    AssertEq((int)grantRes.StatusCode, 200);
                     AssertEq(GetJson(brA.Http, $"/api/cameras?token={Uri.EscapeDataString(tok1)}").GetArrayLength(), 1);
+
+                    // …and the grant opens the shared resources for the same account at once.
+                    Assert((int)brA.Http.GetAsync($"/api/storage?token={Uri.EscapeDataString(tok1)}").Result.StatusCode != 403,
+                        "storage summary is reachable again after the camera grant");
 
                     // The handoff code was single-use: a replay (or a stranger's code) signs nobody in.
                     AssertEq((int)PostRaw(brA.Http, "/api/auth/oidc/exchange", $$"""{"code":"{{code1}}"}""").StatusCode, 401);
@@ -12555,7 +12650,7 @@ public static class SelfTest
                     idp.Sub = "bob-456";
                     idp.PreferredUsername = "";
                     var q2 = OidcFlow(brA, portA);
-                    var ex2 = PostJson(brA.Http, "/api/auth/oidc/exchange", $$"""{"code":"{{q2["oidc"]}}"}""");
+                    var (_, ex2) = brA.PostJson("/api/auth/oidc/exchange", $$"""{"code":"{{q2["oidc"]}}"}""");
                     Assert(ex2.GetProperty("user").GetString()!.StartsWith("user-"),
                         "a useless claim becomes a stable fingerprint name");
 
@@ -12635,17 +12730,34 @@ public static class SelfTest
                             Encoding.UTF8, "application/json"),
                     });
                     AssertEq((int)putRes.StatusCode, 200);
+                    // Linking (or unlinking) your OWN account rotates that token generation, so the
+                    // session that performed it dies — the endpoint hands back a fresh token in
+                    // exactly this case, which must validate against the rotated generation.
+                    var reissued = System.Text.Json.JsonDocument.Parse(putRes.Content.ReadAsStringAsync().Result);
+                    Assert(reissued.RootElement.TryGetProperty("token", out var reTok)
+                        && reTok.ValueKind == System.Text.Json.JsonValueKind.String,
+                        "linking your own row answers with a replacement token");
                     putRes.Dispose();
+                    if (reissued.RootElement.TryGetProperty("token", out var rt2))
+                        Assert(storeB.ValidateToken(rt2.GetString()!) is { Admin: true },
+                            "…and that replacement token validates as this admin");
+
+                    // The link rotated admin's token generation — including the session that
+                    // performed it: from this moment tokB is dead (re-linking kills outstanding
+                    // sessions by design), so the rest of the flow signs in again.
+                    AssertEq((int)brB.Http.GetAsync($"/api/users?token={Uri.EscapeDataString(tokB)}").Result.StatusCode, 401);
+                    var login2 = PostJson(brB.Http, "/api/auth/login", """{"username":"admin","password":"correct horse battery"}""");
+                    var tokB2 = login2.GetProperty("token").GetString()!;
 
                     // …and the same identity now signs in as that account, with its own rights.
                     var q6 = OidcFlow(brB, portB);
                     AssertEq<string?>(q6["oidc_error"], null);
-                    var ex6 = PostJson(brB.Http, "/api/auth/oidc/exchange", $$"""{"code":"{{q6["oidc"]}}"}""");
+                    var (_, ex6) = brB.PostJson("/api/auth/oidc/exchange", $$"""{"code":"{{q6["oidc"]}}"}""");
                     AssertEq(ex6.GetProperty("user").GetString(), "admin");
                     Assert(ex6.GetProperty("admin").GetBoolean(), "the linked account's own rights apply");
 
                     // …and a NON-admin may never touch the identity links.
-                    PostJson(brB.Http, $"/api/users?token={Uri.EscapeDataString(tokB)}",
+                    PostJson(brB.Http, $"/api/users?token={Uri.EscapeDataString(tokB2)}",
                         """{"username":"carol","password":"correct horse battery"}""");
                     var carol = PostJson(brB.Http, "/api/auth/login", """{"username":"carol","password":"correct horse battery"}""");
                     var tokC = carol.GetProperty("token").GetString()!;
@@ -12658,9 +12770,17 @@ public static class SelfTest
                     AssertEq((int)denied.StatusCode, 403);
                     denied.Dispose();
 
+                    // The admin revocation rule holds through the API too: server B has exactly one
+                    // admin, so deleting it is refused (an admin IS deletable while another admin
+                    // remains — that half is covered at store level).
+                    var delDenied = brB.Http.Send(new HttpRequestMessage(HttpMethod.Delete,
+                        $"/api/users/admin?token={Uri.EscapeDataString(tokB2)}"));
+                    AssertEq((int)delDenied.StatusCode, 400);
+                    delDenied.Dispose();
+
                     // The admin user list exposes exactly what users.json stores — the pair and
                     // nothing else of the provider — and an unlinked account reports null.
-                    var usersB = GetJson(brB.Http, $"/api/users?token={Uri.EscapeDataString(tokB)}");
+                    var usersB = GetJson(brB.Http, $"/api/users?token={Uri.EscapeDataString(tokB2)}");
                     var adminRowB = usersB.EnumerateArray().First(e => e.GetProperty("name").GetString() == "admin");
                     AssertEq(adminRowB.GetProperty("identity").GetProperty("issuer").GetString(), idp.Issuer);
                     AssertEq(adminRowB.GetProperty("identity").GetProperty("subject").GetString(), "stranger-9");
@@ -13899,6 +14019,16 @@ public static class SelfTest
                 foreach (var set in sets)
                     _cookies.SetCookies(uri, set);   // the framework's own Set-Cookie parser
             return res;
+        }
+
+        /// <summary>POSTs JSON the way the real browser does — carrying the stored cookies —
+        /// and parses the answer. (The raw <see cref="Http"/> client sends no cookies, which is
+        /// fine for token-authenticated data calls but not for the handoff exchange.)</summary>
+        public (bool Ok, System.Text.Json.JsonElement Body) PostJson(string url, string json)
+        {
+            using var res = Send(HttpMethod.Post, url, new StringContent(json, Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+            return (res.IsSuccessStatusCode,
+                System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(res.Content.ReadAsStringAsync().GetAwaiter().GetResult())!);
         }
 
         /// <summary>RFC 6265 path-match: same path, or a prefix ending in '/' (or followed by '/').</summary>

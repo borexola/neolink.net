@@ -2796,6 +2796,25 @@
                 }
             } catch (e) { }
         },
+        // The OIDC handoff exchange, made by the BROWSER rather than the circuit: the
+        // code's one-time challenge travels as an HttpOnly cookie, which only a
+        // same-origin browser request carries. Returns { ok, body } so the component
+        // can tell "expired/refused" from "network died" without parsing errors itself.
+        async exchangeOidc(code) {
+            try {
+                const r = await fetch('/api/auth/oidc/exchange', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code }),
+                });
+                let body = {};
+                try { body = await r.json(); } catch (e) { }
+                return { ok: r.ok, body };
+            } catch (e) {
+                return { ok: false, body: {} };
+            }
+        },
 
         // ---- UI language ----------------------------------------------------
         // A cookie, not localStorage: the circuit that renders the page is created

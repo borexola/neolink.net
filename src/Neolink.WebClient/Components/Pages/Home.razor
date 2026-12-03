@@ -1402,7 +1402,9 @@
                                                         @onclick="() => EditUserCameras(u)">@T["cameras…"]</button>
                                             }
                                             <button class="chip" @onclick="() => { _pwEditUser = u.Name; _pwEditPass = string.Empty; _camsEditUser = null; _idpEditUser = null; }">@T["password…"]</button>
-                                            @if (!u.Admin)
+                                            // Admins are deletable too — a claim-granted admin who left must be
+                                            // removable from the product — but never down to zero admins.
+                                            @if (!u.Admin || _uiUsers.Count(x => x.Admin) > 1)
                                             {
                                                 <button class="chip chip-danger" @onclick="() => DeleteUserAsync(u.Name)">@T["delete"]</button>
                                             }
@@ -4626,7 +4628,15 @@
                 _oidcStarted = true;
                 // opt-in ui.oidc.auto_redirect: straight to the provider, with a beat and an
                 // escape back to local sign-in (the login overlay is on screen during it).
-                _oidcAutoPending = _authEnabled && _oidcEnabled && _oidcAutoRedirect && _authUser == null;
+                // Never arm when this load just came back from a REFUSED sign-in (an
+                // oidc_error param, or the handoff exchange failing): the IdP session is
+                // still live, so redirecting would only bounce the same identity straight
+                // back to the same error. And never after this tab has opted out — that
+                // choice lives in sessionStorage and survives a refresh.
+                bool oidcAutoOptOut = false;
+                try { oidcAutoOptOut = await JS.InvokeAsync<string?>("neolink.ssGet", OidcAutoRedirectOffKey) == "1"; } catch { }
+                _oidcAutoPending = _authEnabled && _oidcEnabled && _oidcAutoRedirect && _authUser == null
+                    && _oidcError == null && _loginError == null && !oidcAutoOptOut;
                 if (_oidcAutoPending)
                     _ = OidcAutoRedirectAsync();
                 StateHasChanged();
@@ -4824,6 +4834,10 @@
     /// <summary>Dismissal keys carry the server address: another deployment warns afresh.</summary>
     private string SetupDismissKey => $"neolink.setupDismissed:{_server.TrimEnd('/')}";
     private string SecWarnDismissKey => $"neolink.secWarnDismissed:{_server.TrimEnd('/')}";
+    // sessionStorage, not localStorage: opting out of the auto-redirect is a per-tab
+    // choice ("let me check local sign-in in this tab"), and it must survive a refresh
+    // of that tab or the escape link would re-arm the hop.
+    private string OidcAutoRedirectOffKey => $"neolink.oidcAutoRedirectOff:{_server.TrimEnd('/')}";
 
     private async Task DismissSecWarnAsync()
     {
@@ -5207,15 +5221,29 @@
         await JS.InvokeVoidAsync("neolink.stripUrlParam", "oidc_error");
         try
         {
-            var req = ApiRequest(HttpMethod.Post, "/api/auth/oidc/exchange");
-            req.Content = JsonContent.Create(new { code = Uri.UnescapeDataString(m.Groups[1].Value) });
-            using var res = await Http.SendAsync(req);
-            if (!res.IsSuccessStatusCode)
+            // The exchange is a BROWSER call (JS fetch), not the circuit's loopback client:
+            // the code's one-time challenge travels as an HttpOnly cookie, and only the
+            // browser that received the callback holds it. A request made by this server
+            // process would arrive cookie-less and turn every real sign-in into an
+            // "expired link" error.
+            var res = await JS.InvokeAsync<JsonElement>("neolink.exchangeOidc", Uri.UnescapeDataString(m.Groups[1].Value));
+            if (!res.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
             {
                 _loginError = T["The sign-in link expired: try again."];
                 return;
             }
-            await AcceptTokenAsync(await res.Content.ReadFromJsonAsync<ApiAuthToken>());
+            // The endpoint answers {"token","user","admin"} (lowercase, like every other
+            // API response): read the fields explicitly instead of assuming an option set.
+            var body = res.GetProperty("body");
+            var token = body.TryGetProperty("token", out var t) ? t.GetString() ?? "" : "";
+            if (token.Length == 0)
+            {
+                _loginError = T["The sign-in link could not be completed: try again."];
+                return;
+            }
+            await AcceptTokenAsync(new ApiAuthToken(token,
+                body.TryGetProperty("user", out var u2) ? u2.GetString() ?? "" : "",
+                body.TryGetProperty("admin", out var a2) && a2.ValueKind == JsonValueKind.True));
         }
         catch
         {
@@ -5229,7 +5257,8 @@
     private async Task OidcStartAsync() => await JS.InvokeVoidAsync("neolink.locationHref", "/oidc/start");
 
     /// <summary>While auto-redirect is pending the login overlay says so and offers the
-    /// escape; taking it cancels the hop for good (it must not re-arm on a refresh).</summary>
+    /// escape; taking it cancels the hop for this tab (the opt-out is remembered in
+    /// sessionStorage, so a refresh must not re-arm it).</summary>
     private async Task OidcAutoRedirectAsync()
     {
         await Task.Delay(TimeSpan.FromSeconds(1.5));
@@ -5237,9 +5266,10 @@
         await JS.InvokeVoidAsync("neolink.locationHref", "/oidc/start");
     }
 
-    private void CancelOidcAutoRedirect()
+    private async Task CancelOidcAutoRedirect()
     {
         _oidcAutoPending = false;
+        try { await JS.InvokeVoidAsync("neolink.ssSet", OidcAutoRedirectOffKey, "1"); } catch { }
     }
 
     private async Task LoginAsync()
@@ -5576,7 +5606,10 @@
         if (!res.IsSuccessStatusCode)
             _usersError = await ApiErrorAsync(res) ?? T["cannot link the identity"];
         else
+        {
+            await AdoptReissuedTokenAsync(res);
             _idpEditUser = null;
+        }
         await LoadUsersAsync();
     }
 
@@ -5586,7 +5619,24 @@
         using var res = await Http.SendAsync(ApiRequest(HttpMethod.Delete, $"/api/users/{Uri.EscapeDataString(name)}/identity"));
         if (!res.IsSuccessStatusCode)
             _usersError = await ApiErrorAsync(res) ?? T["cannot unlink the identity"];
+        else
+            await AdoptReissuedTokenAsync(res);
         await LoadUsersAsync();
+    }
+
+    /// <summary>Linking or unlinking an identity rotates that account's token generation —
+    /// including THIS session when the admin acted on their own row. The server hands back a
+    /// fresh token in exactly that case; adopting it keeps the page signed in instead of
+    /// dropping to "signed out" one request later.</summary>
+    private async Task AdoptReissuedTokenAsync(HttpResponseMessage res)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            if (doc.RootElement.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String)
+                _authToken = t.GetString();
+        }
+        catch { /* no token in the reply: somebody else's row, nothing to adopt */ }
     }
 
     // ------------------------------------------------------------ sign-in protection

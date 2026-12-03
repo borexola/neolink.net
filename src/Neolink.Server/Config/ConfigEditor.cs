@@ -190,6 +190,22 @@ public static class ConfigEditor
         return items;
     }
 
+    /// <summary>Parses a user-typed list where whitespace IS part of the value: claim
+    /// values like "Domain Admins" must stay one item. Commas, semicolons and line breaks
+    /// separate entries; each is trimmed, empties are dropped (an empty value would match
+    /// an empty claim), duplicates collapse, order is kept, 16 max.</summary>
+    public static List<string> ParseExactStringList(string text)
+    {
+        var items = new List<string>();
+        foreach (var tok in text.Split(new[] { ',', ';', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!items.Contains(tok, StringComparer.Ordinal)) items.Add(tok);
+        }
+        if (items.Count > 16)
+            throw new FormatException("at most 16 items");
+        return items;
+    }
+
     /// <summary>
     /// Applies a mutation to the raw config document, validates the result and
     /// atomically replaces the file. Throws <see cref="FormatException"/> when the

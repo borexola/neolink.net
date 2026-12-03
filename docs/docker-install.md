@@ -121,7 +121,8 @@ unchanged. Full field reference: [configuration.md](configuration.md#sign-in-wit
     environment:
       - TZ=Europe/London
       # OIDC only: the client secret lives in the environment, never in
-      # config.json or the logs. Empty/unset = OIDC stays disabled.
+      # config.json or the logs. Leave it unset while "enabled" is false; with
+      # "enabled": true a missing or blank secret REFUSES STARTUP (loudly), by design.
       - NEOLINK_OIDC_CLIENT_SECRET=change-me
 ```
 

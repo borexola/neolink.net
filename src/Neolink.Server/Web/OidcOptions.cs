@@ -58,8 +58,9 @@ public sealed class OidcOptions
             return "ui.oidc.client_id is required when ui.oidc.enabled is true";
         if (!o.Scopes.Any(s => string.Equals(s, "openid", StringComparison.OrdinalIgnoreCase)))
             return "ui.oidc.scopes must include \"openid\"";
-        if (!string.IsNullOrWhiteSpace(o.AdminClaimName) && o.AdminClaimValues.Count == 0)
-            return "ui.oidc.admin_claim.values must not be empty when ui.oidc.admin_claim.name is set";
+        if (!string.IsNullOrWhiteSpace(o.AdminClaimName) &&
+            (o.AdminClaimValues.Count == 0 || o.AdminClaimValues.Any(string.IsNullOrWhiteSpace)))
+            return "ui.oidc.admin_claim.values must be one or more non-blank values when ui.oidc.admin_claim.name is set";
         if (string.IsNullOrWhiteSpace(o.ClientSecret))
             return $"the client secret is missing: set the {SecretEnvVar} environment variable " +
                    "(it is never stored in config.json)";

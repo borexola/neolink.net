@@ -230,6 +230,9 @@ public static class WebApi
     // callback answers with a one-shot handoff code (see OidcHandoffStore) instead.
     private const string OidcScheme = "neolink-oidc";
     private const string OidcSignInScheme = "neolink-oidc-signin";
+    /// <summary>HttpOnly cookie carrying the handoff CHALLENGE: a code is only redeemable
+    /// by the browser this response set it on, so a logged URL can't be replayed elsewhere.</summary>
+    private const string OidcHandoffCookie = ".Neolink.OidcHandoff";
 
     private sealed record LedRequest(string? State, string? LightState,
         string? DoorbellLightState, int? IrBrightness);
@@ -530,19 +533,24 @@ public static class WebApi
         // which account.
         var oidc = o.Oidc is { Enabled: true } ? o.Oidc : null;
         OidcHandoffStore? oidcHandoffs = null;
+        bool oidcProvision = false;
         if (oidc is { } o2)
         {
-            // Behind a TLS-terminating reverse proxy the framework's protocol cookies
+            // Behind a TLS-terminating reverse proxy, the framework's protocol cookies
             // (SameSite=None, Secure) and the provider's redirect_uri need the EXTERNAL
-            // scheme and host. Those come from forwarded headers, so trust them exactly
-            // like LoginGuard trusts X-Forwarded-For: only a direct peer that is itself
-            // local (a proxy on this network) may vouch for them; a stranger's headers
-            // are dropped by the middleware before anything reads the request.
+            // scheme. That comes from X-Forwarded-Proto, trusted exactly like LoginGuard
+            // trusts X-Forwarded-For: only a direct peer that is itself local (a proxy on
+            // this network) may vouch for it; a stranger's headers are dropped by the
+            // middleware before anything reads the request. The host is deliberately NOT
+            // taken from X-Forwarded-Host: browsers happily send arbitrary X-Forwarded-*
+            // headers, so any page opened in a LAN visitor's browser could then rewrite
+            // Request.Host and flip the cross-site-Origin guard on first-run setup and
+            // admin reset. redirect_uri uses the host of the request as received — a
+            // proxy must forward the original Host header, which is its standard behavior.
             builder.Services.Configure<Microsoft.AspNetCore.Builder.ForwardedHeadersOptions>(f =>
             {
                 f.ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor
-                    | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto
-                    | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedHost;
+                    | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto;
                 // Same trust rule as LoginGuard: a forwarded header is only honored when the
                 // direct peer is local (a proxy on this network). The middleware drops
                 // everything else before scheme/host are read.
@@ -605,10 +613,13 @@ public static class WebApi
                         OnTokenValidated = context =>
                         {
                             var (issuer, subject) = OidcIdentityOf(context);
-                            // sub is the stable half of our account key: it must be present AND
-                            // bounded. A provider that emits an empty or runaway sub would map
-                            // every one of its users onto the same Neolink account.
-                            if (issuer.Length == 0 || subject is not { Length: > 0 and <= 256 })
+                            // sub is the stable half of our account key: it must be present, real
+                            // content (not whitespace) AND bounded. A provider that emits an
+                            // empty or runaway sub would map every one of its users onto the
+                            // same Neolink account — so all of those are the same failure.
+                            if (string.IsNullOrWhiteSpace(issuer)
+                                || string.IsNullOrWhiteSpace(subject)
+                                || subject.Length > 256)
                             {
                                 Log.Warn("OIDC sign-in failed: the validated ID token carries no usable issuer or subject");
                                 context.Response.Redirect("/?oidc_error=failed");
@@ -624,11 +635,16 @@ public static class WebApi
                             bool admin = o2.AdminClaimName is { Length: > 0 } claim
                                 && principal?.FindAll(claim)
                                     .Any(c => o2.AdminClaimValues.Any(v => v.Trim() == c.Value?.Trim())) == true;
-                            var user = userStore.LinkOidc(issuer, subject,
-                                preferredName: principal?.FindFirst("preferred_username")?.Value
-                                    ?? principal?.FindFirst("name")?.Value,
-                                provision: o2.ProvisionUsers, grantAdmin: admin);
-                            if (user == null)
+                            // Read-only here, on purpose: the callback creates NOTHING. An
+                            // identity that is linked now — or may be provisioned later — earns
+                            // a handoff code; every other sign-in is refused before any side
+                            // effect. The account itself is looked up or created at exchange
+                            // time, after the challenge has proven who redeems, so a sign-in
+                            // that never completes (a burned link, a closed tab) leaves no
+                            // trace in the user store.
+                            var preferred = principal?.FindFirst("preferred_username")?.Value
+                                ?? principal?.FindFirst("name")?.Value;
+                            if (userStore.FindByIdentity(issuer, subject) == null && !oidcProvision)
                             {
                                 // An identity no account is linked to, and provisioning refuses it.
                                 Log.Warn("OIDC sign-in refused: no account is linked to this identity");
@@ -636,10 +652,22 @@ public static class WebApi
                                 context.HandleResponse();
                                 return Task.CompletedTask;
                             }
-                            var code = oidcHandoffs!.Issue(user, userStore);
-                            Log.Info($"OIDC sign-in: '{user.Name}'{(user.Admin ? " (admin)" : "")}");
+                            var (code, challenge) = oidcHandoffs!.Issue(issuer, subject, preferred, admin);
                             // The CODE (never a token) rides the page URL for a moment; the UI
                             // exchanges it and rewrites the address bar in the same breath.
+                            // This response also sets the code's challenge as an HttpOnly
+                            // cookie on the same path the exchange will use: only THIS browser
+                            // holds both halves, so a code copied from a logged URL or pasted
+                            // link is useless on its own (and refusing it does not burn the
+                            // real sign-in).
+                            context.Response.Cookies.Append(OidcHandoffCookie, challenge, new Microsoft.AspNetCore.Http.CookieOptions
+                            {
+                                HttpOnly = true,
+                                Secure = true,               // .NET 10: the old CookieSecurePolicy is gone; this is the Always behavior
+                                SameSite = SameSiteMode.Lax, // first-party XHR back to /api
+                                Path = "/api/auth/oidc/exchange",
+                                MaxAge = oidcHandoffs.Ttl,
+                            });
                             // We steer the framework's OWN final redirect rather than handling
                             // the response: HandleResponse() would short-circuit the pipeline
                             // right here, skipping ValidateTokenResponse, which runs AFTER this
@@ -671,6 +699,7 @@ public static class WebApi
                     };
                 });
             oidcHandoffs = new OidcHandoffStore();
+            oidcProvision = o2.ProvisionUsers; // consumed by the exchange endpoint below (outside this block's scope)
         }
 
         var app = builder.Build();
@@ -791,6 +820,15 @@ public static class WebApi
             LimitOf(user) is not { } only || (camera != null && only.Contains(camera));
         HashSet<string>? CameraLimit(HttpContext ctx) => LimitOf(ctx.Items["authUser"] as UserRecord);
         bool CanSee(HttpContext ctx, string? camera) => Sees(ctx.Items["authUser"] as UserRecord, camera);
+        // The shared, non-camera resources (the bookmark list, the storage summary, the
+        // host's stats): any signed-in account may use them EXCEPT one with no camera
+        // access yet — what auto-provisioning creates. A provisioned stranger from the
+        // whole identity provider signs in and sees nothing else until an admin grants
+        // it cameras; it must not write into the shared bookmarks or read this host's
+        // disk paths and counters on day one. (Cameras null = "all", so only the empty
+        // grant — never a legacy account — is kept out.)
+        bool MayUseShared(HttpContext ctx) =>
+            ctx.Items["authUser"] is UserRecord { } u && (u.Admin || u.Cameras == null || u.Cameras.Count > 0);
 
         // Cancels a long-lived socket within seconds of its camera leaving the account's limit.
         static async Task WhileVisibleAsync(UserRecord? user, string camera, CancellationTokenSource session)
@@ -968,10 +1006,21 @@ public static class WebApi
             // The callback's one-shot code is exchanged here, and only here, for a normal
             // session token: single-use, about a minute old, never seen again. A wrong or
             // spent code is indistinguishable from an expired one — 401 either way.
-            app.MapPost("/api/auth/oidc/exchange", (OidcExchangeRequest req) =>
-                handoffs.Redeem(req?.Code) is { } got
-                    ? Results.Json(new { token = got.Token, user = got.User, admin = got.Admin })
-                    : Results.Json(new { error = "sign-in link expired or already used: try again" }, statusCode: 401));
+            app.MapPost("/api/auth/oidc/exchange", (OidcExchangeRequest req, HttpContext ctx) =>
+            {
+                // The code AND its cookie: a copy of the URL alone (logged proxy, pasted link)
+                // can't redeem, because only the browser that received the redirect holds both.
+                if (handoffs.Redeem(req?.Code, ctx.Request.Cookies.TryGetValue(OidcHandoffCookie, out var ch) ? ch : null) is not { } got)
+                    return Results.Json(new { error = "sign-in link expired or already used: try again" }, statusCode: 401);
+                // The account is looked up — or provisioned, for the last time — HERE, after
+                // the challenge proved this request comes from the browser that owns the
+                // sign-in. A refused or abandoned exchange therefore created nothing.
+                var user = userStore.LinkOidc(got.Issuer, got.Subject, got.PreferredName, oidcProvision, got.AdminClaimed);
+                if (user == null)
+                    return Results.Json(new { error = "this identity has no account to sign in with: try again" }, statusCode: 401);
+                Log.Info($"OIDC sign-in: '{user.Name}'{(user.Admin ? " (admin)" : "")}");
+                return Results.Json(new { token = userStore.IssueToken(user), user = user.Name, admin = user.Admin });
+            });
         }
 
         // ---- sign-in protection: admin settings + live lock state -------------
@@ -1158,7 +1207,7 @@ public static class WebApi
                 return Results.Json(new { error = "admin only" }, statusCode: 403);
             return userStore.Delete(name)
                 ? Results.Json(new { ok = true })
-                : Results.Json(new { error = "unknown user (the admin cannot be deleted)" }, statusCode: 400);
+                : Results.Json(new { error = "unknown user, or the last remaining admin account cannot be deleted" }, statusCode: 400);
         });
 
         // Link/unlink an identity provider's identity to an account (admin only, when OIDC
@@ -1176,7 +1225,7 @@ public static class WebApi
                     if (!userStore.SetIdentity(name, req?.Issuer, req?.Subject))
                         return Results.Json(new { error = "unknown user" }, statusCode: 404);
                     Log.Info($"Web user '{name}' identity link updated by '{SessionName(ctx)}'");
-                    return Results.Json(new { ok = true });
+                    return SelfActionTokenResult(ctx, name);
                 }
                 catch (ArgumentException ex)
                 {
@@ -1190,15 +1239,25 @@ public static class WebApi
                     return Results.Json(new { error = "admin only" }, statusCode: 403);
                 try
                 {
-                    return userStore.UnlinkIdentity(name)
-                        ? Results.Json(new { ok = true })
-                        : Results.Json(new { error = "unknown user, or no identity to unlink" }, statusCode: 400);
+                    if (!userStore.UnlinkIdentity(name))
+                        return Results.Json(new { error = "unknown user, or no identity to unlink" }, statusCode: 400);
+                    Log.Info($"Web user '{name}' identity link removed by '{SessionName(ctx)}'");
+                    return SelfActionTokenResult(ctx, name);
                 }
                 catch (ArgumentException ex)
                 {
                     return Results.Json(new { error = ex.Message }, statusCode: 400);
                 }
             });
+
+            // Linking or unlinking an identity rotates the target account's token
+            // generation — and that includes the session performing it when the admin
+            // acted on their OWN row. Hand a fresh token back in exactly that case, so
+            // the page stays signed in instead of logging itself out mid-action.
+            IResult SelfActionTokenResult(HttpContext ctx, string name) =>
+                SessionName(ctx) == name && userStore.ByName(name) is { } self
+                    ? Results.Json(new { ok = true, token = userStore.IssueToken(self) })
+                    : Results.Json(new { ok = true });
         }
 
         // ------------------------------------------------------------ admin: server settings + restart
@@ -1273,7 +1332,7 @@ public static class WebApi
                     // off, so values staged alongside a cleared name go away with it.
                     var claimName = (oid.AdminClaimName ?? cur.AdminClaim?.Name ?? "").Trim();
                     List<string> claimValues = oid.AdminClaimValues != null
-                        ? ConfigEditor.ParseStringList(oid.AdminClaimValues)
+                        ? ConfigEditor.ParseExactStringList(oid.AdminClaimValues) // values may contain spaces ("Domain Admins")
                         : new List<string>(cur.AdminClaim?.Values ?? new());
                     if ((oid.AdminClaimName != null || oid.AdminClaimValues != null)
                         && claimName.Length > 0 && claimValues.Count == 0)
@@ -1386,7 +1445,7 @@ public static class WebApi
                                     // An empty values list cannot reach here: the check above
                                     // rejected a staged name without values.
                                     var claimValues = oid.AdminClaimValues != null
-                                        ? ConfigEditor.ParseStringList(oid.AdminClaimValues)
+                                        ? ConfigEditor.ParseExactStringList(oid.AdminClaimValues) // values may contain spaces ("Domain Admins")
                                         : new List<string>(current.Ui.Oidc.AdminClaim?.Values ?? new());
                                     var claim = new JsonObject();
                                     claim["name"] = claimName;
@@ -2803,10 +2862,12 @@ public static class WebApi
                 })));
 
         // Every configured storage location and its capacity (monitor page).
-        app.MapGet("/api/storage", () =>
-            o.Storage == null
-                ? Results.Json(new { error = "recording is not configured" }, statusCode: 404)
-                : Results.Json(o.Storage.Sample().Select(s =>
+        app.MapGet("/api/storage", (HttpContext ctx) =>
+            userStore.Enabled && !MayUseShared(ctx)
+                ? Results.Json(new { error = "this account has no camera access yet" }, statusCode: 403)
+                : o.Storage == null
+                    ? Results.Json(new { error = "recording is not configured" }, statusCode: 404)
+                    : Results.Json(o.Storage.Sample().Select(s =>
                 {
                     // "When does it fill?" from the persisted free-space trend:
                     // measuring (no verdict yet) / steady (retention keeping up) /
@@ -4825,7 +4886,13 @@ public static class WebApi
 
             IResult? CheckBookmarkWriteAuth(HttpContext ctx)
             {
-                if (userStore.Enabled) return null; // middleware already validated the session
+                // Bookmarks are shared by every user, like the footage: an account that an
+                // admin has given no camera access to (auto-provisioned, not yet granted)
+                // may sign in but must not write into them until it can see anything.
+                if (userStore.Enabled)
+                    return MayUseShared(ctx)
+                        ? null
+                        : Results.Json(new { error = "this account has no camera access yet" }, statusCode: 403);
                 if (users.Count == 0) return null;  // open server
                 var creds = NetUtil.DecodeBasicAuth(ctx.Request.Headers.Authorization);
                 if (creds != null && users.TryGetValue(creds.Value.User, out var pw)
@@ -5240,7 +5307,10 @@ public static class WebApi
         {
             // Incremental polling: ?after=<unix ms> returns only newer samples, so
             // the 2s poll ships a couple hundred bytes, not the whole hour.
-            app.MapGet("/api/system/stats", (long? after, HttpContext ctx) => Results.Json(new
+            app.MapGet("/api/system/stats", (long? after, HttpContext ctx) =>
+                userStore.Enabled && !MayUseShared(ctx)
+                    ? Results.Json(new { error = "this account has no camera access yet" }, statusCode: 403)
+                    : Results.Json(new
             {
                 info = monitor.Info(),
                 samples = monitor.Since(after ?? 0).Select(s => new
@@ -5440,15 +5510,15 @@ public static class WebApi
     /// </summary>
     private static (string Issuer, string? Subject) OidcIdentityOf(TokenValidatedContext context)
     {
-        string? issuer = context.Principal?.FindFirst("iss")?.Value;
-        string? subject = context.Principal?.FindFirst("sub")?.Value;
-        if (issuer is null || subject is null)
-        {
-            var token = context.SecurityToken; // the validated ID token (id_token response type, always present here)
-            issuer ??= token.Issuer;
-            subject ??= token.Claims.FirstOrDefault(c => c.Type == "sub")?.Value;
-        }
-        return (issuer ?? "", subject);
+        // The ISSUER comes from the token the framework already validated against the
+        // provider's metadata — that is the value that was checked, not a claim we
+        // re-read by hand. The subject rides in the principal (MapInboundClaims keeps
+        // the raw OIDC name); the token claims are the same data one layer deeper.
+        var issuer = context.SecurityToken?.Issuer
+            ?? context.Principal?.FindFirst("iss")?.Value ?? "";
+        var subject = context.Principal?.FindFirst("sub")?.Value
+            ?? context.SecurityToken?.Claims.FirstOrDefault(c => c.Type == "sub")?.Value;
+        return (issuer, subject);
     }
 
     /// <summary>Serializes footage exports: bulk reads off the recordings disk

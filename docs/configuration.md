@@ -56,7 +56,8 @@ HMAC-signed tokens that expire after 30 days and are invalidated the moment a
 password changes.
 
 The admin manages accounts from ⚙ → Users…: add normal users, change any
-password, delete users (the admin itself can't be deleted). **cameras…** limits
+password, delete users (any admin is deletable while another admin remains; the
+last one can't — somebody must still manage users locally). **cameras…** limits
 a normal user to chosen cameras; the rest vanish from their wall, events,
 timeline and search, and the server refuses them. **Every account
 keeps its own UI settings** (layout, tiles, review-strip filters), stored
@@ -119,31 +120,51 @@ directly under `[ui]`.
 **The client secret never goes in the config.** It is read from the environment
 only — `NEOLINK_OIDC_CLIENT_SECRET` — and is never written to disk, returned by
 any endpoint or logged. When it is missing or blank while `enabled` is true,
-OIDC comes up disabled with a one-line error on the server log (the secret
-itself is not part of the message). Register a **confidential** client (a
-"web app" type) at your provider, pointing its redirect/redirect-uri to
-`https://<your-server>/signin-oidc` (the UI's public address, whatever your
-reverse proxy publishes).
+the server **refuses to start** with a one-line error naming the variable (the
+secret itself is not part of the message): a sign-in boundary that was asked
+for must not silently fall back to local passwords, so fix the environment and
+restart. The UI's Sign-in settings tab enforces the same rule on save, so a
+misconfiguration through the web UI is impossible by construction. Register a
+**confidential** client (a "web app" type) at your provider, pointing its
+redirect/redirect-uri to `https://<your-server>/signin-oidc` (the UI's public
+address, whatever your reverse proxy publishes). Behind a TLS-terminating
+proxy the scheme comes from `X-Forwarded-Proto` (trusted only for local peers);
+the host is the request's own `Host` header — forward the original one, which
+is standard proxy behavior.
 
 **How accounts are matched.** An identity is the pair `(issuer, subject)` from
 your provider — `sub` in OIDC terms, a stable identifier *you* can rely on; it
 is deliberately **not** email. On sign-in, Neolink looks that pair up:
 
 - an account with a matching linked identity signs in as that account;
-- if `provision_users` is true (default), an unknown identity creates a new
-  account named after the identity's display name or email prefix;
+- if `provision_users` is true (default: false), an unknown identity creates a
+  new account named after the identity's display name;
 - otherwise the sign-in is refused ("no account is linked to this identity") —
   link it yourself first.
 
-Provisioned and linked accounts start out **non-admin** and with no password
-(a password can be set for them from an admin account later). The *first*
-OIDC user can therefore never take over a fresh install. If you want specific
-identities to manage, opt in explicitly with `admin_claim`: a sign-in whose
-claim `name` carries a value matching one of `values` becomes an admin
-(default: no claim grants admin at all). Multi-valued claims (a JSON array,
-like Keycloak's `groups`) are matched value by value; each comparison is
-exact after trimming surrounding whitespace, and a single comma-joined string
-is not split.
+Provisioned and linked accounts start out **non-admin**, with no password and
+**no cameras**: they see nothing until an admin grants them cameras in the
+Users tab (a stranger from the provider's user base must not get live view,
+clips and controls by default). A password can be set for them from an admin
+account later. The *first* OIDC user can therefore never take over a fresh
+install. If you want specific identities to manage, opt in explicitly with
+`admin_claim`: a sign-in whose claim `name` carries a value matching one of
+`values` becomes an admin (default: no claim grants admin at all). Claim
+values are compared exactly after trimming surrounding whitespace — a value
+like "Domain Admins" keeps its space and is ONE value, so list several with
+commas. Multi-valued claims (a JSON array, like Keycloak's `groups`) are
+matched value by value.
+
+**The sign-in handoff.** After the provider round-trip the browser lands back
+on the page holding a short-lived one-shot code; the page exchanges it for a
+normal session token. The code is bound to a one-time challenge that only the
+browser that received it holds (an HttpOnly cookie), so a copy of the URL — a
+logged proxy line, a pasted link — redeems nothing and does not burn the real
+sign-in. Account creation happens at that exchange, after the binding checks
+out: an abandoned sign-in leaves no account behind. Sessions are bound to the
+account *instance* as well as the password: re-linking or unlinking an
+identity (and deleting a provisioned account) rotates its token generation, so
+an old session of a departed person stops working at once.
 
 **Linking identities to accounts** is an admin action, available from the web
 UI (the **Users** tab lists every account with its linked identity, if any,
@@ -169,7 +190,9 @@ login is still there. Signing out of Neolink ends your Neolink session only —
 there is no RP-initiated logout, so you stay signed in to your identity
 provider (sign out there separately if that matters). With `auto_redirect` on, unauthenticated page loads go
 straight to the provider after a 1.5-second beat that shows an escape link
-("continue locally"); with it off (default) nothing ever happens on its own.
+("continue locally"); taking the escape remembers the choice for that tab (it
+survives a refresh), and a load that just came back from a REFUSED sign-in
+shows its error instead of bouncing at the provider again. With it off (default) nothing ever happens on its own.
 The HTTP API is unaffected either way: unauthenticated calls keep getting
 `401`, they are never redirected to a login page.
 

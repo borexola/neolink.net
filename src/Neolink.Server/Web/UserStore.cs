@@ -22,6 +22,11 @@ public sealed class UserRecord
     public Dictionary<string, string>? Pages { get; set; }
     /// <summary>The only cameras a normal user may see; null = all of them. Admins always see all.</summary>
     public List<string>? Cameras { get; set; }
+    /// <summary>Random per-instance salt mixed into the session-token tag. Rotated whenever
+    /// this account's OIDC link is created, re-linked or removed, so a token issued under an
+    /// old identity (or one the person has since lost) stops validating. Null on legacy
+    /// password records, whose tag is the hash alone exactly as before.</summary>
+    public string? TokenSalt { get; set; }
     /// <summary>OIDC link: the identity provider's stable (issuer, subject) pair for this
     /// account. Null on a plain local account. Deliberately tiny — no IdP token or
     /// credential is ever stored, only which identity belongs to which account.</summary>
@@ -105,6 +110,18 @@ public sealed class UserStore
                     _defaultLanguage = model.DefaultLanguage;
                     _security = model.Security ?? new LoginGuardSettings();
                     _users = model.Users;
+                    // A passwordless record written before session tokens were bound to the
+                    // account instance (its token tag was a constant of its name) would
+                    // otherwise replay across a delete + re-provision under the same name.
+                    // Assigning a generation to those records now invalidates exactly those
+                    // tokens — deliberately; every other record keeps validating as before.
+                    if (_users.Any(u => u.Hash.Length == 0 && string.IsNullOrEmpty(u.TokenSalt)))
+                    {
+                        foreach (var u in _users.Where(x => x.Hash.Length == 0 && string.IsNullOrEmpty(x.TokenSalt)))
+                            u.TokenSalt = NewTokenSalt();
+                        lock (_gate) SaveLocked();
+                        Log.Info("UI accounts: bound pre-existing passwordless accounts to fresh token generations");
+                    }
                 }
                 if (source != _file)
                 {
@@ -183,6 +200,15 @@ public sealed class UserStore
             VerifyPassword(password, DummyHash);
             return null;
         }
+        if (user.Hash.Length == 0)
+        {
+            // A passwordless (identity-only) account has no hash to check — but the attempt
+            // still burns one full PBKDF2 pass, exactly like a wrong password or an unknown
+            // name: an instant "no" here would let timing enumerate which names are IdP-only
+            // accounts of this server.
+            VerifyPassword(password, DummyHash);
+            return null;
+        }
         return VerifyPassword(password, user.Hash) ? user : null;
     }
 
@@ -212,7 +238,8 @@ public sealed class UserStore
 
     /// <summary>The account linked to this identity provider pair (issuer + subject), or null.
     /// The comparison is EXACT: the issuer is a URL and both halves are identity material,
-    /// so one case difference is a different person.</summary>
+    /// so one case difference is a different person. Read-only — the OIDC callback uses it
+    /// to refuse unknown identities before anything is created.</summary>
     public UserRecord? FindByIdentity(string issuer, string subject)
     {
         lock (_gate) return _users.FirstOrDefault(u => IsLinked(u, issuer, subject));
@@ -226,7 +253,10 @@ public sealed class UserStore
     /// and no admin claim fired — the local first-run door has to stay reachable).
     /// A created account carries NO local password (Hash stays empty): it signs in through
     /// its identity only, until an admin sets a password for it. It is never admin unless
-    /// <paramref name="grantAdmin"/> says so — the first OIDC user is not an administrator.
+    /// <paramref name="grantAdmin"/> says so — the first OIDC user is not an administrator —
+    /// and it starts with NO cameras: Cameras null means "all", and a stranger from the
+    /// provider's user base must not get live view, clips and controls by default. An admin
+    /// grants cameras per account in the Users tab.
     /// </summary>
     public UserRecord? LinkOidc(string issuer, string subject, string? preferredName, bool provision, bool grantAdmin)
     {
@@ -236,12 +266,19 @@ public sealed class UserStore
             var existing = _users.FirstOrDefault(u => IsLinked(u, issuer, subject));
             if (existing != null) return existing;
             if (!provision) return null;
-            if (_users.Count == 0 && !grantAdmin) return null;
+            // The FIRST account on a fresh install always comes through the local first-run
+            // door — never from the provider, even when the identity matches a configured
+            // admin claim. Refusing (not downgrading) keeps that door open: creating a
+            // non-admin here would close it and leave the system with no administrator at all.
+            // Claim-based admin still works from the second account onward.
+            if (_users.Count == 0) return null;
             var user = new UserRecord
             {
                 Name = PickOidcName(preferredName, issuer, subject),
                 Admin = grantAdmin,
+                Cameras = new List<string>(), // default-deny: an admin grants access, not the provider
                 Identity = new OidcIdentity { Issuer = issuer, Subject = subject },
+                TokenSalt = NewTokenSalt(),   // its tokens are bound to THIS account instance
             };
             _users.Add(user);
             SaveLocked();
@@ -263,6 +300,9 @@ public sealed class UserStore
             if (_users.Any(u => !ReferenceEquals(u, user) && IsLinked(u, issuer!, subject!)))
                 throw new ArgumentException("that identity is already linked to another account");
             user.Identity = new OidcIdentity { Issuer = issuer!, Subject = subject! };
+            // Re-linking rotates the account's token generation: sessions opened under the
+            // previous identity (or none) stop validating the moment this is saved.
+            user.TokenSalt = NewTokenSalt();
             SaveLocked();
             return true;
         }
@@ -279,6 +319,9 @@ public sealed class UserStore
             if (user.Hash.Length == 0)
                 throw new ArgumentException("set a local password for this account before unlinking its identity");
             user.Identity = null;
+            // Same rotation as re-linking: tokens issued while the identity was attached no
+            // longer belong to this account's state.
+            user.TokenSalt = NewTokenSalt();
             SaveLocked();
             return true;
         }
@@ -308,8 +351,13 @@ public sealed class UserStore
             System.Security.Cryptography.SHA256.HashData(
                 Encoding.UTF8.GetBytes(issuer + "\u001f" + subject)))[..8].ToLowerInvariant();
         var baseName = SanitizeOidcName(preferredName) ?? $"user-{fingerprint}";
-        if (Find(baseName) == null) return baseName;
-        return $"{baseName}-{fingerprint}";
+        // The fingerprint keeps a collision stable and reproducible; the counter makes it
+        // GUARANTEED — the suffixed name itself could in principle match an account that
+        // was named exactly that, and two records may never share one name.
+        var candidate = baseName;
+        for (var n = 0; Find(candidate) != null; n++)
+            candidate = $"{baseName}-{fingerprint}{n + 1}";
+        return candidate;
     }
 
     private static string? SanitizeOidcName(string? input)
@@ -405,13 +453,18 @@ public sealed class UserStore
         }
     }
 
-    /// <summary>Deletes a normal user; admins cannot be deleted (there is exactly one).</summary>
+    /// <summary>Deletes an account. Admins may be deleted too — a claim-granted admin
+    /// leaves the group or the company, and that account has to be removable from the
+    /// product (the person's tokens die with the record) — but never down to zero: at
+    /// least one admin account must remain, or nobody could sign in locally to manage
+    /// users at all.</summary>
     public bool Delete(string name)
     {
         lock (_gate)
         {
             var user = Find(name);
-            if (user == null || user.Admin) return false;
+            if (user == null) return false;
+            if (user.Admin && _users.Count(u => u.Admin) <= 1) return false;
             _users.Remove(user);
             SaveLocked();
             return true;
@@ -421,6 +474,13 @@ public sealed class UserStore
     public List<(string Name, bool Admin, List<string>? Cameras, OidcIdentity? Identity)> List()
     {
         lock (_gate) return _users.Select(u => (u.Name, u.Admin, u.Cameras, u.Identity)).ToList();
+    }
+
+    /// <summary>The account record by name (the live record, as ValidateToken hands out),
+    /// or null when it does not exist.</summary>
+    public UserRecord? ByName(string name)
+    {
+        lock (_gate) return Find(name);
     }
 
     /// <summary>Limits a normal user to these cameras (null = all); their open sessions follow at once.</summary>
@@ -511,13 +571,13 @@ public sealed class UserStore
     public string IssueToken(UserRecord user)
     {
         long expiry = DateTimeOffset.UtcNow.Add(TokenLifetime).ToUnixTimeSeconds();
-        var payload = $"{user.Name}|{expiry}|{PasswordTag(user.Hash)}";
+        var payload = $"{user.Name}|{expiry}|{TokenTag(user)}";
         var payloadBytes = Encoding.UTF8.GetBytes(payload);
         var signature = HMACSHA256.HashData(_secret, payloadBytes);
         return $"{Base64Url(payloadBytes)}.{Base64Url(signature)}";
     }
 
-    /// <summary>Returns the token's user when the signature, expiry and password generation all check out.</summary>
+    /// <summary>Returns the token's user when the signature, expiry and token generation all check out.</summary>
     public UserRecord? ValidateToken(string token)
     {
         var dot = token.IndexOf('.');
@@ -545,13 +605,26 @@ public sealed class UserStore
         lock (_gate)
         {
             var user = Find(parts[0]);
-            return user != null && PasswordTag(user.Hash) == parts[2] ? user : null;
+            return user != null && TokenTag(user) == parts[2] ? user : null;
         }
     }
 
-    /// <summary>Short fingerprint of the password hash: rotating the password kills old tokens.</summary>
-    private static string PasswordTag(string hash) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hash)))[..12];
+    /// <summary>Short fingerprint of the password hash AND the account's token generation:
+    /// rotating the password — or re-linking/removing the account's identity, which rotates
+    /// the generation — instantly kills its outstanding tokens. The generation is what makes
+    /// a token bound to THIS instance of the account: delete + re-provision under the same
+    /// name mints fresh randomness, so a leaver's old token can not walk back in. Legacy
+    /// records without a generation salt (password-only accounts written before this field
+    /// existed) tag on the hash alone, exactly as before.</summary>
+    private static string TokenTag(UserRecord user)
+    {
+        var input = string.IsNullOrEmpty(user.TokenSalt)
+            ? user.Hash
+            : user.Hash + "\u0000" + user.TokenSalt;
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input)))[..12];
+    }
+
+    private static string NewTokenSalt() => Guid.NewGuid().ToString("N");
 
     private static string Base64Url(byte[] data) =>
         Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
