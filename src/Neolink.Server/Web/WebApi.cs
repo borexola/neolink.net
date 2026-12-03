@@ -1087,7 +1087,17 @@ public static class WebApi
         app.MapGet("/api/users", (HttpContext ctx) =>
             !IsAdmin(ctx)
                 ? Results.Json(new { error = "admin only" }, statusCode: 403)
-                : Results.Json(userStore.List().Select(u => new { name = u.Name, admin = u.Admin, cameras = u.Cameras })));
+                : Results.Json(userStore.List().Select(u => new
+                {
+                    name = u.Name,
+                    admin = u.Admin,
+                    cameras = u.Cameras,
+                    // The linked identity provider pair, for the Users tab's link/unlink
+                    // controls: exactly the material users.json stores, nothing else.
+                    identity = u.Identity == null
+                        ? null
+                        : new { issuer = u.Identity.Issuer, subject = u.Identity.Subject },
+                })));
 
         // Which cameras a normal account may see: null = all, a list = only those.
         app.MapPut("/api/users/{name}/cameras", (string name, UserCamerasRequest req, HttpContext ctx) =>

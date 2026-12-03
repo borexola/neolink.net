@@ -1368,6 +1368,12 @@
                                         {
                                             <span class="event-sub"> · @UserCamerasSummary(u)</span>
                                         }
+                                        @if (u.Identity is { } idpId)
+                                        {
+                                            <span class="user-idp" title="@T["The identity provider pair this account signs in with; an admin can re-link or unlink it"]">
+                                                · IdP: @idpId.Subject<br />@idpId.Issuer
+                                            </span>
+                                        }
                                     </span>
                                     <span class="row-actions">
                                         @if (_pwEditUser == u.Name)
@@ -1379,12 +1385,23 @@
                                         }
                                         else
                                         {
+                                            @if (_oidcEnabled)
+                                            {
+                                                <button class="chip @(_idpEditUser == u.Name ? "chip-active" : "")"
+                                                        title="@T["Attach (or replace) the identity provider pair this account signs in with"]"
+                                                        @onclick="() => EditIdpLink(u)">@(u.Identity != null ? T["re-link IdP…"] : T["link IdP…"])</button>
+                                                @if (u.Identity != null)
+                                                {
+                                                    <button class="chip chip-off" title="@T["Remove the identity provider link; this person can no longer sign in through it"]"
+                                                            @onclick="() => UnlinkIdpAsync(u.Name)">@T["unlink IdP"]</button>
+                                                }
+                                            }
                                             @if (!u.Admin)
                                             {
                                                 <button class="chip @(_camsEditUser == u.Name ? "chip-active" : "")"
                                                         @onclick="() => EditUserCameras(u)">@T["cameras…"]</button>
                                             }
-                                            <button class="chip" @onclick="() => { _pwEditUser = u.Name; _pwEditPass = string.Empty; _camsEditUser = null; }">@T["password…"]</button>
+                                            <button class="chip" @onclick="() => { _pwEditUser = u.Name; _pwEditPass = string.Empty; _camsEditUser = null; _idpEditUser = null; }">@T["password…"]</button>
                                             @if (!u.Admin)
                                             {
                                                 <button class="chip chip-danger" @onclick="() => DeleteUserAsync(u.Name)">@T["delete"]</button>
@@ -1392,6 +1409,24 @@
                                         }
                                     </span>
                                 </div>
+                                @if (_idpEditUser == u.Name)
+                                {
+                                    <div class="user-cams-edit" @key="@("idp:" + u.Name)">
+                                        <label class="admin-field"><span>@T["Issuer (the provider's URL, from its OpenID Connect configuration)"]</span>
+                                            <input @bind="_idpEditIssuer" autocomplete="off" /></label>
+                                        <label class="admin-field"><span>@T["Subject (the provider's stable id for this person)"]</span>
+                                            <input @bind="_idpEditSubject" autocomplete="off" /></label>
+                                        <div class="user-cams-foot">
+                                            <span class="event-sub">
+                                                @T["An identity can belong to one account only: a pair another account already uses is refused. Unlinking is refused while it is the account's only way in (no password)."]
+                                            </span>
+                                            <span class="row-actions">
+                                                <button class="chip" @onclick="() => SaveIdpLinkAsync(u.Name)">@T["save"]</button>
+                                                <button class="chip chip-off" @onclick="() => _idpEditUser = null">@T["cancel"]</button>
+                                            </span>
+                                        </div>
+                                    </div>
+                                }
                                 @if (_camsEditUser == u.Name)
                                 {
                                     <div class="user-cams-edit" @key="@("cams:" + u.Name)">
@@ -5474,6 +5509,7 @@
     private void EditUserCameras(ApiUserInfo u)
     {
         _pwEditUser = null;
+        _idpEditUser = null;
         _camsEditUser = _camsEditUser == u.Name ? null : u.Name;
         _camsEditAll = u.Cameras == null;
         _camsEditSel = new HashSet<string>(u.Cameras ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
@@ -5504,6 +5540,52 @@
         using var res = await Http.SendAsync(ApiRequest(HttpMethod.Delete, $"/api/users/{Uri.EscapeDataString(name)}"));
         if (!res.IsSuccessStatusCode)
             _usersError = await ApiErrorAsync(res) ?? T["cannot delete user"];
+        await LoadUsersAsync();
+    }
+
+    // ---- identity-provider links (Users tab, OIDC on): the admin-facing half of
+    // linking — the browser half is the person's own sign-in. The server owns all
+    // the rules (an identity belongs to one account only; it is never the last
+    // door into a passwordless account); these calls just carry the pair.
+
+    private string? _idpEditUser;
+    private string _idpEditIssuer = "";
+    private string _idpEditSubject = "";
+
+    private void EditIdpLink(ApiUserInfo u)
+    {
+        _idpEditUser = u.Name;
+        _idpEditIssuer = u.Identity?.Issuer ?? "";
+        _idpEditSubject = u.Identity?.Subject ?? "";
+        _pwEditUser = null;
+        _camsEditUser = null;
+        _usersError = null;
+    }
+
+    private async Task SaveIdpLinkAsync(string name)
+    {
+        if (string.IsNullOrWhiteSpace(_idpEditIssuer) || string.IsNullOrWhiteSpace(_idpEditSubject))
+        {
+            _usersError = T["Both halves of the identity are required: the issuer URL and the subject."];
+            return;
+        }
+        _usersError = null;
+        var req = ApiRequest(HttpMethod.Put, $"/api/users/{Uri.EscapeDataString(name)}/identity");
+        req.Content = JsonContent.Create(new { issuer = _idpEditIssuer.Trim(), subject = _idpEditSubject.Trim() });
+        using var res = await Http.SendAsync(req);
+        if (!res.IsSuccessStatusCode)
+            _usersError = await ApiErrorAsync(res) ?? T["cannot link the identity"];
+        else
+            _idpEditUser = null;
+        await LoadUsersAsync();
+    }
+
+    private async Task UnlinkIdpAsync(string name)
+    {
+        _usersError = null;
+        using var res = await Http.SendAsync(ApiRequest(HttpMethod.Delete, $"/api/users/{Uri.EscapeDataString(name)}/identity"));
+        if (!res.IsSuccessStatusCode)
+            _usersError = await ApiErrorAsync(res) ?? T["cannot unlink the identity"];
         await LoadUsersAsync();
     }
 

@@ -145,7 +145,9 @@ like Keycloak's `groups`) are matched value by value; each comparison is
 exact after trimming surrounding whitespace, and a single comma-joined string
 is not split.
 
-**Linking identities to accounts** is an admin action on the API:
+**Linking identities to accounts** is an admin action, available from the web
+UI (the **Users** tab lists every account with its linked identity, if any,
+and each row has link / re-link and unlink controls) or on the API:
 
 ```
 PUT  /api/users/<name>/identity   {"issuer": "https://auth.example.com/realms/neolink", "subject": "abc123"}
@@ -153,7 +155,9 @@ DELETE /api/users/<name>/identity
 ```
 
 A user has at most one linked identity; linking an identity that is already
-linked to another account fails, and unlinking never deletes the account.
+linked to another account fails, and unlinking never deletes the account. An
+admin cannot unlink an identity while it is the account's only way in (no
+local password set yet) — set a password first, then unlink.
 
 **What sign-in looks like.** The login screen shows a "Sign in with …" button
 next to the local login; clicking it goes to your provider's page and comes

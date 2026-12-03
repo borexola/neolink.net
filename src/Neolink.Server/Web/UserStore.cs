@@ -418,9 +418,9 @@ public sealed class UserStore
         }
     }
 
-    public List<(string Name, bool Admin, List<string>? Cameras)> List()
+    public List<(string Name, bool Admin, List<string>? Cameras, OidcIdentity? Identity)> List()
     {
-        lock (_gate) return _users.Select(u => (u.Name, u.Admin, u.Cameras)).ToList();
+        lock (_gate) return _users.Select(u => (u.Name, u.Admin, u.Cameras, u.Identity)).ToList();
     }
 
     /// <summary>Limits a normal user to these cameras (null = all); their open sessions follow at once.</summary>

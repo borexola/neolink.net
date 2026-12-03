@@ -406,8 +406,13 @@ public sealed record ApiAuthStatus(bool Enabled, bool SetupRequired, bool ResetA
 /// code: same shape, because a provider sign-in ends in exactly this kind of token.</summary>
 public sealed record ApiAuthToken(string Token, string User, bool Admin);
 
+/// <summary>The identity-provider pair linked to a web-UI account (issuer + subject,
+/// nothing else of the provider): what the Users tab's link/unlink controls edit.</summary>
+public sealed record ApiOidcIdentity(string Issuer, string Subject);
+
 /// <summary>GET /api/users: one account row. Cameras: the only ones it may see; null = all.</summary>
-public sealed record ApiUserInfo(string Name, bool Admin, List<string>? Cameras = null);
+public sealed record ApiUserInfo(string Name, bool Admin, List<string>? Cameras = null,
+    ApiOidcIdentity? Identity = null);
 
 /// <summary>GET /api/admin/rtsp-users: the config.json "users" names (passwords never leave the server).</summary>
 public sealed record ApiRtspUsers(bool Writable, bool RestartNeeded, List<string> Users);

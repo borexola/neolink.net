@@ -12657,6 +12657,16 @@ public static class SelfTest
                     });
                     AssertEq((int)denied.StatusCode, 403);
                     denied.Dispose();
+
+                    // The admin user list exposes exactly what users.json stores — the pair and
+                    // nothing else of the provider — and an unlinked account reports null.
+                    var usersB = GetJson(brB.Http, $"/api/users?token={Uri.EscapeDataString(tokB)}");
+                    var adminRowB = usersB.EnumerateArray().First(e => e.GetProperty("name").GetString() == "admin");
+                    AssertEq(adminRowB.GetProperty("identity").GetProperty("issuer").GetString(), idp.Issuer);
+                    AssertEq(adminRowB.GetProperty("identity").GetProperty("subject").GetString(), "stranger-9");
+                    Assert(usersB.EnumerateArray().First(e => e.GetProperty("name").GetString() == "carol")
+                        .GetProperty("identity").ValueKind == System.Text.Json.JsonValueKind.Null,
+                        "an unlinked account reports no identity");
                 }
             }
             finally
