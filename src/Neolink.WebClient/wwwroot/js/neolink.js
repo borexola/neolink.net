@@ -290,7 +290,15 @@
                         this.seek(b.start(last), 2000);
                         // If playback is refused (autoplay policy), clear `started` so the
                         // next delivery retries instead of freezing on the first frame.
-                        this.video.play().catch(() => { this.started = false; this.catchingUp = false; });
+                        this.video.play().catch((err) => {
+                            this.started = false; this.catchingUp = false;
+                            // "Block all" autoplay: every retry is refused until the user
+                            // does ANYTHING on the page, and one click lets the next retry
+                            // through — say so, because "connecting…" promises a network
+                            // problem that isn't happening.
+                            if (err && err.name === 'NotAllowedError')
+                                this.setStatus('autoplay blocked — click anywhere to start');
+                        });
                     }
                     return;
                 }
@@ -1946,12 +1954,23 @@
             const video = document.getElementById(videoId);
             if (video) players[videoId] = new Player(video, wsUrl);
         },
-        // A whole wall in one interop round trip; a null url detaches.
+        // A whole wall in one interop round trip; a null url detaches. Returns the
+        // attach ids whose <video> is not in the DOM yet — Blazor can reconcile
+        // before that render's patch has landed. The server skips booking those,
+        // so the next pass retries them instead of believing the tile is live
+        // forever (the wall-load freeze).
         attachMany(items) {
             this._attachedAt = performance.now();
+            const missing = [];
             for (const it of items) {
-                if (it.url) this.attach(it.id, it.url); else this.detach(it.id);
+                if (it.url) {
+                    if (document.getElementById(it.id)) this.attach(it.id, it.url);
+                    else missing.push(it.id);
+                } else this.detach(it.id);
             }
+            if (missing.length)
+                console.debug('[neolink] attach deferred (element not in DOM yet): ' + missing.join(', '));
+            return missing;
         },
         detach(videoId) {
             const p = players[videoId];

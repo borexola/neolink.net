@@ -9087,17 +9087,25 @@
 
         if (ops.Count > 0)
         {
-            await JS.InvokeVoidAsync("neolink.attachMany", ops);
+            // A missing <video> comes back unbooked: Blazor can reconcile before
+            // that render's patch has landed, and booking it anyway would make
+            // every later pass skip the tile — frozen on "connecting…" until a
+            // manual stream switch. Unbooked, the next pass retries for free.
+            var missing = await JS.InvokeAsync<string[]>("neolink.attachMany", ops);
+            var missingSet = missing is { Length: > 0 }
+                ? new HashSet<string>(missing, StringComparer.Ordinal)
+                : null;
             foreach (var i in detaching) _attached.Remove(i);
             foreach (var (i, url) in attaching)
             {
+                if (missingSet?.Contains($"vid-{i}") == true) continue;
                 _attached[i] = url;
                 // The budget runs from ATTACH, not from the first frame: the camera
                 // is held awake from the moment the server connects, so that is the
-                // honest start of the cost.
+                // honest start of the cost. (An unattached tile never connected.)
                 if (_batt.TryGetValue(i, out var b)) b.AttachedUtc = DateTime.UtcNow;
             }
-            if (quick != _quickAttached) _quickAttached = quick;
+            if (quick != _quickAttached && missingSet?.Contains(QuickVideoId) != true) _quickAttached = quick;
         }
 
         // This runs from OnAfterRender, so a tile that only just became known as a
