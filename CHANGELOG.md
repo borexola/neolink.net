@@ -29,6 +29,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **Linking or unlinking your OWN identity no longer signs you out.** When an admin acts on their own row, the rotation kills their session — the server now hands back a fresh token and the UI adopts it.
 - **Passwordless (identity-only) accounts are no longer enumerable by timing:** a login attempt against one burns a full PBKDF2 pass, exactly like an unknown name or a wrong password.
 - **`admin_claim` no longer loses its values to key order** — `{"values":[…],"name":"…"}` written with the name second used to discard the values — and blank claim values are now rejected at startup and on save instead of matching an empty claim.
+ - **A refused OIDC sign-in is now diagnosable from the server log.** The page still shows a plain "sign-in failed" (validation errors can echo provider internals), but the operator log now carries the exception type and message — e.g. an identity provider that is down or returning a proxy error names itself instead of leaving only a bare `OpenIdConnectProtocolException`.
 
 ## 1.2.6
 
