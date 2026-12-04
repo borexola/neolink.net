@@ -678,9 +678,10 @@ public static class WebApi
                         },
                         OnAuthenticationFailed = context =>
                         {
-                            // Non-sensitive on purpose: validation errors can echo provider
-                            // internals, so the page gets a generic message and the log a type name.
-                            Log.Warn($"OIDC sign-in failed ({context.Exception?.GetType().Name})");
+                            // The PAGE keeps a generic message (validation errors can echo provider
+                            // internals); the LOG gets the real reason — it is operator-only, and
+                            // this is what makes a live sign-in failure diagnosable at all.
+                            Log.Warn($"OIDC sign-in failed: {context.Exception?.GetType().Name}: {context.Exception?.Message}");
                             context.Response.Redirect("/?oidc_error=failed");
                             context.HandleResponse();
                             return Task.CompletedTask;
@@ -691,7 +692,8 @@ public static class WebApi
                         // Same non-sensitive landing page for those too.
                         OnRemoteFailure = context =>
                         {
-                            Log.Warn($"OIDC sign-in failed ({context.Failure?.GetType().Name})");
+                            // Same split as above: generic page, real reason in the operator log.
+                            Log.Warn($"OIDC sign-in failed: {context.Failure?.GetType().Name}: {context.Failure?.Message}");
                             context.Response.Redirect("/?oidc_error=failed");
                             context.HandleResponse();
                             return Task.CompletedTask;
