@@ -395,15 +395,24 @@ public sealed class ApiDetect
 
 /// <summary>GET /api/auth/status, whether/how the UI must authenticate.
 /// Language is the signed-in account's own choice (null = follows the server's);
-/// DefaultLanguage is what everyone else gets, including the sign-in screen.</summary>
+/// DefaultLanguage is what everyone else gets, including the sign-in screen.
+/// Oidc* describe the optional identity-provider door: enabled = offer the button,
+/// autoRedirect = unauthenticated pages go straight to it (with a local escape).</summary>
 public sealed record ApiAuthStatus(bool Enabled, bool SetupRequired, bool ResetAvailable,
-    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null);
+    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null,
+    bool OidcEnabled = false, bool OidcAutoRedirect = false, string? OidcDisplayName = null);
 
-/// <summary>POST /api/auth/login|setup reply.</summary>
+/// <summary>POST /api/auth/login|setup reply — and the exchange of an OIDC handoff
+/// code: same shape, because a provider sign-in ends in exactly this kind of token.</summary>
 public sealed record ApiAuthToken(string Token, string User, bool Admin);
 
+/// <summary>The identity-provider pair linked to a web-UI account (issuer + subject,
+/// nothing else of the provider): what the Users tab's link/unlink controls edit.</summary>
+public sealed record ApiOidcIdentity(string Issuer, string Subject);
+
 /// <summary>GET /api/users: one account row. Cameras: the only ones it may see; null = all.</summary>
-public sealed record ApiUserInfo(string Name, bool Admin, List<string>? Cameras = null);
+public sealed record ApiUserInfo(string Name, bool Admin, List<string>? Cameras = null,
+    ApiOidcIdentity? Identity = null);
 
 /// <summary>GET /api/admin/rtsp-users: the config.json "users" names (passwords never leave the server).</summary>
 public sealed record ApiRtspUsers(bool Writable, bool RestartNeeded, List<string> Users);

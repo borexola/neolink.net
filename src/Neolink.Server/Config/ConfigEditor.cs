@@ -90,6 +90,23 @@ public static class ConfigEditor
                     talk = cfg.Ui.Talk,
                     showBackgroundTasks = cfg.Ui.ShowBackgroundTasks,
                 },
+                // Lists travel as display text (the editor is one field per list);
+                // the API parses them back strictly. The secret row is runtime
+                // state of the RUNNING server, not part of the file.
+                oidc = new
+                {
+                    enabled = cfg.Ui.Oidc.Enabled,
+                    authority = cfg.Ui.Oidc.Authority ?? "",
+                    clientId = cfg.Ui.Oidc.ClientId ?? "",
+                    displayName = cfg.Ui.Oidc.DisplayName ?? "",
+                    scopes = string.Join(", ", cfg.Ui.Oidc.Scopes),
+                    provisionUsers = cfg.Ui.Oidc.ProvisionUsers,
+                    autoRedirect = cfg.Ui.Oidc.AutoRedirect,
+                    adminClaimName = cfg.Ui.Oidc.AdminClaim?.Name ?? "",
+                    adminClaimValues = string.Join(", ", cfg.Ui.Oidc.AdminClaim?.Values ?? new List<string>()),
+                    secretConfigured = !string.IsNullOrEmpty(
+                        Environment.GetEnvironmentVariable(Neolink.Web.OidcOptions.SecretEnvVar)),
+                },
                 recordingDisabledPath = disabledPath,
                 recording = cfg.Recording == null ? null : new
                 {
@@ -156,6 +173,37 @@ public static class ConfigEditor
         if (ports.Count > 16)
             throw new FormatException("at most 16 ports");
         return ports;
+    }
+
+    /// <summary>Parses a user-typed string list ("openid, profile groups": commas/spaces/semicolons).
+    /// Empty text is an empty list; the caller decides what that means (removing the key, so the
+    /// loader default applies, is the usual one). Duplicates collapse, order is kept, 16 max.</summary>
+    public static List<string> ParseStringList(string text)
+    {
+        var items = new List<string>();
+        foreach (var tok in text.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!items.Contains(tok, StringComparer.Ordinal)) items.Add(tok);
+        }
+        if (items.Count > 16)
+            throw new FormatException("at most 16 items");
+        return items;
+    }
+
+    /// <summary>Parses a user-typed list where whitespace IS part of the value: claim
+    /// values like "Domain Admins" must stay one item. Commas, semicolons and line breaks
+    /// separate entries; each is trimmed, empties are dropped (an empty value would match
+    /// an empty claim), duplicates collapse, order is kept, 16 max.</summary>
+    public static List<string> ParseExactStringList(string text)
+    {
+        var items = new List<string>();
+        foreach (var tok in text.Split(new[] { ',', ';', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!items.Contains(tok, StringComparer.Ordinal)) items.Add(tok);
+        }
+        if (items.Count > 16)
+            throw new FormatException("at most 16 items");
+        return items;
     }
 
     /// <summary>

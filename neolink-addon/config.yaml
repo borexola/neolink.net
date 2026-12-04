@@ -61,6 +61,9 @@ options:
   cameras: []
   auto_mqtt: true
   log_verbose: false
+  # OIDC sign-in client secret (see DOCS.md "Optional OIDC sign-in"): passed to
+  # the app as an environment variable, never written into config.json.
+  oidc_client_secret: ""
 schema:
   cameras:
     - name: str
@@ -78,3 +81,4 @@ schema:
       onvif_address: str?
   auto_mqtt: bool
   log_verbose: bool
+  oidc_client_secret: password?

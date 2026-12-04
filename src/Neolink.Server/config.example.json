@@ -11,7 +11,21 @@
     // "state_dir": "/config",
 
     // Locked out? true lets the login screen set a new admin password. Set back to false after.
-    "reset_admin_password": false
+    "reset_admin_password": false,
+
+    // Optional second door into the same accounts: any OpenID Connect provider
+    // (Keycloak, Authentik, Pocket ID...). Client secret comes from the
+    // environment only: NEOLINK_OIDC_CLIENT_SECRET — never put it here.
+    // Redirect URI to register at the provider: https://<your-server>/signin-oidc
+    // "oidc": {
+    //   "enabled": true,
+    //   "authority": "https://auth.example.com/realms/neolink",  // discovery is fetched from it
+    //   "client_id": "neolink",
+    //   "display_name": "Company SSO",     // label on the sign-in button (omit for a generic one)
+    //   "provision_users": true            // unknown identities create an account (never admin)
+    //   // "admin_claim": { "name": "groups", "values": ["neolink-admins"] },  // opt in: these claim values are admins
+    //   // "auto_redirect": false          // true: unauthenticated pages go straight to the provider (1.5 s escape link)
+    // }
   },
 
   // Optional: record detection events (and 24/7 footage, switched on per camera in the web UI).

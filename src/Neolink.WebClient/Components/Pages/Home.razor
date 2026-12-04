@@ -1154,6 +1154,14 @@
                 </div>
                 @if (!_resetMode)
                 {
+                    @if (_oidcAutoPending)
+                    {
+                        @* opt-in auto-redirect is armed: say so, and keep a local door visible. *@
+                        <div class="notice">
+                            @T.F("Signing you in with {0}…", OidcDisplayNameText)<br />
+                            <a href="javascript:void(0)" @onclick="CancelOidcAutoRedirect">@T["Use local sign-in instead"]</a>
+                        </div>
+                    }
                     @* Bound on input, not change: keydown fires BEFORE the change
                        event, so an Enter pressed straight after typing would sign
                        in with the previous value. *@
@@ -1171,6 +1179,18 @@
                     @if (_resetAvailable)
                     {
                         <button class="chip chip-off" @onclick="() => { _resetMode = true; _loginError = null; }">@T["Reset admin password…"]</button>
+                    }
+                    @if (_oidcEnabled)
+                    {
+                        @if (_oidcError != null)
+                        {
+                            @* The callback refused the identity (unknown, or validation
+                               failed): generic on purpose, and the local form above is
+                               still the way in. *@
+                            <div class="notice error">@OidcErrorMessage</div>
+                        }
+                        <div class="auth-divider"><span>@T["or"]</span></div>
+                        <button class="chip auth-btn" @onclick="OidcStartAsync">@T.F("Sign in with {0}", OidcDisplayNameText)</button>
                     }
                 }
                 else
@@ -1223,6 +1243,8 @@
                                 @onclick="OpenCamerasTabAsync">@UiIcon.Render("film", 13) @T["Cameras"]</button>
                         <button class="settings-tab @(_settingsTab == "users" ? "active" : "")" role="tab"
                                 @onclick="SelectUsersTabAsync">@UiIcon.Render("user", 13) @T["Users"]</button>
+                        <button class="settings-tab @(_settingsTab == "oidc" ? "active" : "")" role="tab"
+                                @onclick='() => _settingsTab = "oidc"'>@UiIcon.Render("lock", 13) @T["Sign-in"]</button>
                     }
                     <button class="settings-tab @(_settingsTab == "connection" ? "active" : "")" role="tab"
                             @onclick="OpenConnectionTabAsync">@UiIcon.Render("activity", 13) @T["Connection"]</button>
@@ -1346,6 +1368,12 @@
                                         {
                                             <span class="event-sub"> · @UserCamerasSummary(u)</span>
                                         }
+                                        @if (u.Identity is { } idpId)
+                                        {
+                                            <span class="user-idp" title="@T["The identity provider pair this account signs in with; an admin can re-link or unlink it"]">
+                                                · IdP: @idpId.Subject<br />@idpId.Issuer
+                                            </span>
+                                        }
                                     </span>
                                     <span class="row-actions">
                                         @if (_pwEditUser == u.Name)
@@ -1357,19 +1385,50 @@
                                         }
                                         else
                                         {
+                                            @if (_oidcEnabled)
+                                            {
+                                                <button class="chip @(_idpEditUser == u.Name ? "chip-active" : "")"
+                                                        title="@T["Attach (or replace) the identity provider pair this account signs in with"]"
+                                                        @onclick="() => EditIdpLink(u)">@(u.Identity != null ? T["re-link IdP…"] : T["link IdP…"])</button>
+                                                @if (u.Identity != null)
+                                                {
+                                                    <button class="chip chip-off" title="@T["Remove the identity provider link; this person can no longer sign in through it"]"
+                                                            @onclick="() => UnlinkIdpAsync(u.Name)">@T["unlink IdP"]</button>
+                                                }
+                                            }
                                             @if (!u.Admin)
                                             {
                                                 <button class="chip @(_camsEditUser == u.Name ? "chip-active" : "")"
                                                         @onclick="() => EditUserCameras(u)">@T["cameras…"]</button>
                                             }
-                                            <button class="chip" @onclick="() => { _pwEditUser = u.Name; _pwEditPass = string.Empty; _camsEditUser = null; }">@T["password…"]</button>
-                                            @if (!u.Admin)
+                                            <button class="chip" @onclick="() => { _pwEditUser = u.Name; _pwEditPass = string.Empty; _camsEditUser = null; _idpEditUser = null; }">@T["password…"]</button>
+                                            // Admins are deletable too — a claim-granted admin who left must be
+                                            // removable from the product — but never down to zero admins.
+                                            @if (!u.Admin || _uiUsers.Count(x => x.Admin) > 1)
                                             {
                                                 <button class="chip chip-danger" @onclick="() => DeleteUserAsync(u.Name)">@T["delete"]</button>
                                             }
                                         }
                                     </span>
                                 </div>
+                                @if (_idpEditUser == u.Name)
+                                {
+                                    <div class="user-cams-edit" @key="@("idp:" + u.Name)">
+                                        <label class="admin-field"><span>@T["Issuer (the provider's URL, from its OpenID Connect configuration)"]</span>
+                                            <input @bind="_idpEditIssuer" autocomplete="off" /></label>
+                                        <label class="admin-field"><span>@T["Subject (the provider's stable id for this person)"]</span>
+                                            <input @bind="_idpEditSubject" autocomplete="off" /></label>
+                                        <div class="user-cams-foot">
+                                            <span class="event-sub">
+                                                @T["An identity can belong to one account only: a pair another account already uses is refused. Unlinking is refused while it is the account's only way in (no password)."]
+                                            </span>
+                                            <span class="row-actions">
+                                                <button class="chip" @onclick="() => SaveIdpLinkAsync(u.Name)">@T["save"]</button>
+                                                <button class="chip chip-off" @onclick="() => _idpEditUser = null">@T["cancel"]</button>
+                                            </span>
+                                        </div>
+                                    </div>
+                                }
                                 @if (_camsEditUser == u.Name)
                                 {
                                     <div class="user-cams-edit" @key="@("cams:" + u.Name)">
@@ -1781,6 +1840,62 @@
                         @AdminToggle(T["Show background-process strip"], "ui.showBackgroundTasks")
                         <div class="notice small">
                             @T["The sidebar strip that shows admins live server work (footage archiving progress, and future long-running jobs). Turn off to hide it for everyone; you can also dismiss a single run from the strip itself. Applies after a restart."]
+                        </div>
+                    </div>
+                    }
+
+                    @if (_settingsTab == "oidc" && _adminConfig != null)
+                    {
+                    <div class="campanel-section">
+                        <div class="campanel-section-title">@UiIcon.Render("lock", 13) @T["SIGN-IN (OIDC)"]</div>
+                        <div class="notice small">
+                            @((MarkupString)T["An <b>additional</b> door into the same accounts: the login screen gains a button that hands the person to an identity provider (Authelia, Keycloak, …) and back. Accounts are matched by the provider's stable issuer + subject pair — never by email — and no provider credential is ever stored on this server."])
+                        </div>
+                        @AdminToggle(T["Enable sign-in via an identity provider"], "oidc.enabled")
+                        @AdminField(T["Provider address (authority)"], "oidc.authority", "text", AdminOidcAuthorityError())
+                        <div class="notice small">
+                            @T["The identity provider's base address; its /.well-known/openid-configuration is fetched from there on start."]
+                        </div>
+                        @AdminField(T["Client ID"], "oidc.clientId", "text", AdminOidcClientIdError())
+                        @AdminField(T["Button label (blank = generic)"], "oidc.displayName", "text")
+                        @AdminField(T["Scopes (comma-separated; must include openid)"], "oidc.scopes", "text", AdminOidcScopesError())
+                        <div class="notice small">
+                            @((MarkupString)T["Which claims the provider may deliver. Include your provider's group claim (Authelia: <code>groups</code>) when admin below is claim-based: some providers send such claims only in the ID token, and this app reads its claims from there."])
+                        </div>
+                        @AdminToggle(T["Create accounts for unknown identities"], "oidc.provisionUsers")
+                        <div class="notice small">
+                            @T["Off, only identities an admin has linked to an account can sign in. On, a first sign-in gets its own local account (manage it under Users)."]
+                        </div>
+                        @AdminToggle(T["Send unauthenticated visitors straight to the provider"], "oidc.autoRedirect")
+                        <div class="notice small">
+                            @T["Instead of waiting on the login screen, unauthenticated visitors are handed to the provider shortly after the page loads; a link on that screen keeps local sign-in reachable meanwhile."]
+                        </div>
+                    </div>
+
+                    <div class="campanel-section">
+                        <div class="campanel-section-title">@T["ADMIN BY CLAIM"]</div>
+                        @AdminField(T["Claim name (blank = off)"], "oidc.adminClaimName", "text", AdminOidcClaimError())
+                        @AdminField(T["Claim values (comma-separated, exact match)"], "oidc.adminClaimValues", "text")
+                        <div class="notice small">
+                            @T["A newly created account becomes an admin when its sign-in token carries this claim with one of these values; existing accounts are never promoted by it."]
+                        </div>
+                    </div>
+
+                    <div class="campanel-section">
+                        <div class="campanel-section-title">@T["CLIENT SECRET"]</div>
+                        <div class="control-row">
+                            <span>@T["Status"]</span>
+                            @if (AdminRawValue("oidc.secretConfigured") == "true")
+                            {
+                                <span>@T["set in the server's environment"]</span>
+                            }
+                            else
+                            {
+                                <span class="field-error">@T.F("NOT SET — the {0} environment variable must hold it, or sign-in cannot be enabled", "NEOLINK_OIDC_CLIENT_SECRET")</span>
+                            }
+                        </div>
+                        <div class="notice small">
+                            @((MarkupString)T["The secret travels to the identity provider only and comes from the environment: it never enters config.json, an API response or the log."])
                         </div>
                     </div>
                     }
@@ -4434,6 +4549,15 @@
     private string _resetPass = "";
     private string? _loginError;
 
+    // Optional OIDC sign-in (server ui.oidc): a door next to the local login, and a
+    // one-shot handoff code that arrives in the page URL after the provider round-trip.
+    private bool _oidcEnabled;
+    private bool _oidcAutoRedirect;
+    private string? _oidcDisplayName;
+    private string? _oidcError;        // "unknown" | "failed": why the callback refused
+    private bool _oidcAutoPending;     // auto-redirect is armed, the escape link still works
+    private bool _oidcStarted;         // first-render OIDC work runs once, not per refresh
+
     // ---- UI language ----------------------------------------------------
     // The language shown on the first-run form. It starts as whatever the page
     // was already painted in, so an admin who arrived on a French-seeded server
@@ -4497,7 +4621,26 @@
             var shell = JS.InvokeAsync<bool>("neolink.isShell").AsTask();
             await LoadPersistedAsync();
             _loaded = true;
+            await ConsumeOidcHandoffAsync(); // a provider round-trip may have left its one-shot code in the URL
             await RefreshAuthAsync();
+            if (!_oidcStarted)
+            {
+                _oidcStarted = true;
+                // opt-in ui.oidc.auto_redirect: straight to the provider, with a beat and an
+                // escape back to local sign-in (the login overlay is on screen during it).
+                // Never arm when this load just came back from a REFUSED sign-in (an
+                // oidc_error param, or the handoff exchange failing): the IdP session is
+                // still live, so redirecting would only bounce the same identity straight
+                // back to the same error. And never after this tab has opted out — that
+                // choice lives in sessionStorage and survives a refresh.
+                bool oidcAutoOptOut = false;
+                try { oidcAutoOptOut = await JS.InvokeAsync<string?>("neolink.ssGet", OidcAutoRedirectOffKey) == "1"; } catch { }
+                _oidcAutoPending = _authEnabled && _oidcEnabled && _oidcAutoRedirect && _authUser == null
+                    && _oidcError == null && _loginError == null && !oidcAutoOptOut;
+                if (_oidcAutoPending)
+                    _ = OidcAutoRedirectAsync();
+                StateHasChanged();
+            }
             try { _coarsePointer = await coarse; } catch { }
             try { _notifPerm = await notif; } catch { }
             try { _isShell = await shell; } catch { }
@@ -4691,6 +4834,10 @@
     /// <summary>Dismissal keys carry the server address: another deployment warns afresh.</summary>
     private string SetupDismissKey => $"neolink.setupDismissed:{_server.TrimEnd('/')}";
     private string SecWarnDismissKey => $"neolink.secWarnDismissed:{_server.TrimEnd('/')}";
+    // sessionStorage, not localStorage: opting out of the auto-redirect is a per-tab
+    // choice ("let me check local sign-in in this tab"), and it must survive a refresh
+    // of that tab or the escape link would re-arm the hop.
+    private string OidcAutoRedirectOffKey => $"neolink.oidcAutoRedirectOff:{_server.TrimEnd('/')}";
 
     private async Task DismissSecWarnAsync()
     {
@@ -4903,6 +5050,9 @@
             _resetAvailable = st.ResetAvailable;
             _authUser = st.User;
             _authAdmin = st.Admin;
+            _oidcEnabled = st.OidcEnabled;
+            _oidcAutoRedirect = st.OidcAutoRedirect;
+            _oidcDisplayName = st.OidcDisplayName;
             _showLogin = _authEnabled && _authUser == null;
             await ApplyAccountLanguageAsync(st);
             if (_authUser != null)
@@ -5008,6 +5158,8 @@
         _resetMode = false;
         _loginPass = "";
         _loginError = null;
+        _oidcError = null;   // a successful door closes the error from any earlier one
+        _oidcAutoPending = false;
         await JS.InvokeVoidAsync("neolink.lsSet", "neolink.auth",
             JsonSerializer.Serialize(new { token = _authToken, user = _authUser, admin = _authAdmin }));
         // Auth works here now: re-arm the setup prompt so a future regression
@@ -5039,6 +5191,86 @@
     }
 
     private bool _loginBusy;
+
+    // ------------------------------------------------------------ OIDC sign-in
+
+    private string OidcDisplayNameText =>
+        string.IsNullOrWhiteSpace(_oidcDisplayName) ? T["identity provider"] : _oidcDisplayName!;
+
+    private string OidcErrorMessage => _oidcError switch
+    {
+        "unknown" => T["Your identity is not linked to an account on this server. Sign in with a username and password, or ask an administrator to link it."],
+        _ => T["Sign-in through the identity provider did not complete. Try again, or sign in with a username and password."],
+    };
+
+    /// <summary>
+    /// The provider round-trip ends at GET /?oidc=CODE (and, on refusal, /?oidc_error=…).
+    /// Exchange the one-shot code for a normal session token here — and forget the URL
+    /// ever carried it BEFORE the exchange, so a reload can neither retry nor display it.
+    /// A code is single-use server-side anyway; this just keeps it out of reach.
+    /// </summary>
+    private async Task ConsumeOidcHandoffAsync()
+    {
+        var q = new Uri(Nav.Uri).Query;
+        var em = System.Text.RegularExpressions.Regex.Match(q, @"[?&]oidc_error=([^&]+)");
+        if (em.Success)
+            _oidcError = em.Groups[1].Value; // the callback says why, without any detail
+        var m = System.Text.RegularExpressions.Regex.Match(q, @"[?&]oidc=([^&]+)");
+        if (!m.Success || string.IsNullOrWhiteSpace(_server)) return;
+        await JS.InvokeVoidAsync("neolink.stripUrlParam", "oidc");
+        await JS.InvokeVoidAsync("neolink.stripUrlParam", "oidc_error");
+        try
+        {
+            // The exchange is a BROWSER call (JS fetch), not the circuit's loopback client:
+            // the code's one-time challenge travels as an HttpOnly cookie, and only the
+            // browser that received the callback holds it. A request made by this server
+            // process would arrive cookie-less and turn every real sign-in into an
+            // "expired link" error.
+            var res = await JS.InvokeAsync<JsonElement>("neolink.exchangeOidc", Uri.UnescapeDataString(m.Groups[1].Value));
+            if (!res.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
+            {
+                _loginError = T["The sign-in link expired: try again."];
+                return;
+            }
+            // The endpoint answers {"token","user","admin"} (lowercase, like every other
+            // API response): read the fields explicitly instead of assuming an option set.
+            var body = res.GetProperty("body");
+            var token = body.TryGetProperty("token", out var t) ? t.GetString() ?? "" : "";
+            if (token.Length == 0)
+            {
+                _loginError = T["The sign-in link could not be completed: try again."];
+                return;
+            }
+            await AcceptTokenAsync(new ApiAuthToken(token,
+                body.TryGetProperty("user", out var u2) ? u2.GetString() ?? "" : "",
+                body.TryGetProperty("admin", out var a2) && a2.ValueKind == JsonValueKind.True));
+        }
+        catch
+        {
+            _loginError = T["The sign-in link could not be completed: try again."];
+        }
+    }
+
+    /// <summary>The "Sign in with …" button. The round-trip itself (state, nonce, code
+    /// redemption) is the server's OIDC middleware; the SPA just hands the browser over —
+    /// a real navigation, because the 302 points at another site.</summary>
+    private async Task OidcStartAsync() => await JS.InvokeVoidAsync("neolink.locationHref", "/oidc/start");
+
+    /// <summary>While auto-redirect is pending the login overlay says so and offers the
+    /// escape; taking it cancels the hop for this tab (the opt-out is remembered in
+    /// sessionStorage, so a refresh must not re-arm it).</summary>
+    private async Task OidcAutoRedirectAsync()
+    {
+        await Task.Delay(TimeSpan.FromSeconds(1.5));
+        if (!_oidcAutoPending || _authUser != null) return;
+        await JS.InvokeVoidAsync("neolink.locationHref", "/oidc/start");
+    }
+
+    private async Task CancelOidcAutoRedirect()
+    {
+        _oidcAutoPending = false;
+        try { await JS.InvokeVoidAsync("neolink.ssSet", OidcAutoRedirectOffKey, "1"); } catch { }
+    }
 
     private async Task LoginAsync()
     {
@@ -5307,6 +5539,7 @@
     private void EditUserCameras(ApiUserInfo u)
     {
         _pwEditUser = null;
+        _idpEditUser = null;
         _camsEditUser = _camsEditUser == u.Name ? null : u.Name;
         _camsEditAll = u.Cameras == null;
         _camsEditSel = new HashSet<string>(u.Cameras ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
@@ -5338,6 +5571,72 @@
         if (!res.IsSuccessStatusCode)
             _usersError = await ApiErrorAsync(res) ?? T["cannot delete user"];
         await LoadUsersAsync();
+    }
+
+    // ---- identity-provider links (Users tab, OIDC on): the admin-facing half of
+    // linking — the browser half is the person's own sign-in. The server owns all
+    // the rules (an identity belongs to one account only; it is never the last
+    // door into a passwordless account); these calls just carry the pair.
+
+    private string? _idpEditUser;
+    private string _idpEditIssuer = "";
+    private string _idpEditSubject = "";
+
+    private void EditIdpLink(ApiUserInfo u)
+    {
+        _idpEditUser = u.Name;
+        _idpEditIssuer = u.Identity?.Issuer ?? "";
+        _idpEditSubject = u.Identity?.Subject ?? "";
+        _pwEditUser = null;
+        _camsEditUser = null;
+        _usersError = null;
+    }
+
+    private async Task SaveIdpLinkAsync(string name)
+    {
+        if (string.IsNullOrWhiteSpace(_idpEditIssuer) || string.IsNullOrWhiteSpace(_idpEditSubject))
+        {
+            _usersError = T["Both halves of the identity are required: the issuer URL and the subject."];
+            return;
+        }
+        _usersError = null;
+        var req = ApiRequest(HttpMethod.Put, $"/api/users/{Uri.EscapeDataString(name)}/identity");
+        req.Content = JsonContent.Create(new { issuer = _idpEditIssuer.Trim(), subject = _idpEditSubject.Trim() });
+        using var res = await Http.SendAsync(req);
+        if (!res.IsSuccessStatusCode)
+            _usersError = await ApiErrorAsync(res) ?? T["cannot link the identity"];
+        else
+        {
+            await AdoptReissuedTokenAsync(res);
+            _idpEditUser = null;
+        }
+        await LoadUsersAsync();
+    }
+
+    private async Task UnlinkIdpAsync(string name)
+    {
+        _usersError = null;
+        using var res = await Http.SendAsync(ApiRequest(HttpMethod.Delete, $"/api/users/{Uri.EscapeDataString(name)}/identity"));
+        if (!res.IsSuccessStatusCode)
+            _usersError = await ApiErrorAsync(res) ?? T["cannot unlink the identity"];
+        else
+            await AdoptReissuedTokenAsync(res);
+        await LoadUsersAsync();
+    }
+
+    /// <summary>Linking or unlinking an identity rotates that account's token generation —
+    /// including THIS session when the admin acted on their own row. The server hands back a
+    /// fresh token in exactly that case; adopting it keeps the page signed in instead of
+    /// dropping to "signed out" one request later.</summary>
+    private async Task AdoptReissuedTokenAsync(HttpResponseMessage res)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+            if (doc.RootElement.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String)
+                _authToken = t.GetString();
+        }
+        catch { /* no token in the reply: somebody else's row, nothing to adopt */ }
     }
 
     // ------------------------------------------------------------ sign-in protection
@@ -6365,6 +6664,32 @@
         return AdminValue("mqtt.broker").Trim().Length == 0 ? "A broker host is required." : null;
     }
 
+    // OIDC: the server re-checks all of this (OidcOptions.Validate at save time,
+    // the very rules the next start uses); these put the message under the field.
+    private string? AdminOidcAuthorityError() =>
+        AdminBool("oidc.enabled") && AdminValue("oidc.authority").Trim().Length == 0
+            ? T["Required while identity-provider sign-in is on (the provider's base address, https://…)."] : null;
+
+    private string? AdminOidcClientIdError() =>
+        AdminBool("oidc.enabled") && AdminValue("oidc.clientId").Trim().Length == 0
+            ? T["Required while identity-provider sign-in is on."] : null;
+
+    private string? AdminOidcScopesError()
+    {
+        var v = AdminValue("oidc.scopes");
+        if (v.Trim().Length == 0)
+            return AdminBool("oidc.enabled") ? T["At least openid is required while sign-in is on."] : null;
+        bool hasOpenId = v.Split(new[] { ',', ';', ' ' },
+                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(s => s.Equals("openid", StringComparison.OrdinalIgnoreCase));
+        return hasOpenId ? null : T["Must include \"openid\"."];
+    }
+
+    private string? AdminOidcClaimError() =>
+        AdminValue("oidc.adminClaimName").Trim().Length > 0
+            && AdminValue("oidc.adminClaimValues").Trim().Length == 0
+            ? T["Give the claim at least one value, or clear its name."] : null;
+
     /// <summary>First validation problem across every staged-editable field, or
     /// null. Blocks Save / Save &amp; restart while non-null.</summary>
     private string? AdminSettingsError =>
@@ -6383,7 +6708,9 @@
         ?? AdminMqttBrokerError() ?? AdminIntError("mqtt.port", 1, 65535)
         ?? AdminIntError("mqtt.keepAlive", 5, 3600)
         ?? AdminIntError("mqtt.maxPacketBytes", 1024, 268_435_455)
-        ?? AdminIntError("mqtt.statsInterval", 5, 86400, alsoAllowed: 0);
+        ?? AdminIntError("mqtt.statsInterval", 5, 86400, alsoAllowed: 0)
+        ?? AdminOidcAuthorityError() ?? AdminOidcClientIdError()
+        ?? AdminOidcScopesError() ?? AdminOidcClaimError();
 
     private RenderFragment AdminField(string label, string path, string type, string? error = null) => builder =>
     {
@@ -6558,6 +6885,7 @@
         var rec = new Dictionary<string, object?>();
         var mqtt = new Dictionary<string, object?>();
         var wake = new Dictionary<string, object?>();
+        var oidc = new Dictionary<string, object?>();
 
         object? Num(string p) => double.TryParse(AdminValue(p), out var d) ? d : null;
         int? Int(string p) => int.TryParse(AdminValue(p), out var i) ? i : (int?)null;
@@ -6607,12 +6935,24 @@
                 case "wakeHints.bind": wake["bind"] = AdminValue(path); break;
                 // As text, like pushPorts: blank must reach the server to remove the key.
                 case "wakeHints.trustHours": wake["trustHours"] = AdminValue(path).Trim().Replace(',', '.'); break;
+                // Text fields: blank is meaningful (removes the key, loader default applies),
+                // so always sent once staged. Toggles ride their bool straight over.
+                case "oidc.enabled": oidc["enabled"] = AdminBool(path); break;
+                case "oidc.authority": oidc["authority"] = AdminValue(path); break;
+                case "oidc.clientId": oidc["clientId"] = AdminValue(path); break;
+                case "oidc.displayName": oidc["displayName"] = AdminValue(path); break;
+                case "oidc.scopes": oidc["scopes"] = AdminValue(path); break;
+                case "oidc.provisionUsers": oidc["provisionUsers"] = AdminBool(path); break;
+                case "oidc.autoRedirect": oidc["autoRedirect"] = AdminBool(path); break;
+                case "oidc.adminClaimName": oidc["adminClaimName"] = AdminValue(path); break;
+                case "oidc.adminClaimValues": oidc["adminClaimValues"] = AdminValue(path); break;
             }
         }
         if (ui.Count > 0) payload["ui"] = ui;
         if (rec.Count > 0) payload["recording"] = rec;
         if (mqtt.Count > 0) payload["mqtt"] = mqtt;
         if (wake.Count > 0) payload["wakeHints"] = wake;
+        if (oidc.Count > 0) payload["oidc"] = oidc;
         if (payload.Count == 0) { _adminStatus = T["No changes to save."]; return true; }
 
         try
@@ -8747,17 +9087,25 @@
 
         if (ops.Count > 0)
         {
-            await JS.InvokeVoidAsync("neolink.attachMany", ops);
+            // A missing <video> comes back unbooked: Blazor can reconcile before
+            // that render's patch has landed, and booking it anyway would make
+            // every later pass skip the tile — frozen on "connecting…" until a
+            // manual stream switch. Unbooked, the next pass retries for free.
+            var missing = await JS.InvokeAsync<string[]>("neolink.attachMany", ops);
+            var missingSet = missing is { Length: > 0 }
+                ? new HashSet<string>(missing, StringComparer.Ordinal)
+                : null;
             foreach (var i in detaching) _attached.Remove(i);
             foreach (var (i, url) in attaching)
             {
+                if (missingSet?.Contains($"vid-{i}") == true) continue;
                 _attached[i] = url;
                 // The budget runs from ATTACH, not from the first frame: the camera
                 // is held awake from the moment the server connects, so that is the
-                // honest start of the cost.
+                // honest start of the cost. (An unattached tile never connected.)
                 if (_batt.TryGetValue(i, out var b)) b.AttachedUtc = DateTime.UtcNow;
             }
-            if (quick != _quickAttached) _quickAttached = quick;
+            if (quick != _quickAttached && missingSet?.Contains(QuickVideoId) != true) _quickAttached = quick;
         }
 
         // This runs from OnAfterRender, so a tile that only just became known as a

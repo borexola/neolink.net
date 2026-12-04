@@ -290,7 +290,15 @@
                         this.seek(b.start(last), 2000);
                         // If playback is refused (autoplay policy), clear `started` so the
                         // next delivery retries instead of freezing on the first frame.
-                        this.video.play().catch(() => { this.started = false; this.catchingUp = false; });
+                        this.video.play().catch((err) => {
+                            this.started = false; this.catchingUp = false;
+                            // "Block all" autoplay: every retry is refused until the user
+                            // does ANYTHING on the page, and one click lets the next retry
+                            // through — say so, because "connecting…" promises a network
+                            // problem that isn't happening.
+                            if (err && err.name === 'NotAllowedError')
+                                this.setStatus('autoplay blocked — click anywhere to start');
+                        });
                     }
                     return;
                 }
@@ -1946,12 +1954,23 @@
             const video = document.getElementById(videoId);
             if (video) players[videoId] = new Player(video, wsUrl);
         },
-        // A whole wall in one interop round trip; a null url detaches.
+        // A whole wall in one interop round trip; a null url detaches. Returns the
+        // attach ids whose <video> is not in the DOM yet — Blazor can reconcile
+        // before that render's patch has landed. The server skips booking those,
+        // so the next pass retries them instead of believing the tile is live
+        // forever (the wall-load freeze).
         attachMany(items) {
             this._attachedAt = performance.now();
+            const missing = [];
             for (const it of items) {
-                if (it.url) this.attach(it.id, it.url); else this.detach(it.id);
+                if (it.url) {
+                    if (document.getElementById(it.id)) this.attach(it.id, it.url);
+                    else missing.push(it.id);
+                } else this.detach(it.id);
             }
+            if (missing.length)
+                console.debug('[neolink] attach deferred (element not in DOM yet): ' + missing.join(', '));
+            return missing;
         },
         detach(videoId) {
             const p = players[videoId];
@@ -2781,6 +2800,40 @@
         // (e.g. dismissing the "no sign-in" security banner).
         ssGet(key) { return sessionStorage.getItem(key); },
         ssSet(key, value) { sessionStorage.setItem(key, value); },
+        // A full-page navigation: for doors that leave the SPA entirely (the OIDC
+        // round-trip starts with a 302 to another site, which Blazor's router
+        // would only meet as an HTML body).
+        locationHref(url) { location.href = url; },
+        // Drop a one-shot query param (a consumed OIDC handoff code) from the
+        // address bar without reloading: history, not the URL, must forget it.
+        stripUrlParam(name) {
+            try {
+                const u = new URL(location.href);
+                if (u.searchParams.has(name)) {
+                    u.searchParams.delete(name);
+                    history.replaceState(history.state, '', u.toString());
+                }
+            } catch (e) { }
+        },
+        // The OIDC handoff exchange, made by the BROWSER rather than the circuit: the
+        // code's one-time challenge travels as an HttpOnly cookie, which only a
+        // same-origin browser request carries. Returns { ok, body } so the component
+        // can tell "expired/refused" from "network died" without parsing errors itself.
+        async exchangeOidc(code) {
+            try {
+                const r = await fetch('/api/auth/oidc/exchange', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code }),
+                });
+                let body = {};
+                try { body = await r.json(); } catch (e) { }
+                return { ok: r.ok, body };
+            } catch (e) {
+                return { ok: false, body: {} };
+            }
+        },
 
         // ---- UI language ----------------------------------------------------
         // A cookie, not localStorage: the circuit that renders the page is created

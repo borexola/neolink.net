@@ -26,6 +26,14 @@
     <ProjectReference Include="..\Neolink.WebClient\Neolink.WebClient.csproj" />
   </ItemGroup>
 
+  <!-- Optional OIDC sign-in (ui.oidc): ASP.NET Core's own OpenIdConnect middleware.
+       It is NOT part of the Microsoft.AspNetCore.App shared framework, so it comes
+       from NuGet — a first-party Microsoft package from aspnetcore itself; this app
+       still has no third-party dependencies. -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.15" />
+  </ItemGroup>
+
   <!-- Ship the user's config (and the template) next to the built executable -->
   <ItemGroup>
     <!-- The Web SDK makes every *.json content; a dev run's state files (users.json, ai.json…) must not ship. -->

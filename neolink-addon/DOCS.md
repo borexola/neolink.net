@@ -139,6 +139,45 @@ under the add-on, the difference is which ports reach it.
 - The beta add-on publishes no ports at all (it installs alongside the
   stable one), so only HTTP hints reach it.
 
+## Optional OIDC sign-in ("Sign in with …")
+
+Neolink can add a second door next to local login, backed by any OpenID
+Connect provider (Keycloak, Authentik, Pocket ID…). It is **off by default**
+and additive: local login, first-run setup, admin reset and RTSP auth are
+unchanged. Full field reference and identity-mapping rules live in
+[docs/configuration.md](../docs/configuration.md#sign-in-with-your-own-identity-provider-oidc-optional).
+
+Two pieces, both on the add-on's Options page or in `config.json`:
+
+1. **The `ui.oidc` block** goes in `config.json` (the add-on never manages it,
+   so put it wherever your cameras live — see "How configuration is layered"):
+
+   ```json
+   "ui": {
+     "oidc": {
+       "enabled": true,
+       "authority": "https://auth.example.com/realms/neolink",
+       "client_id": "neolink",
+       "display_name": "Company SSO",
+       "provision_users": true
+     }
+   }
+   ```
+
+2. **The client secret** is the `oidc_client_secret` option (a `password` field,
+   masked in the UI). It reaches the app as an environment variable and is
+   **never written into `config.json`**, never returned by the API and never
+   logged. Leave it empty while `"enabled"` is false; if `"enabled"` is true
+   and the secret is missing, neolink refuses to start until it is set — a
+   sign-in boundary that was asked for must not silently fall back to local
+   passwords only.
+
+Register a **confidential** ("web app") client at your provider with its
+redirect URI pointed at this add-on's public address plus `/signin-oidc`.
+Because the flow issues secure, cross-site cookies, serve the UI over
+`https` (the Home Assistant reverse proxy's TLS works; plain `http` on a LAN
+IP will not complete the callback).
+
 ## Troubleshooting
 
 - **"Restart service" in the web UI stops the add-on and it stays down**:

@@ -56,7 +56,8 @@ HMAC-signed tokens that expire after 30 days and are invalidated the moment a
 password changes.
 
 The admin manages accounts from ⚙ → Users…: add normal users, change any
-password, delete users (the admin itself can't be deleted). **cameras…** limits
+password, delete users (any admin is deletable while another admin remains; the
+last one can't — somebody must still manage users locally). **cameras…** limits
 a normal user to chosen cameras; the rest vanish from their wall, events,
 timeline and search, and the server refuses them. **Every account
 keeps its own UI settings** (layout, tiles, review-strip filters), stored
@@ -80,6 +81,152 @@ Assistant add-on, that policy is the add-on's **Watchdog** toggle (on its Info
 page): enable it, or the restart button stops the add-on and nothing starts it
 again. When a newer release
 exists on GitHub, a dismissable banner links to it.
+
+### Sign in with your own identity provider (OIDC, optional)
+
+Neolink can add a second door to the same accounts: a **"Sign in with …"**
+button next to the local login, backed by any OpenID Connect provider
+(Keycloak, Authentik, Zitadel/Pocket ID, … — anything that speaks the standard
+authorization-code flow). It is **off by default** and strictly **additive**:
+local username/password login, first-run setup, admin-password reset and RTSP
+authentication keep working exactly as before, and the HTTP API never redirects
+a data call to your provider (it still answers `401`/`403` as usual). Every one
+of these options can also be edited from **Server settings → Sign-in** in the web
+UI — except the client secret, which stays in the environment only.
+
+```jsonc
+"ui": {
+  "oidc": {
+    "enabled": true,
+    "authority": "https://auth.example.com/realms/neolink",  // base address; discovery is fetched from it
+    "client_id": "neolink",
+    "display_name": "Company SSO",       // label on the button; omit for a generic one
+    "provision_users": true              // unknown identities create an account (never admin)
+    // "scopes": ["openid", "profile"],   // replaces the defaults (openid profile email); must keep "openid"
+    // "auto_redirect": false,            // true: unauthenticated pages go straight to the provider (with a 1.5 s escape link)
+    // "admin_claim": {                   // optional opt-in: these claim values grant admin — off means no OIDC user is ever admin
+    //   "name": "groups",
+    //   "values": ["neolink-admins"]
+    // }
+  }
+}
+```
+
+Legacy TOML configs use the flat keys `oidc_enabled`, `oidc_authority`,
+`oidc_client_id`, `oidc_display_name`, `oidc_scopes`, `oidc_auto_redirect`,
+`oidc_provision_users`, `oidc_admin_claim_name` and `oidc_admin_claim_values`
+directly under `[ui]`.
+
+**The client secret never goes in the config.** It is read from the environment
+only — `NEOLINK_OIDC_CLIENT_SECRET` — and is never written to disk, returned by
+any endpoint or logged. When it is missing or blank while `enabled` is true,
+the server **refuses to start** with a one-line error naming the variable (the
+secret itself is not part of the message): a sign-in boundary that was asked
+for must not silently fall back to local passwords, so fix the environment and
+restart. The UI's Sign-in settings tab enforces the same rule on save, so a
+misconfiguration through the web UI is impossible by construction. Register a
+**confidential** client (a "web app" type) at your provider, pointing its
+redirect/redirect-uri to `https://<your-server>/signin-oidc` (the UI's public
+address, whatever your reverse proxy publishes). Behind a TLS-terminating
+proxy the scheme comes from `X-Forwarded-Proto` (trusted only for local peers);
+the host is the request's own `Host` header — forward the original one, which
+is standard proxy behavior.
+
+**How accounts are matched.** An identity is the pair `(issuer, subject)` from
+your provider — `sub` in OIDC terms, a stable identifier *you* can rely on; it
+is deliberately **not** email. On sign-in, Neolink looks that pair up:
+
+- an account with a matching linked identity signs in as that account;
+- if `provision_users` is true (default: false), an unknown identity creates a
+  new account named after the identity's display name;
+- otherwise the sign-in is refused ("no account is linked to this identity") —
+  link it yourself first.
+
+Provisioned and linked accounts start out **non-admin**, with no password and
+**no cameras**: they see nothing until an admin grants them cameras in the
+Users tab (a stranger from the provider's user base must not get live view,
+clips and controls by default). A password can be set for them from an admin
+account later. The *first* OIDC user can therefore never take over a fresh
+install. If you want specific identities to manage, opt in explicitly with
+`admin_claim`: a sign-in whose claim `name` carries a value matching one of
+`values` becomes an admin (default: no claim grants admin at all). Claim
+values are compared exactly after trimming surrounding whitespace — a value
+like "Domain Admins" keeps its space and is ONE value, so list several with
+commas. Multi-valued claims (a JSON array, like Keycloak's `groups`) are
+matched value by value.
+
+**The sign-in handoff.** After the provider round-trip the browser lands back
+on the page holding a short-lived one-shot code; the page exchanges it for a
+normal session token. The code is bound to a one-time challenge that only the
+browser that received it holds (an HttpOnly cookie), so a copy of the URL — a
+logged proxy line, a pasted link — redeems nothing and does not burn the real
+sign-in. Account creation happens at that exchange, after the binding checks
+out: an abandoned sign-in leaves no account behind. Sessions are bound to the
+account *instance* as well as the password: re-linking or unlinking an
+identity (and deleting a provisioned account) rotates its token generation, so
+an old session of a departed person stops working at once.
+
+**Linking identities to accounts** is an admin action, available from the web
+UI (the **Users** tab lists every account with its linked identity, if any,
+and each row has link / re-link and unlink controls) or on the API:
+
+```
+PUT  /api/users/<name>/identity   {"issuer": "https://auth.example.com/realms/neolink", "subject": "abc123"}
+DELETE /api/users/<name>/identity
+```
+
+A user has at most one linked identity; linking an identity that is already
+linked to another account fails, and unlinking never deletes the account. An
+admin cannot unlink an identity while it is the account's only way in (no
+local password set yet) — set a password first, then unlink.
+
+**What sign-in looks like.** The login screen shows a "Sign in with …" button
+next to the local login; clicking it goes to your provider's page and comes
+back to Neolink. The round trip carries a short-lived (60 s), single-use
+handoff code — never the session token — so nothing sensitive rides in the
+address bar or the URL query. If the provider refuses, the callback bounces
+back to the login screen with a plain "sign-in failed" notice and the local
+login is still there. Signing out of Neolink ends your Neolink session only —
+there is no RP-initiated logout, so you stay signed in to your identity
+provider (sign out there separately if that matters). With `auto_redirect` on, unauthenticated page loads go
+straight to the provider after a 1.5-second beat that shows an escape link
+("continue locally"); taking the escape remembers the choice for that tab (it
+survives a refresh), and a load that just came back from a REFUSED sign-in
+shows its error instead of bouncing at the provider again. With it off (default) nothing ever happens on its own.
+The HTTP API is unaffected either way: unauthenticated calls keep getting
+`401`, they are never redirected to a login page.
+
+**Behind a reverse proxy:** enable `X-Forwarded-Proto`/`X-Forwarded-For` from
+the proxy (the app trusts them only from RFC-1918/loopback/docker addresses)
+so the provider's callback can carry its secure cookies and the correct
+external URL. An `http://localhost…` authority is accepted for local testing
+only; every other authority must be `https`.
+
+**Testing against a real provider (manual).** The build-in self-test already
+exercises the full flow against a local stub IdP; this is the human recipe
+for a real one:
+
+1. **Pocket ID (easiest):** install it next to Neolink
+   (`docker run -d -p 3000:3000 ghcr.io/zitadel/pocket-id:latest`), open
+   `http://localhost:3000`, create a user, and under its settings create an
+   **OIDC client** of type *Confidential*, with redirect URI
+   `https://<neolink-server>:8655/signin-oidc`. Copy the issuer URL (ends in
+   `/api/v1/oidc`) into `authority` and the client ID + secret into
+   `client_id` / `NEOLINK_OIDC_CLIENT_SECRET`.
+2. **Keycloak:** create a realm, an OIDC *confidential* client named e.g.
+   `neolink`, add the same redirect URI under *Valid redirect URIs*, enable
+   the `profile` and `email` scopes in *Mandatory client scopes*. Authority is
+   `https://<keycloak>/realms/<realm>`.
+3. **Authentik:** create an *Application → Provider (OIDC, authorization code)*
+   plus an application with the redirect URI; authority is
+   `https://<authentik>/application/o/`.
+
+Then: point a browser at the UI, use "Sign in with …", and watch the server
+log — you should see exactly one `OIDC sign-in: '<account>'` line. Check the
+`/api/auth/status` response shows `"oidc": true`, that the local login box
+still signs in, and that `curl https://<server>:8655/api/cameras` **without a
+token still returns 401** (never a redirect).
+
 
 ## Recording (`"recording": { ... }`)
 
