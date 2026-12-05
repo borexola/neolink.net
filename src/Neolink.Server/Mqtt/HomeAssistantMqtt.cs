@@ -2075,7 +2075,7 @@ internal sealed class CameraBridge
             if (feat?.Led == true) await PublishLedAsync(ct).ConfigureAwait(false);
             if (feat?.Pir == true) await PublishPirAsync(ct).ConfigureAwait(false);
             if (feat?.Doorbell == true) await RefreshChimeTimersAsync(ct).ConfigureAwait(false);
-            if (_httpExtrasKnown)
+            if (_httpExtrasKnown || _hasWhiteLedBrightness)
             {
                 _lastHttpPublish = DateTime.UtcNow; // this publish counts; don't double up on the next refresh
                 await PublishHttpExtrasAsync(ct).ConfigureAwait(false);
@@ -2159,7 +2159,11 @@ internal sealed class CameraBridge
             if (_fwCheckable && await _control.CheckFirmwareAsync(ct).ConfigureAwait(false) is { } fw)
                 await _hub.PublishAsync(StateTopic("firmware_update"), fw.UpdateAvailable ? "ON" : "OFF", ct).ConfigureAwait(false);
             if (_hasWhiteLedBrightness && await _control.GetWhiteLedAsync(ct).ConfigureAwait(false) is { } wl)
+            {
                 await _hub.PublishAsync(StateTopic("spotlight_brightness"), wl.Bright.ToString(), ct).ConfigureAwait(false);
+                if (_hasSpotlight)
+                    await _hub.PublishAsync(StateTopic("spotlight"), wl.On ? "ON" : "OFF", ct).ConfigureAwait(false);
+            }
             // Preset names can change (the panel saves new ones): refresh the list
             // and re-announce the select so its options never go stale.
             if (_presets != null && await _control.GetPtzPresetsAsync(ct).ConfigureAwait(false) is { } fresh)
@@ -2259,7 +2263,7 @@ internal sealed class CameraBridge
         }
         // The beta LedState-backed entities (spotlight cams have no floodlight, so
         // lightState is free to feed the spotlight here).
-        if (_hasSpotlight && Str(led, "lightState") is { Length: > 0 } sp)
+        if (_hasSpotlight && !_hasWhiteLedBrightness && Str(led, "lightState") is { Length: > 0 } sp)
             await _hub.PublishAsync(StateTopic("spotlight"), sp == "open" ? "ON" : "OFF", ct).ConfigureAwait(false);
         if (HasStatusLed && Str(led, "lightState") is { Length: > 0 } sl)
             await _hub.PublishAsync(StateTopic("status_led"), sl == "open" ? "ON" : "OFF", ct).ConfigureAwait(false);
@@ -2523,8 +2527,17 @@ internal sealed class CameraBridge
                     }
                     break;
                 case "spotlight":
-                    await _control.SetLedStateAsync(null, payload == "ON" ? "open" : "close", null, null, ct).ConfigureAwait(false);
-                    await PublishLedAsync(ct).ConfigureAwait(false);
+                    if (_hasWhiteLedBrightness)
+                    {
+                        await _control.SetWhiteLedAsync(null, payload == "ON", null, ct).ConfigureAwait(false);
+                        if (await _control.GetWhiteLedAsync(ct).ConfigureAwait(false) is { } actual)
+                            await _hub.PublishAsync(StateTopic("spotlight"), actual.On ? "ON" : "OFF", ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await _control.SetLedStateAsync(null, payload == "ON" ? "open" : "close", null, null, ct).ConfigureAwait(false);
+                        await PublishLedAsync(ct).ConfigureAwait(false);
+                    }
                     break;
                 case "status_led":
                     // Same lightState toggle as the spotlight/floodlight, only one of
@@ -2535,7 +2548,8 @@ internal sealed class CameraBridge
                 case "spotlight_brightness" when int.TryParse(payload, out var sb):
                     sb = Math.Clamp(sb, 0, 100);
                     await _control.SetWhiteLedAsync(sb, null, null, ct).ConfigureAwait(false);
-                    await _hub.PublishAsync(StateTopic("spotlight_brightness"), sb.ToString(), ct).ConfigureAwait(false);
+                    if (await _control.GetWhiteLedAsync(ct).ConfigureAwait(false) is { } actualBrightness)
+                        await _hub.PublishAsync(StateTopic("spotlight_brightness"), actualBrightness.Bright.ToString(), ct).ConfigureAwait(false);
                     break;
                 case "ir_brightness" when int.TryParse(payload, out var irb):
                     await _control.SetLedStateAsync(null, null, null, Math.Clamp(irb, 0, 100), ct).ConfigureAwait(false);
