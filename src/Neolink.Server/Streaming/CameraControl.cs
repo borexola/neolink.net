@@ -583,6 +583,7 @@ public sealed class CameraControl : ICameraControl
     private readonly IReadOnlyList<ILiveCameraSource> _sources;
     private readonly ReolinkHttpApi? _httpApi;
     private readonly OnvifClient? _onvif;
+    private readonly SemaphoreSlim _whiteLedWriteGate = new(1, 1);
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     /// <summary>Which transport last served picture settings: true = the Reolink HTTP
@@ -1149,13 +1150,20 @@ public sealed class CameraControl : ICameraControl
     public async Task SetWhiteLedAsync(int? bright, bool? on, int? mode, CancellationToken ct)
     {
         if (_httpApi == null) throw new InvalidOperationException("camera has no HTTP API for the white LED");
-        // Read-modify-write so the camera's schedule and AI-detect config ride along.
-        var wl = await _httpApi.GetWhiteLedAsync(ct).ConfigureAwait(false);
-        if (bright is { } b) wl["bright"] = Math.Clamp(b, 0, 100);
-        if (on is { } o) wl["state"] = o ? 1 : 0;
-        if (mode is { } m) wl["mode"] = m;
-        await _httpApi.SetWhiteLedAsync(wl, ct).ConfigureAwait(false);
-        Log.Info($"{CameraName}: white LED set (bright={bright}, on={on}, mode={mode})");
+        // Serialize the entire read-modify-write, not only individual HTTP requests.
+        // HA sends brightness and ON in quick succession; concurrent reads otherwise
+        // allow a later ON to restore the previous brightness (or vice versa).
+        await _whiteLedWriteGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var wl = await _httpApi.GetWhiteLedAsync(ct).ConfigureAwait(false);
+            if (bright is { } b) wl["bright"] = Math.Clamp(b, 0, 100);
+            if (on is { } o) wl["state"] = o ? 1 : 0;
+            if (mode is { } m) wl["mode"] = m;
+            await _httpApi.SetWhiteLedAsync(wl, ct).ConfigureAwait(false);
+            Log.Info($"{CameraName}: white LED set (bright={bright}, on={on}, mode={mode})");
+        }
+        finally { _whiteLedWriteGate.Release(); }
     }
 
     // ------------------------------------------------- HTTP-API extras (beta)
