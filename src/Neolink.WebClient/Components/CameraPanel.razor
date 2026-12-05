@@ -657,13 +657,18 @@
                 {
                     var spotOn = _pendingWlAuto ?? (wl.Mode != 0);
                     <div class="control-row">
-                        <span>@T["Spotlight"] @PendingMark(_pendingWlAuto?.ToString())</span>
+                        <span>@T["Spotlight"]</span>
+                        <button class="chip @(wl.On ? "" : "chip-off")" disabled="@_applying"
+                                @onclick="ToggleWhiteLedAsync">@(wl.On ? T["on"] : T["off"])</button>
+                    </div>
+                    <div class="control-row">
+                        <span>@T["Auto: on motion at night"] @PendingMark(_pendingWlAuto?.ToString())</span>
                         <button class="chip @(spotOn ? "" : "chip-off") @(_pendingWlAuto != null ? "chip-pending" : "")"
                                 disabled="@_applying" @onclick="StageWlAutoToggle">
                             @(spotOn ? T["on"] : T["off"])
                         </button>
                     </div>
-                    @if (spotOn)
+                    @if (spotOn || wl.On)
                     {
                         <div class="control-row">
                             <span>@T["Spotlight brightness"] @PendingMark(_pendingWlBright?.ToString())</span>
@@ -2305,6 +2310,18 @@
     {
         var target = !(_pendingFlAuto ?? _floodlight?.Auto ?? false);
         _pendingFlAuto = target == _floodlight?.Auto ? null : target;
+    }
+
+    private async Task ToggleWhiteLedAsync()
+    {
+        if (_applying || _whiteLed is not { } current) return;
+        _applying = true;
+        try
+        {
+            if (await PostAsync("whiteled", new { on = !current.On }))
+                _whiteLed = await GetAsync<ApiWhiteLed?>("whiteled") ?? current;
+        }
+        finally { _applying = false; }
     }
 
     private void StageWlBright(long value) =>
