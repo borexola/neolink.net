@@ -3,6 +3,20 @@
 Release notes for the Neolink.NET Home Assistant add-on. Home Assistant shows
 the sections between your installed version and the update on offer.
 
+## 1.2.7
+
+Sign-in through your own identity provider (OIDC), animated previews on event webhooks, a working spotlight switch on cameras such as the TrackMix PoE, and a wall camera picker that stays inside the window.
+
+### Added
+
+- **Sign in through your own identity provider (OIDC).** Accounts you give a provider login can sign in with Microsoft Entra ID, Authelia, Authentik, Keycloak, Pocket ID or any other OpenID Connect provider instead of a password; set it up under ⚙ → Users → Identity provider (#80).
+- **Animated preview on event webhooks.** Switch on *Animated preview of the event (GIF)* and ntfy, Discord and JSON webhooks carry the event as a short moving image that includes the seconds before the detection, from the camera's own copy when there is one (#76).
+
+### Fixed
+
+- **The camera picker on the wall stays inside the window.** Opened near an edge it now moves to fit, and a long camera list scrolls instead of running off the screen (#77).
+- **The spotlight switches on and off on cameras such as the TrackMix PoE.** The camera panel has a real *Spotlight* switch next to the automatic night mode, and the Home Assistant spotlight and emergency mode now light the spotlight instead of the status LED, which gets its own Home Assistant switch (#83).
+
 ## 1.2.6
 
 Chime silent time in Home Assistant (beta), one-press copy of a detection zone to every detection type, a Timeline that lists quickly after a restart, and a Test connection that waits for sleeping battery cameras.

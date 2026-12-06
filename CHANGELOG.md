@@ -6,6 +6,8 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ## 1.2.7
 
+Sign-in through your own identity provider (OIDC), animated previews on event webhooks, a working spotlight switch on cameras such as the TrackMix PoE, and a wall camera picker that stays inside the window.
+
 ### Added
 
 - **Sign in through your own identity provider (OIDC).** Accounts you give a provider login can sign in with Microsoft Entra ID, Authelia, Authentik, Keycloak, Pocket ID or any other OpenID Connect provider instead of a password; set it up under ⚙ → Users → Identity provider (#80).
