@@ -12491,6 +12491,305 @@ public static class SelfTest
             }
         });
 
+        Test("sso accounts: provider login, pinned on first use, unlinking ends sessions", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                const string iss = "https://idp.example.com";
+                var store = new Web.UserStore(dir);
+                store.Add("admin", "correct horse battery", admin: true);
+                var alice = store.Add("alice", "correct horse battery", admin: false);
+
+                Assert(store.ResolveSso(iss, "s-1", "admin") == null, "an account name alone never matches, the admin's least of all");
+                Assert(store.ResolveSso(iss, "s-1", "alice") == null, "nor a normal account's");
+
+                Assert(store.SetSsoLogin("alice", " Alice@Example.com "), "the admin names the login");
+                Assert(ReferenceEquals(store.ResolveSso(iss, "s-1", "alice@example.com"), alice), "the first sign-in matches it, whatever the case");
+                var session = store.IssueToken(alice);
+                Assert(ReferenceEquals(store.ResolveSso(iss, "s-1", "renamed"), alice), "once pinned, the identity wins whatever it is called now");
+                Assert(store.ResolveSso(iss, "s-2", "alice@example.com") == null, "someone else taking the name is refused");
+                Assert(store.ResolveSso("https://other.example.com", "s-1", "alice@example.com") == null, "the same subject at another issuer is someone else");
+                try { store.SetSsoLogin("admin", "ALICE@example.com"); Assert(false, "two accounts cannot share a login"); }
+                catch (ArgumentException) { }
+                Assert(new Web.UserStore(dir).ResolveSso(iss, "s-1", null)?.Name == "alice", "the pin survives a restart");
+                var listed = store.List().Single(u => u.Name == "alice");
+                Assert(listed.SsoLogin == "Alice@Example.com" && listed.SsoLinked, "the list reports the login and that it is linked");
+
+                Assert(store.SetSsoLogin("alice", "alice@example.com"), "saving the login again unlinks");
+                Assert(store.ValidateToken(session) == null, "which ends the sessions issued while it was pinned");
+                Assert(ReferenceEquals(store.ResolveSso(iss, "s-2", "alice@example.com"), alice), "and lets the next identity in");
+                store.SetSsoLogin("alice", null);
+                Assert(store.ResolveSso(iss, "s-2", "alice@example.com") == null, "no login, no way in");
+                Assert(store.Verify("alice", "correct horse battery") != null, "password sign-in is untouched throughout");
+                Assert(!store.SetSsoLogin("nobody", "x"), "an unknown account is reported");
+            }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        });
+
+        Test("sso settings: validation, and discovery refuses what the token trust cannot rest on", () =>
+        {
+            Web.SsoSettings Make(string authority, string redirect) => new()
+                { Enabled = true, Authority = authority, ClientId = "c", RedirectUrl = redirect };
+            const string okRedirect = "https://cams.example.com/oidc/callback";
+            Assert(Web.OidcClient.Validate(Make("https://idp.example.com", okRedirect)) == null, "a plain https setup is valid");
+            Assert(Web.OidcClient.Validate(Make("http://127.0.0.1:9000", "http://localhost:8655/oidc/callback")) == null, "loopback may be http");
+            Assert(Web.OidcClient.Validate(Make("http://idp.example.com", okRedirect)) != null, "an http provider is refused");
+            Assert(Web.OidcClient.Validate(Make("https://idp.example.com", "http://cams.example.com/oidc/callback")) != null, "so is an http redirect");
+            Assert(Web.OidcClient.Validate(Make("https://idp.example.com", "https://cams.example.com/")) != null, "and one that is not the callback");
+            Assert(Web.OidcClient.Validate(new() { Enabled = true, Authority = "https://idp.example.com", RedirectUrl = okRedirect }) != null, "the client ID is required");
+            var proxied = Make("https://idp.example.com", "https://example.com/cams/oidc/callback");
+            AssertEq(Web.OidcClient.HomeOf(proxied), "https://example.com/cams/");
+            AssertEq(Web.OidcClient.CookiePathOf(proxied), "/cams/oidc");
+
+            string doc = "";
+            using var idp = new FakeOnvif((_, _) => (200, doc, null));
+            var at = $"http://127.0.0.1:{idp.Port}";
+            string? Refusal()
+            {
+                try { new Web.OidcClient().DiscoverAsync(Make(at, okRedirect), default).GetAwaiter().GetResult(); return null; }
+                catch (Web.OidcException ex) { return ex.Message; }
+            }
+            doc = $$"""{"issuer":"{{at}}","authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token"}""";
+            AssertEq(Refusal(), null);
+            doc = $$"""{"issuer":"https://login.microsoftonline.com/{tenantid}/v2.0","authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token"}""";
+            Assert(Refusal()?.Contains("tenant") == true, "a multi-tenant Microsoft address is refused with the fix");
+            doc = $$"""{"issuer":"{{at}}","authorization_endpoint":"{{at}}/authorize","token_endpoint":"http://idp.example.com/token"}""";
+            Assert(Refusal()?.Contains("not https") == true, "a plain-http token endpoint is refused");
+            doc = $$"""{"issuer":"{{at}}","authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token","userinfo_endpoint":"http://idp.example.com/me"}""";
+            Assert(Refusal()?.Contains("not https") == true, "and a plain-http userinfo endpoint");
+            doc = $$"""{"authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token"}""";
+            Assert(Refusal() != null, "a document without an issuer is refused");
+        });
+
+        Test("sso sign-in: full round trip against a stub provider", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            static string B64(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+            // What the stub provider says next; Reset() puts back an honest answer about alice.
+            string issuer = "", tokenIss = "", aud = "", sub = "", nonce = "", tokenRequest = "";
+            string? idName = null, infoName = null, infoSub = null;
+            long life = 0;
+            using var idp = new FakeOnvif((_, raw) =>
+            {
+                if (raw.StartsWith("GET /.well-known/openid-configuration ", StringComparison.Ordinal))
+                    return (200, $$"""{"issuer":"{{issuer}}","authorization_endpoint":"{{issuer}}/authorize","token_endpoint":"{{issuer}}/token","userinfo_endpoint":"{{issuer}}/userinfo"}""", null);
+                if (raw.StartsWith("POST /token ", StringComparison.Ordinal))
+                {
+                    tokenRequest = raw;
+                    var claims = new Dictionary<string, object?>
+                    {
+                        ["iss"] = tokenIss, ["aud"] = aud, ["sub"] = sub, ["nonce"] = nonce,
+                        ["exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + life,
+                    };
+                    if (idName != null) claims["preferred_username"] = idName;
+                    var idToken = B64("{\"alg\":\"none\"}"u8.ToArray()) + "." + B64(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(claims)) + ".";
+                    return (200, $$"""{"access_token":"at","token_type":"Bearer","id_token":"{{idToken}}"}""", null);
+                }
+                if (raw.StartsWith("GET /userinfo ", StringComparison.Ordinal))
+                    return (200, System.Text.Json.JsonSerializer.Serialize(new { sub = infoSub ?? sub, preferred_username = infoName }), null);
+                return (404, "{}", null);
+            });
+            issuer = $"http://127.0.0.1:{idp.Port}";
+            void Reset()
+            {
+                tokenIss = issuer; aud = "neolink-test"; sub = "s-1"; life = 3600;
+                idName = "alice@example.com"; infoName = null; infoSub = null;
+            }
+            Reset();
+
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            try
+            {
+                var store = new Web.UserStore(dir);
+                store.Add("admin", "correct horse battery", admin: true);
+                store.Add("alice", "correct horse battery", admin: false);
+                store.Add("carol", "correct horse battery", admin: false);
+                store.Add("dave", "correct horse battery", admin: false);
+                int port = FreeTcpPort();
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = new[] { new Web.WebCameraInfo("ssocam",
+                        new List<Web.WebStreamInfo> { new("mainStream", "/ssocam/mainStream", new Streaming.StreamHub("ssocam")) },
+                        new StubCameraControl("ssocam"), PermittedUsers: null) },
+                    Users = new Dictionary<string, string>(), RtspPort = 8654,
+                    UserStore = store, Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"), RestartRequested = () => { },
+                }, cts.Token);
+                using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+                {
+                    BaseAddress = new Uri($"http://127.0.0.1:{port}"),
+                    Timeout = TimeSpan.FromSeconds(10),
+                };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/auth/status"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+
+                HttpResponseMessage Call(HttpMethod method, string path, string? json = null, string? token = null, string? cookie = null)
+                {
+                    var req = new HttpRequestMessage(method, path);
+                    if (json != null) req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                    if (token != null) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    if (cookie != null) req.Headers.Add("Cookie", cookie);
+                    return http.Send(req);
+                }
+                System.Text.Json.JsonElement Json(HttpResponseMessage res)
+                {
+                    using (res)
+                        return System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
+                            res.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+                }
+                string Login(string name) => PostJson(http, "/api/auth/login",
+                    $$"""{"username":"{{name}}","password":"correct horse battery"}""").GetProperty("token").GetString()!;
+                var admin = Login("admin");
+
+                // Off until the admin turns it on: no door, nothing on the sign-in screen.
+                AssertEq(GetJson(http, "/api/auth/status").GetProperty("sso").ValueKind, System.Text.Json.JsonValueKind.Null);
+                AssertEq((int)Call(HttpMethod.Get, "/oidc/start").StatusCode, 404);
+                AssertEq((int)Call(HttpMethod.Get, "/oidc/callback?code=c&state=s").StatusCode, 404);
+
+                var redirect = $"http://127.0.0.1:{port}/oidc/callback";
+                string Settings(string extra = "") =>
+                    $$"""{"enabled":true,"authority":"{{issuer}}","clientId":"neolink-test","displayName":"Stub","redirectUrl":"{{redirect}}"{{extra}}}""";
+                AssertEq((int)Call(HttpMethod.Put, "/api/admin/sso", Settings()).StatusCode, 401);
+                AssertEq((int)Call(HttpMethod.Put, "/api/admin/sso", Settings(), Login("alice")).StatusCode, 403);
+                AssertEq((int)Call(HttpMethod.Put, "/api/admin/sso",
+                    """{"enabled":true,"authority":"http://idp.example.com","clientId":"x","redirectUrl":"https://x.example.com/oidc/callback"}""", admin).StatusCode, 400);
+                var saved = Json(Call(HttpMethod.Put, "/api/admin/sso", Settings(""","clientSecret":"s3cret/+ value" """), admin));
+                Assert(saved.GetProperty("secretSet").GetBoolean() && !saved.TryGetProperty("clientSecret", out _), "the secret is stored and never sent back");
+                AssertEq(saved.GetProperty("problem").ValueKind, System.Text.Json.JsonValueKind.Null);
+                Assert(Json(Call(HttpMethod.Put, "/api/admin/sso", """{"displayName":"Stub IdP"}""", admin)).GetProperty("secretSet").GetBoolean(),
+                    "a save that leaves the secret out keeps it");
+                var offered = GetJson(http, "/api/auth/status").GetProperty("sso");
+                AssertEq(offered.GetProperty("name").GetString(), "Stub IdP");
+                AssertEq(offered.GetProperty("home").GetString(), $"http://127.0.0.1:{port}/");
+                Assert(new Web.UserStore(dir).GetSso() is { Enabled: true, ClientSecret: "s3cret/+ value" }, "the settings are on disk");
+
+                AssertEq((int)Call(HttpMethod.Put, "/api/users/alice/sso", """{"login":"alice@example.com"}""", Login("alice")).StatusCode, 403);
+                AssertEq((int)Call(HttpMethod.Put, "/api/users/nobody/sso", """{"login":"x"}""", admin).StatusCode, 404);
+                AssertEq((int)Call(HttpMethod.Put, "/api/users/alice/sso", """{"login":"alice@example.com"}""", admin).StatusCode, 200);
+                AssertEq((int)Call(HttpMethod.Put, "/api/users/carol/sso", """{"login":"alice@example.com"}""", admin).StatusCode, 400);
+                AssertEq((int)Call(HttpMethod.Put, "/api/users/carol/sso", """{"login":"carol@example.com"}""", admin).StatusCode, 200);
+                AssertEq((int)Call(HttpMethod.Put, "/api/users/dave/sso", """{"login":"dave@example.com"}""", admin).StatusCode, 200);
+                System.Text.Json.JsonElement Row(string name) => Json(Call(HttpMethod.Get, "/api/users", token: admin))
+                    .EnumerateArray().Single(u => u.GetProperty("name").GetString() == name);
+                Assert(Row("alice").GetProperty("ssoLogin").GetString() == "alice@example.com" && !Row("alice").GetProperty("ssoLinked").GetBoolean(),
+                    "the account shows its login, not linked yet");
+
+                // One browser round trip. The provider's own page is skipped: its only job is to hand back code and state.
+                string challenge = "";
+                HttpResponseMessage Flow(bool cookie = true, string? state = null, Action? lie = null)
+                {
+                    using var start = Call(HttpMethod.Get, "/oidc/start");
+                    AssertEq((int)start.StatusCode, 302);
+                    var to = start.Headers.Location!;
+                    Assert(to.ToString().StartsWith(issuer + "/authorize?", StringComparison.Ordinal), "the browser is sent to the provider");
+                    var q = System.Web.HttpUtility.ParseQueryString(to.Query);
+                    AssertEq(q["response_type"], "code");
+                    AssertEq(q["client_id"], "neolink-test");
+                    AssertEq(q["redirect_uri"], redirect);
+                    AssertEq(q["scope"], "openid profile email");
+                    AssertEq(q["code_challenge_method"], "S256");
+                    challenge = q["code_challenge"]!;
+                    var set = start.Headers.GetValues("Set-Cookie").Single();
+                    Assert(set.Contains("httponly", StringComparison.OrdinalIgnoreCase) && set.Contains("samesite=lax", StringComparison.OrdinalIgnoreCase)
+                        && set.Contains("path=/oidc", StringComparison.OrdinalIgnoreCase), $"the binding cookie is HttpOnly, Lax and scoped: {set}");
+                    nonce = q["nonce"]!;
+                    lie?.Invoke();
+                    return Call(HttpMethod.Get, $"/oidc/callback?code=the-code&state={state ?? q["state"]}",
+                        cookie: cookie ? set.Split(';')[0] : null);
+                }
+                string SignedIn(HttpResponseMessage res)
+                {
+                    using (res)
+                    {
+                        AssertEq((int)res.StatusCode, 200);
+                        Assert(res.Headers.CacheControl?.NoStore == true, "the page carrying the token is never cached");
+                        var page = res.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                        var m = System.Text.RegularExpressions.Regex.Match(page, @"setItem\('neolink\.auth',(""[^""]*"")\);location\.replace\('\.\./'\)");
+                        Assert(m.Success, $"the page stores the session and goes home: {page}");
+                        var stored = System.Text.Json.JsonSerializer.Deserialize<string>(m.Groups[1].Value)!;
+                        return System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(stored).GetProperty("token").GetString()!;
+                    }
+                }
+                void Refused(HttpResponseMessage res, string why, string what)
+                {
+                    using (res)
+                    {
+                        AssertEq((int)res.StatusCode, 302);
+                        Assert(res.Headers.Location!.OriginalString == $"../?sso_error={why}", $"{what}: {res.Headers.Location}");
+                    }
+                    Reset(); // each lie is told alone
+                }
+
+                // The honest sign-in: a session like any other, the secret by Basic, the PKCE verifier matching.
+                var token = SignedIn(Flow());
+                AssertEq(Json(Call(HttpMethod.Get, "/api/cameras", token: token)).GetArrayLength(), 1);
+                AssertEq(GetJson(http, $"/api/auth/status?token={Uri.EscapeDataString(token)}").GetProperty("user").GetString(), "alice");
+                Assert(Row("alice").GetProperty("ssoLinked").GetBoolean(), "the account is now linked");
+                var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes("neolink-test:" + Uri.EscapeDataString("s3cret/+ value")));
+                Assert(tokenRequest.Contains($"Authorization: Basic {basic}", StringComparison.Ordinal), "the secret travels form-encoded in the Basic header");
+                Assert(!tokenRequest.Contains("client_secret", StringComparison.Ordinal), "and not in the body as well");
+                var form = System.Web.HttpUtility.ParseQueryString(tokenRequest[(tokenRequest.IndexOf("\r\n\r\n", StringComparison.Ordinal) + 4)..]);
+                AssertEq(form["grant_type"], "authorization_code");
+                AssertEq(form["code"], "the-code");
+                AssertEq(form["redirect_uri"], redirect);
+                AssertEq(B64(System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(form["code_verifier"]!))), challenge);
+
+                // Everything that must not sign anyone in.
+                Refused(Flow(cookie: false), "failed", "a callback without this browser's cookie");
+                Refused(Flow(state: "someone-elses-state"), "failed", "a callback with another sign-in's state");
+                Refused(Flow(lie: () => nonce = "not-the-nonce"), "failed", "a token for another sign-in");
+                Refused(Flow(lie: () => aud = "another-client"), "failed", "a token for another client");
+                Refused(Flow(lie: () => tokenIss = "https://evil.example.com"), "failed", "a token from another issuer");
+                Refused(Flow(lie: () => life = -3600), "failed", "an expired token");
+                Refused(Flow(lie: () => sub = ""), "failed", "a token without a subject");
+                Reset();
+                Refused(Call(HttpMethod.Get, "/oidc/callback?error=access_denied&state=x", cookie: "neolink_oidc=x"), "failed", "the provider's own refusal");
+                Refused(Flow(lie: () => { sub = "s-9"; idName = "bob@example.com"; }), "unknown", "an identity no account expects");
+                Refused(Flow(lie: () => sub = "s-9"), "unknown", "someone else presenting a linked account's login");
+                Reset();
+
+                // A provider that keeps the username out of the ID token: userinfo supplies it, for the same subject only.
+                SignedIn(Flow(lie: () => { sub = "s-3"; idName = null; infoName = "carol@example.com"; }));
+                Assert(Row("carol").GetProperty("ssoLinked").GetBoolean(), "the userinfo username linked the account");
+                Refused(Flow(lie: () => { sub = "s-4"; idName = null; infoName = "dave@example.com"; infoSub = "s-other"; }),
+                    "unknown", "a userinfo answer about a different subject");
+                Reset();
+
+                // Changes apply live: the other client-auth style, then off.
+                AssertEq((int)Call(HttpMethod.Put, "/api/admin/sso", """{"clientAuth":"post"}""", admin).StatusCode, 200);
+                SignedIn(Flow());
+                Assert(!tokenRequest.Contains("Authorization:", StringComparison.OrdinalIgnoreCase)
+                    && tokenRequest.Contains("client_secret=" + Uri.EscapeDataString("s3cret/+ value"), StringComparison.Ordinal),
+                    "post sends the secret in the body and no header");
+
+                AssertEq((int)Call(HttpMethod.Get, "/api/cameras").StatusCode, 401);
+                AssertEq((int)Call(HttpMethod.Put, "/api/users/alice/sso", """{"login":"alice@example.com"}""", admin).StatusCode, 200);
+                AssertEq((int)Call(HttpMethod.Get, "/api/cameras", token: token).StatusCode, 401);
+                AssertEq((int)Call(HttpMethod.Get, "/api/cameras", token: Login("alice")).StatusCode, 200);
+
+                AssertEq((int)Call(HttpMethod.Put, "/api/admin/sso", """{"enabled":false}""", admin).StatusCode, 200);
+                AssertEq((int)Call(HttpMethod.Get, "/oidc/start").StatusCode, 404);
+                AssertEq(GetJson(http, "/api/auth/status").GetProperty("sso").ValueKind, System.Text.Json.JsonValueKind.Null);
+            }
+            finally
+            {
+                cts.Cancel();
+                try { server?.Wait(TimeSpan.FromSeconds(15)); } catch { }
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
         if (rustRepoPath != null)
         {
             var bcSamples = Path.Combine(rustRepoPath, "crates", "core", "src", "bc", "samples");
@@ -12784,6 +13083,56 @@ public static class SelfTest
                 AssertEq(lit.SirenState, true);
                 resumed.SetEnabledAsync(false, default).GetAwaiter().GetResult();
                 AssertEq(lit.LightState, "close");
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+        });
+
+        Test("emergency mode lights a white-LED spotlight over HTTP and leaves its status LED alone", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var track = new SpotlightStub("Track", whiteLed: true) { LightState = "open" };
+                var ownLight = new SpotlightStub("OwnLight", whiteLed: true);
+                ownLight.WhiteLed = ownLight.WhiteLed with { On = true }; // lit by the user already
+                var lumus = new SpotlightStub("Lumus", whiteLed: false);
+                var cams = new List<Notifications.EmergencyCamera>
+                {
+                    new Notifications.EmergencyCamera("Track", track), new Notifications.EmergencyCamera("OwnLight", ownLight), new Notifications.EmergencyCamera("Lumus", lumus),
+                };
+                var store = new Notifications.EmergencyStore(dir);
+                var mode = new Notifications.EmergencyMode(store, () => cams);
+
+                var next = store.Snapshot();
+                next.Enabled = true;
+                next.Lights = true;
+                mode.ApplyAsync(next, default).GetAwaiter().GetResult();
+                Assert(track.WhiteLed.On, "the spotlight itself is lit");
+                Assert(track.LedSets == 0 && track.LightState == "open", "the status LED is never written");
+                Assert(lumus.LightState == "open" && lumus.WhiteLedSets == 0,
+                    "a spotlight with no HTTP white LED still rides lightState");
+
+                // A reconnect whose probe missed the white LED must not send the restore to lightState.
+                track.HasWhiteLed = false;
+                mode.SetEnabledAsync(false, default).GetAwaiter().GetResult();
+                Assert(!track.WhiteLed.On && track.LedSets == 0, "disarming switches the spotlight back off");
+                Assert(ownLight.WhiteLed.On, "a spotlight the user had lit stays lit");
+                AssertEq(lumus.LightState, "close");
+
+                // Armed by a version that drove lightState, then restarted on this one: the
+                // stored reading is the status LED's and must never be replayed on the spotlight.
+                var legacy = new SpotlightStub("Legacy", whiteLed: false) { LightState = "open" };
+                cams.Clear();
+                cams.Add(new Notifications.EmergencyCamera("Legacy", legacy));
+                mode.ApplyAsync(next, default).GetAwaiter().GetResult();
+                AssertEq(legacy.LedSets, 1);
+                legacy.HasWhiteLed = true;
+                var restarted = new Notifications.EmergencyMode(new Notifications.EmergencyStore(dir), () => cams);
+                restarted.ResumeAsync(default).GetAwaiter().GetResult();
+                restarted.SetEnabledAsync(false, default).GetAwaiter().GetResult();
+                Assert(!legacy.WhiteLed.On, "the status LED's old reading does not light the spotlight");
+                Assert(legacy.LedSets == 1 && legacy.LightState == "open", "and the status LED is left as it is");
             }
             finally { try { Directory.Delete(dir, true); } catch { } }
         });
@@ -13087,56 +13436,6 @@ public static class SelfTest
             Directory.CreateDirectory(dir);
             try
             {
-        Test("emergency mode lights a white-LED spotlight over HTTP and leaves its status LED alone", () =>
-        {
-            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(dir);
-            try
-            {
-                var track = new SpotlightStub("Track", whiteLed: true) { LightState = "open" };
-                var ownLight = new SpotlightStub("OwnLight", whiteLed: true);
-                ownLight.WhiteLed = ownLight.WhiteLed with { On = true }; // lit by the user already
-                var lumus = new SpotlightStub("Lumus", whiteLed: false);
-                var cams = new List<Notifications.EmergencyCamera>
-                {
-                    new Notifications.EmergencyCamera("Track", track), new Notifications.EmergencyCamera("OwnLight", ownLight), new Notifications.EmergencyCamera("Lumus", lumus),
-                };
-                var store = new Notifications.EmergencyStore(dir);
-                var mode = new Notifications.EmergencyMode(store, () => cams);
-
-                var next = store.Snapshot();
-                next.Enabled = true;
-                next.Lights = true;
-                mode.ApplyAsync(next, default).GetAwaiter().GetResult();
-                Assert(track.WhiteLed.On, "the spotlight itself is lit");
-                Assert(track.LedSets == 0 && track.LightState == "open", "the status LED is never written");
-                Assert(lumus.LightState == "open" && lumus.WhiteLedSets == 0,
-                    "a spotlight with no HTTP white LED still rides lightState");
-
-                // A reconnect whose probe missed the white LED must not send the restore to lightState.
-                track.HasWhiteLed = false;
-                mode.SetEnabledAsync(false, default).GetAwaiter().GetResult();
-                Assert(!track.WhiteLed.On && track.LedSets == 0, "disarming switches the spotlight back off");
-                Assert(ownLight.WhiteLed.On, "a spotlight the user had lit stays lit");
-                AssertEq(lumus.LightState, "close");
-
-                // Armed by a version that drove lightState, then restarted on this one: the
-                // stored reading is the status LED's and must never be replayed on the spotlight.
-                var legacy = new SpotlightStub("Legacy", whiteLed: false) { LightState = "open" };
-                cams.Clear();
-                cams.Add(new Notifications.EmergencyCamera("Legacy", legacy));
-                mode.ApplyAsync(next, default).GetAwaiter().GetResult();
-                AssertEq(legacy.LedSets, 1);
-                legacy.HasWhiteLed = true;
-                var restarted = new Notifications.EmergencyMode(new Notifications.EmergencyStore(dir), () => cams);
-                restarted.ResumeAsync(default).GetAwaiter().GetResult();
-                restarted.SetEnabledAsync(false, default).GetAwaiter().GetResult();
-                Assert(!legacy.WhiteLed.On, "the status LED's old reading does not light the spotlight");
-                Assert(legacy.LedSets == 1 && legacy.LightState == "open", "and the status LED is left as it is");
-            }
-            finally { try { Directory.Delete(dir, true); } catch { } }
-        });
-
                 var cam = new DeterrentControl("Dozing");
                 bool held = false;
                 var cams = new List<Notifications.EmergencyCamera>
@@ -13582,6 +13881,57 @@ public static class SelfTest
         }
     }
 
+    /// <summary>A spotlight camera: lightState over Baichuan, plus the HTTP white LED when asked for.</summary>
+    private sealed class SpotlightStub(string name, bool whiteLed) : StubCameraControl(name)
+    {
+        public string LightState = "close";
+        public Streaming.WhiteLedState WhiteLed = new(40, false, 0);
+        /// <summary>Whether the capability probe sees the HTTP white LED; writes to it work either way.</summary>
+        public bool HasWhiteLed = whiteLed;
+        public int LedSets, WhiteLedSets;
+        public (int? Bright, bool? On, int? Mode) LastWhiteLedSet;
+
+        public override Task<Streaming.CameraCapabilities> GetCapabilitiesAsync(CancellationToken ct) =>
+            Task.FromResult(new Streaming.CameraCapabilities(null, null,
+                new Streaming.CameraFeatures(Ptz: false, Led: true, Pir: false, Battery: false, Talk: false,
+                    WhiteLed: HasWhiteLed, Spotlight: true)));
+
+        public override Task<System.Xml.Linq.XElement?> GetLedStateAsync(CancellationToken ct) =>
+            Task.FromResult<System.Xml.Linq.XElement?>(new System.Xml.Linq.XElement("LedState",
+                new System.Xml.Linq.XElement("lightState", LightState)));
+
+        public override Task SetLedStateAsync(string? state, string? lightState,
+            string? doorbellLightState, int? irBrightness, CancellationToken ct)
+        {
+            LedSets++;
+            if (lightState != null) LightState = lightState;
+            return Task.CompletedTask;
+        }
+
+        public override Task<Streaming.WhiteLedState?> GetWhiteLedAsync(CancellationToken ct) =>
+            Task.FromResult(HasWhiteLed ? WhiteLed : null);
+
+        public override Task SetWhiteLedAsync(int? bright, bool? on, int? mode, CancellationToken ct)
+        {
+            WhiteLedSets++;
+            LastWhiteLedSet = (bright, on, mode);
+            WhiteLed = new(bright ?? WhiteLed.Bright, on ?? WhiteLed.On, mode ?? WhiteLed.Mode);
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>A bridge over <paramref name="spot"/> with no broker, and everything it publishes.</summary>
+    private static (Mqtt.CameraBridge Bridge, Dictionary<string, string> Published) SpotlightBridge(SpotlightStub spot)
+    {
+        var cam = new Web.WebCameraInfo(spot.CameraName, new List<Web.WebStreamInfo>(), spot, null);
+        var hub = new Mqtt.HomeAssistantMqtt(
+            new Config.MqttConfig { Broker = "127.0.0.1", Port = 1 }, // never connected
+            new List<Web.WebCameraInfo> { cam }, "test");
+        var published = new Dictionary<string, string>();
+        hub.PublishObserver = (topic, payload) => published[topic] = payload;
+        return (new Mqtt.CameraBridge(cam, hub), published);
+    }
+
     // ONVIF pan/tilt requests, as Frigate's client sends them.
     private static (int Status, string Body) PtzCall(Onvif.OnvifPtzServer server, string header, string body, string? auth = null) =>
         server.HandleAsync(
@@ -13879,57 +14229,6 @@ public static class SelfTest
                     throw new NotSupportedException($"msg {msgId}");
             }
         }
-    }
-
-    /// <summary>A spotlight camera: lightState over Baichuan, plus the HTTP white LED when asked for.</summary>
-    private sealed class SpotlightStub(string name, bool whiteLed) : StubCameraControl(name)
-    {
-        public string LightState = "close";
-        public Streaming.WhiteLedState WhiteLed = new(40, false, 0);
-        /// <summary>Whether the capability probe sees the HTTP white LED; writes to it work either way.</summary>
-        public bool HasWhiteLed = whiteLed;
-        public int LedSets, WhiteLedSets;
-        public (int? Bright, bool? On, int? Mode) LastWhiteLedSet;
-
-        public override Task<Streaming.CameraCapabilities> GetCapabilitiesAsync(CancellationToken ct) =>
-            Task.FromResult(new Streaming.CameraCapabilities(null, null,
-                new Streaming.CameraFeatures(Ptz: false, Led: true, Pir: false, Battery: false, Talk: false,
-                    WhiteLed: HasWhiteLed, Spotlight: true)));
-
-        public override Task<System.Xml.Linq.XElement?> GetLedStateAsync(CancellationToken ct) =>
-            Task.FromResult<System.Xml.Linq.XElement?>(new System.Xml.Linq.XElement("LedState",
-                new System.Xml.Linq.XElement("lightState", LightState)));
-
-        public override Task SetLedStateAsync(string? state, string? lightState,
-            string? doorbellLightState, int? irBrightness, CancellationToken ct)
-        {
-            LedSets++;
-            if (lightState != null) LightState = lightState;
-            return Task.CompletedTask;
-        }
-
-        public override Task<Streaming.WhiteLedState?> GetWhiteLedAsync(CancellationToken ct) =>
-            Task.FromResult(HasWhiteLed ? WhiteLed : null);
-
-        public override Task SetWhiteLedAsync(int? bright, bool? on, int? mode, CancellationToken ct)
-        {
-            WhiteLedSets++;
-            LastWhiteLedSet = (bright, on, mode);
-            WhiteLed = new(bright ?? WhiteLed.Bright, on ?? WhiteLed.On, mode ?? WhiteLed.Mode);
-            return Task.CompletedTask;
-        }
-    }
-
-    /// <summary>A bridge over <paramref name="spot"/> with no broker, and everything it publishes.</summary>
-    private static (Mqtt.CameraBridge Bridge, Dictionary<string, string> Published) SpotlightBridge(SpotlightStub spot)
-    {
-        var cam = new Web.WebCameraInfo(spot.CameraName, new List<Web.WebStreamInfo>(), spot, null);
-        var hub = new Mqtt.HomeAssistantMqtt(
-            new Config.MqttConfig { Broker = "127.0.0.1", Port = 1 }, // never connected
-            new List<Web.WebCameraInfo> { cam }, "test");
-        var published = new Dictionary<string, string>();
-        hub.PublishObserver = (topic, payload) => published[topic] = payload;
-        return (new Mqtt.CameraBridge(cam, hub), published);
     }
 
     /// <summary>A stream source whose session is always the given one.</summary>

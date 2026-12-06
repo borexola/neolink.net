@@ -145,6 +145,9 @@ under the add-on, the difference is which ports reach it.
   enable the add-on's **Watchdog** toggle (this add-on's Info page). The
   restart button works by exiting the process; the Watchdog is what starts
   it again.
+- **No "Sign in with…" button inside Home Assistant**: identity-provider
+  sign-in needs a fixed https address, which ingress does not have. Open the
+  UI at its own address behind an https reverse proxy to use it.
 - **"no MQTT broker service found" in the log**: install the Mosquitto
   broker add-on (Settings → Add-ons), then restart this add-on.
 - **Camera shows offline**: verify the IP, and that the camera works in the

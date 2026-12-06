@@ -22,6 +22,10 @@ public sealed class UserRecord
     public Dictionary<string, string>? Pages { get; set; }
     /// <summary>The only cameras a normal user may see; null = all of them. Admins always see all.</summary>
     public List<string>? Cameras { get; set; }
+    /// <summary>The identity-provider username this account answers to; null = password sign-in only.</summary>
+    public string? SsoLogin { get; set; }
+    /// <summary>"issuer subject" of the provider identity that first signed in as <see cref="SsoLogin"/>.</summary>
+    public string? SsoPin { get; set; }
 }
 
 /// <summary>
@@ -48,6 +52,7 @@ public sealed class UserStore
     private string? _defaultLanguage;
     private readonly bool _loadFailed;
     private LoginGuardSettings _security = new();
+    private SsoSettings _sso = new();
     private List<UserRecord> _users = new();
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -68,6 +73,8 @@ public sealed class UserStore
         /// feature, which reads as the defaults: off, so upgrading never changes
         /// how an existing install answers a sign-in.</summary>
         public LoginGuardSettings? Security { get; set; }
+        /// <summary>Identity-provider sign-in; here, not in config.json, so it applies without a restart.</summary>
+        public SsoSettings? Sso { get; set; }
         public List<UserRecord> Users { get; set; } = new();
     }
 
@@ -92,6 +99,7 @@ public sealed class UserStore
                     if (model.Secret.Length > 0) _secret = Convert.FromBase64String(model.Secret);
                     _defaultLanguage = model.DefaultLanguage;
                     _security = model.Security ?? new LoginGuardSettings();
+                    _sso = model.Sso ?? new SsoSettings();
                     _users = model.Users;
                 }
                 if (source != _file)
@@ -244,6 +252,60 @@ public sealed class UserStore
         }
     }
 
+    // ------------------------------------------------------------------ identity-provider sign-in
+
+    /// <summary>The persisted provider settings (a copy; change them through <see cref="SetSso"/>).</summary>
+    public SsoSettings GetSso()
+    {
+        lock (_gate) return _sso.Copy();
+    }
+
+    public void SetSso(SsoSettings settings)
+    {
+        lock (_gate)
+        {
+            _sso = settings.Copy();
+            SaveLocked();
+        }
+    }
+
+    /// <summary>The account a provider identity signs into, pinned to it on first use; null when none expects it.</summary>
+    public UserRecord? ResolveSso(string issuer, string subject, string? username)
+    {
+        var pin = $"{issuer} {subject}";
+        lock (_gate)
+        {
+            var user = _users.FirstOrDefault(u => u.SsoPin == pin);
+            if (user != null || string.IsNullOrWhiteSpace(username)) return user;
+            user = _users.FirstOrDefault(u => u.SsoPin == null
+                && string.Equals(u.SsoLogin, username.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (user == null) return null;
+            user.SsoPin = pin;
+            SaveLocked();
+            return user;
+        }
+    }
+
+    /// <summary>Sets the provider login an account answers to (null = none) and forgets its pinned identity.</summary>
+    public bool SetSsoLogin(string name, string? login)
+    {
+        login = string.IsNullOrWhiteSpace(login) ? null : login.Trim();
+        if (login != null && (login.Length > 254 || login.Any(char.IsControl)))
+            throw new ArgumentException("provider login must be at most 254 printable characters");
+        lock (_gate)
+        {
+            var user = Find(name);
+            if (user == null) return false;
+            if (login != null && _users.Any(u => u != user
+                    && string.Equals(u.SsoLogin, login, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException($"provider login '{login}' already belongs to another account");
+            user.SsoLogin = login;
+            user.SsoPin = null; // also ends sessions issued while it was pinned
+            SaveLocked();
+            return true;
+        }
+    }
+
     /// <summary>The account's own language, or null to follow the server default.</summary>
     public string? GetLanguage(string name)
     {
@@ -289,9 +351,9 @@ public sealed class UserStore
         }
     }
 
-    public List<(string Name, bool Admin, List<string>? Cameras)> List()
+    public List<(string Name, bool Admin, List<string>? Cameras, string? SsoLogin, bool SsoLinked)> List()
     {
-        lock (_gate) return _users.Select(u => (u.Name, u.Admin, u.Cameras)).ToList();
+        lock (_gate) return _users.Select(u => (u.Name, u.Admin, u.Cameras, u.SsoLogin, u.SsoPin != null)).ToList();
     }
 
     /// <summary>Limits a normal user to these cameras (null = all); their open sessions follow at once.</summary>
@@ -382,7 +444,7 @@ public sealed class UserStore
     public string IssueToken(UserRecord user)
     {
         long expiry = DateTimeOffset.UtcNow.Add(TokenLifetime).ToUnixTimeSeconds();
-        var payload = $"{user.Name}|{expiry}|{PasswordTag(user.Hash)}";
+        var payload = $"{user.Name}|{expiry}|{SessionTag(user)}";
         var payloadBytes = Encoding.UTF8.GetBytes(payload);
         var signature = HMACSHA256.HashData(_secret, payloadBytes);
         return $"{Base64Url(payloadBytes)}.{Base64Url(signature)}";
@@ -416,13 +478,13 @@ public sealed class UserStore
         lock (_gate)
         {
             var user = Find(parts[0]);
-            return user != null && PasswordTag(user.Hash) == parts[2] ? user : null;
+            return user != null && SessionTag(user) == parts[2] ? user : null;
         }
     }
 
-    /// <summary>Short fingerprint of the password hash: rotating the password kills old tokens.</summary>
-    private static string PasswordTag(string hash) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hash)))[..12];
+    /// <summary>Short fingerprint of the password hash and pinned identity: changing either kills old tokens.</summary>
+    private static string SessionTag(UserRecord user) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(user.Hash + user.SsoPin)))[..12];
 
     private static string Base64Url(byte[] data) =>
         Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -460,6 +522,7 @@ public sealed class UserStore
             Secret = Convert.ToBase64String(_secret),
             DefaultLanguage = _defaultLanguage,
             Security = _security,
+            Sso = _sso,
             Users = _users,
         };
         var tmp = _file + ".tmp";

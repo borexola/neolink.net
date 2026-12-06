@@ -27,7 +27,7 @@
 - **Slow disks cannot stall live video**: recording runs on its own writer threads and
   drops recorded frames, never live ones, when a disk falls behind
 - **Accounts**: each user sees only the cameras they are allowed, in live view, events,
-  timeline and search
+  timeline and search; optional sign-in through your own identity provider (OIDC)
 - No Reolink NVR and no other recording software is needed
 
 **Web UI (optional, built in)**: full tour in [web-ui.md](web-ui.md)

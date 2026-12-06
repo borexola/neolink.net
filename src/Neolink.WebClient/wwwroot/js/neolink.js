@@ -2781,6 +2781,18 @@
         // (e.g. dismissing the "no sign-in" security banner).
         ssGet(key) { return sessionStorage.getItem(key); },
         ssSet(key, value) { sessionStorage.setItem(key, value); },
+        // Identity-provider sign-in: a real navigation, resolved against <base href>.
+        ssoStart() { location.assign(new URL('oidc/start', document.baseURI)); },
+        // Why the provider round trip was refused (or null), removed from the address bar.
+        ssoTakeError() {
+            const u = new URL(location.href);
+            const why = u.searchParams.get('sso_error');
+            if (why !== null) {
+                u.searchParams.delete('sso_error');
+                history.replaceState(history.state, '', u);
+            }
+            return why;
+        },
 
         // ---- UI language ----------------------------------------------------
         // A cookie, not localStorage: the circuit that renders the page is created

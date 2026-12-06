@@ -5795,6 +5795,17 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
 
 .stream-chip.chip-active:hover { border-color: var(--accent); color: var(--accent); }
 
+/* The one button that commits a form: filled, so it cannot be mistaken for a toggle. */
+.chip.chip-primary,
+.chip.chip-primary:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+    padding: 4px 18px;
+}
+.chip.chip-primary:hover { filter: brightness(1.1); }
+
 /* Language picker: one chip per language, wrapping on narrow screens rather
    than pushing the settings panel into a horizontal scroll. */
 .lang-choice {

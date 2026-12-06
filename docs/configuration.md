@@ -53,7 +53,8 @@ and API. Accounts live in `users.json` next to your config: passwords are
 stored as PBKDF2-SHA256 (210k iterations, per-user salt, constant-time
 verification, safe for an open-source, file-based setup), and sessions are
 HMAC-signed tokens that expire after 30 days and are invalidated the moment a
-password changes.
+password changes. Accounts can also sign in through your own identity provider
+(OIDC): see [web-ui.md](web-ui.md#sign-in-through-an-identity-provider-oidc).
 
 The admin manages accounts from ⚙ → Users…: add normal users, change any
 password, delete users (the admin itself can't be deleted). **cameras…** limits

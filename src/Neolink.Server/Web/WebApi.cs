@@ -341,6 +341,10 @@ public static class WebApi
     private sealed record LanguageRequest(string? Language);
     /// <summary>Partial like the AI request: null fields keep their stored value.</summary>
     private sealed record SecuritySettingsRequest(bool? Enabled, int? MaxAttempts, int? LockMinutes);
+    /// <summary>Partial; ClientSecret is write-only: null keeps the stored one, "" clears it.</summary>
+    private sealed record SsoSettingsRequest(bool? Enabled, string? Authority, string? ClientId, string? ClientSecret,
+        string? DisplayName, string? RedirectUrl, bool? Auto, string? UsernameClaim, string? ClientAuth);
+    private sealed record SsoLoginRequest(string? Login);
 
     /// <summary>
     /// Serves a recording segment or event clip. Old-format (fragmented) files,
@@ -608,6 +612,10 @@ public static class WebApi
                 // default itself, so the UI can show both without a second call.
                 language = user?.Lang,
                 defaultLanguage = serverLanguage.Code,
+                // Non-null = offer "Sign in with ..."; home is the only page address it works from.
+                sso = userStore.GetSso() is { Enabled: true } sso && userStore.Enabled
+                    ? new { name = sso.DisplayName, auto = sso.Auto, home = OidcClient.HomeOf(sso) }
+                    : null,
             });
         });
 
@@ -736,6 +744,122 @@ public static class WebApi
             return Results.Json(new { token = userStore.IssueToken(user), user = user.Name, admin = user.Admin });
         });
 
+        // ---- identity-provider sign-in (OIDC): browser doors, outside /api -----
+
+        var oidc = new OidcClient();
+
+        app.MapGet("/oidc/start", async (HttpContext ctx) =>
+        {
+            var s = userStore.GetSso();
+            if (!s.Enabled || !userStore.Enabled) return Results.NotFound();
+            try
+            {
+                var d = await oidc.DiscoverAsync(s, ctx.RequestAborted);
+                // Reused while it lives, so a second tab does not strand the first one's round trip.
+                var seed = ctx.Request.Cookies[OidcClient.Cookie] is { Length: 43 } kept ? kept : OidcClient.NewSecret();
+                ctx.Response.Cookies.Append(OidcClient.Cookie, seed, new CookieOptions
+                {
+                    HttpOnly = true,
+                    SameSite = SameSiteMode.Lax,
+                    Secure = s.RedirectUrl.StartsWith("https:", StringComparison.OrdinalIgnoreCase),
+                    Path = OidcClient.CookiePathOf(s),
+                    MaxAge = TimeSpan.FromMinutes(10),
+                });
+                return Results.Redirect(OidcClient.AuthorizeUrl(d, s, seed, OidcClient.NewSecret()));
+            }
+            catch (Exception ex) when (ex is OidcException or HttpRequestException or OperationCanceledException or JsonException)
+            {
+                Log.Warn($"Provider sign-in cannot start: {ex.Message}");
+                return Results.Redirect("../?sso_error=failed");
+            }
+        });
+
+        app.MapGet("/oidc/callback", async (HttpContext ctx) =>
+        {
+            var s = userStore.GetSso();
+            if (!s.Enabled || !userStore.Enabled) return Results.NotFound();
+            var outcome = "failed";
+            try
+            {
+                string? code = ctx.Request.Query["code"], state = ctx.Request.Query["state"];
+                var seed = ctx.Request.Cookies[OidcClient.Cookie];
+                if (ctx.Request.Query["error"].ToString() is { Length: > 0 } refused)
+                    throw new OidcException($"the provider answered '{LoginGuard.TrackKey(refused)}'");
+                if (string.IsNullOrEmpty(code) || string.IsNullOrEmpty(state) || string.IsNullOrEmpty(seed))
+                    throw new OidcException("the callback came without its code, state or cookie");
+                var id = await oidc.RedeemAsync(s, seed, state, code, ctx.RequestAborted);
+                var user = userStore.ResolveSso(id.Issuer, id.Subject, id.Username);
+                if (user == null)
+                {
+                    outcome = "unknown";
+                    throw new OidcException($"no account has the provider login '{LoginGuard.TrackKey(id.Username)}' " +
+                                            $"(subject '{LoginGuard.TrackKey(id.Subject)}')");
+                }
+                Log.Info($"Provider sign-in: '{user.Name}'");
+                // The token goes where the UI keeps it, never into a URL; the stored value is itself JSON.
+                var stored = JsonSerializer.Serialize(JsonSerializer.Serialize(new { token = userStore.IssueToken(user) }));
+                ctx.Response.Headers.CacheControl = "no-store";
+                return Results.Content("<!doctype html><meta charset=\"utf-8\"><title>Neolink</title>" +
+                    $"<script>localStorage.setItem('neolink.auth',{stored});location.replace('../');</script>", "text/html");
+            }
+            catch (Exception ex) when (ex is OidcException or HttpRequestException or OperationCanceledException or JsonException)
+            {
+                Log.Warn($"Provider sign-in failed: {ex.Message}");
+                return Results.Redirect($"../?sso_error={outcome}");
+            }
+        });
+
+        object ShapeSso(string? problem = null)
+        {
+            var s = userStore.GetSso();
+            return new
+            {
+                enabled = s.Enabled,
+                authority = s.Authority,
+                clientId = s.ClientId,
+                secretSet = s.ClientSecret.Length > 0,
+                displayName = s.DisplayName,
+                redirectUrl = s.RedirectUrl,
+                auto = s.Auto,
+                usernameClaim = s.UsernameClaim,
+                clientAuth = s.ClientAuth,
+                problem,
+            };
+        }
+
+        app.MapGet("/api/admin/sso", (HttpContext ctx) => AdminOnly(ctx) ?? Results.Json(ShapeSso()));
+
+        app.MapPut("/api/admin/sso", async (SsoSettingsRequest req, HttpContext ctx) =>
+        {
+            if (AdminOnly(ctx) is { } denied) return denied;
+            var cur = userStore.GetSso();
+            var next = new SsoSettings
+            {
+                Enabled = req.Enabled ?? cur.Enabled,
+                Authority = req.Authority?.Trim() ?? cur.Authority,
+                ClientId = req.ClientId?.Trim() ?? cur.ClientId,
+                ClientSecret = req.ClientSecret ?? cur.ClientSecret,
+                DisplayName = req.DisplayName?.Trim() ?? cur.DisplayName,
+                RedirectUrl = req.RedirectUrl?.Trim() ?? cur.RedirectUrl,
+                Auto = req.Auto ?? cur.Auto,
+                UsernameClaim = req.UsernameClaim?.Trim() ?? cur.UsernameClaim,
+                ClientAuth = req.ClientAuth?.Trim() ?? cur.ClientAuth,
+            };
+            if (next.Enabled && OidcClient.Validate(next) is { } invalid)
+                return Results.Json(new { error = invalid }, statusCode: 400);
+            userStore.SetSso(next);
+            Log.Info($"Identity-provider sign-in {(next.Enabled ? $"ON ({next.Authority})" : "off")}, set by '{SessionName(ctx)}'");
+            // Saved either way; an unreachable provider is reported so the admin can fix the address.
+            string? problem = null;
+            if (next.Enabled)
+            {
+                try { await oidc.DiscoverAsync(next, ctx.RequestAborted); }
+                catch (Exception ex) when (ex is OidcException or HttpRequestException or OperationCanceledException or JsonException)
+                { problem = ex.Message; }
+            }
+            return Results.Json(ShapeSso(problem));
+        });
+
         // ---- sign-in protection: admin settings + live lock state -------------
 
         object ShapeSecurity()
@@ -849,7 +973,28 @@ public static class WebApi
         app.MapGet("/api/users", (HttpContext ctx) =>
             !IsAdmin(ctx)
                 ? Results.Json(new { error = "admin only" }, statusCode: 403)
-                : Results.Json(userStore.List().Select(u => new { name = u.Name, admin = u.Admin, cameras = u.Cameras })));
+                : Results.Json(userStore.List().Select(u => new
+                {
+                    name = u.Name, admin = u.Admin, cameras = u.Cameras, ssoLogin = u.SsoLogin, ssoLinked = u.SsoLinked,
+                })));
+
+        // The provider username an account answers to; setting it again forgets the pinned identity.
+        app.MapPut("/api/users/{name}/sso", (string name, SsoLoginRequest req, HttpContext ctx) =>
+        {
+            if (!IsAdmin(ctx))
+                return Results.Json(new { error = "admin only" }, statusCode: 403);
+            try
+            {
+                if (!userStore.SetSsoLogin(name, req.Login))
+                    return Results.Json(new { error = "unknown user" }, statusCode: 404);
+                Log.Info($"Web user '{name}' provider login set by '{SessionName(ctx)}'");
+                return Results.Json(new { ok = true });
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: 400);
+            }
+        });
 
         // Which cameras a normal account may see: null = all, a list = only those.
         app.MapPut("/api/users/{name}/cameras", (string name, UserCamerasRequest req, HttpContext ctx) =>

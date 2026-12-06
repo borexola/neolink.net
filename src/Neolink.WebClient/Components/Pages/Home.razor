@@ -1168,6 +1168,16 @@
                         <div class="notice error">@_loginError</div>
                     }
                     <button class="chip auth-btn" @onclick="LoginAsync">@T["Sign in"]</button>
+                    @if (_ssoError != null)
+                    {
+                        <div class="notice error">@(_ssoError == "unknown"
+                            ? T["No account here is set up for that identity. Sign in with a password, or ask the administrator."]
+                            : T["Sign-in through the identity provider did not complete. Try again, or sign in with a password."])</div>
+                    }
+                    @if (SsoAvailable)
+                    {
+                        <button class="chip auth-btn" @onclick="SsoStartAsync">@T.F("Sign in with {0}", SsoName)</button>
+                    }
                     @if (_resetAvailable)
                     {
                         <button class="chip chip-off" @onclick="() => { _resetMode = true; _loginError = null; }">@T["Reset admin password…"]</button>
@@ -1328,6 +1338,53 @@
 
                     @if (_settingsTab == "users")
                     {
+                        @if (_ssoAdmin != null)
+                        {
+                            <div class="campanel-section">
+                                <div class="campanel-section-title">@UiIcon.Render("shield", 13) @T["IDENTITY PROVIDER"]</div>
+                                <div class="notice small">
+                                    @T["Lets people sign in through your own OpenID Connect provider (Microsoft Entra ID, Authelia, Authentik, Keycloak, Pocket ID…) instead of a password. Only accounts that have a provider login can use it. Applies immediately."]
+                                </div>
+                                <div class="control-row">
+                                    <span>@T["Sign in through an identity provider"]</span>
+                                    <button class="chip @(_ssoAdmin.Enabled ? "" : "chip-off")" disabled="@_ssoBusy"
+                                            @onclick="() => _ssoAdmin.Enabled = !_ssoAdmin.Enabled">@(_ssoAdmin.Enabled ? T["on"] : T["off"])</button>
+                                </div>
+                                @if (_ssoAdmin.Enabled)
+                                {
+                                    <div class="control-row"><span>@T["Name on the button"]</span>
+                                        <input class="notif-input" @bind="_ssoAdmin.DisplayName" placeholder="Microsoft" /></div>
+                                    <div class="control-row"><span>@T["Provider address (issuer)"]</span>
+                                        <input class="notif-input" @bind="_ssoAdmin.Authority" placeholder="@("https://login.microsoftonline.com/<tenant-id>/v2.0")" /></div>
+                                    <div class="control-row"><span>@T["Client ID"]</span>
+                                        <input class="notif-input" @bind="_ssoAdmin.ClientId" autocomplete="off" /></div>
+                                    <div class="control-row"><span>@T["Client secret"]</span>
+                                        <input class="notif-input" type="password" @bind="_ssoSecret" autocomplete="new-password"
+                                               placeholder="@(_ssoAdmin.SecretSet ? T["stored: leave blank to keep"] : T["none"])" /></div>
+                                    <div class="control-row"><span>@T["Redirect URL"]</span>
+                                        <input class="notif-input" @bind="_ssoAdmin.RedirectUrl" placeholder="@(_origin.TrimEnd('/') + "/oidc/callback")" /></div>
+                                    <div class="notice small">
+                                        @T["Register exactly this redirect URL at the provider. It must be the https address people open this page at; the button only appears there."]
+                                    </div>
+                                    <div class="control-row">
+                                        <span>@T["Skip the sign-in screen and go straight to the provider"]</span>
+                                        <button class="chip @(_ssoAdmin.Auto ? "" : "chip-off")"
+                                                @onclick="() => _ssoAdmin.Auto = !_ssoAdmin.Auto">@(_ssoAdmin.Auto ? T["on"] : T["off"])</button>
+                                    </div>
+                                    <div class="control-row"><span>@T["Username claim"]</span>
+                                        <input class="notif-input" @bind="_ssoAdmin.UsernameClaim" placeholder="preferred_username" /></div>
+                                    <div class="control-row"><span>@T["Send the client secret"]</span>
+                                        <select class="notif-input" @bind="_ssoAdmin.ClientAuth">
+                                            <option value="">@T["in the Authorization header"]</option>
+                                            <option value="post">@T["in the request body"]</option>
+                                        </select></div>
+                                }
+                                <div class="control-row">
+                                    <span class="event-sub">@_ssoStatus</span>
+                                    <button class="chip chip-primary" disabled="@_ssoBusy" @onclick="SaveSsoAsync">@T["Save"]</button>
+                                </div>
+                            </div>
+                        }
                         <div class="campanel-section">
                             <div class="campanel-section-title">@UiIcon.Render("user", 13) @T["USERS"]</div>
                             <div class="notice small">
@@ -1355,8 +1412,22 @@
                                             <button class="chip" @onclick="() => SetUserPasswordAsync(u.Name)">@T["save"]</button>
                                             <button class="chip chip-off" @onclick="() => _pwEditUser = null">@T["cancel"]</button>
                                         }
+                                        else if (_ssoEditUser == u.Name)
+                                        {
+                                            <input class="user-pass-input" placeholder="@T["their login at the provider"]"
+                                                   @bind="_ssoEditLogin" autocomplete="off" />
+                                            <button class="chip" @onclick="() => SetUserSsoAsync(u.Name)">@T["save"]</button>
+                                            <button class="chip chip-off" @onclick="() => _ssoEditUser = null">@T["cancel"]</button>
+                                        }
                                         else
                                         {
+                                            @if (_ssoAdmin is { Enabled: true })
+                                            {
+                                                <button class="chip" title="@T["Saving it again unlinks the pinned identity and signs the account out."]"
+                                                        @onclick="() => { _ssoEditUser = u.Name; _ssoEditLogin = u.SsoLogin ?? string.Empty; _pwEditUser = _camsEditUser = null; }">
+                                                    @(u.SsoLogin == null ? T["provider login…"] : $"{u.SsoLogin} · {(u.SsoLinked ? T["linked"] : T["not linked yet"])}")
+                                                </button>
+                                            }
                                             @if (!u.Admin)
                                             {
                                                 <button class="chip @(_camsEditUser == u.Name ? "chip-active" : "")"
@@ -4443,6 +4514,8 @@
     private string _loginPass = "";
     private string _resetPass = "";
     private string? _loginError;
+    private ApiSso? _sso;       // null = no identity-provider sign-in
+    private string? _ssoError;  // "unknown" | "failed", from the provider round trip
 
     // ---- UI language ----------------------------------------------------
     // The language shown on the first-run form. It starts as whatever the page
@@ -4511,6 +4584,7 @@
             try { _coarsePointer = await coarse; } catch { }
             try { _notifPerm = await notif; } catch { }
             try { _isShell = await shell; } catch { }
+            await SsoAfterLoadAsync();
             await LoadAlertPrefsAsync();
             await RefreshDetectAsync();
             await RefreshCamerasAsync();
@@ -4913,6 +4987,7 @@
             _resetAvailable = st.ResetAvailable;
             _authUser = st.User;
             _authAdmin = st.Admin;
+            _sso = st.Sso;
             _showLogin = _authEnabled && _authUser == null;
             await ApplyAccountLanguageAsync(st);
             if (_authUser != null)
@@ -5146,7 +5221,110 @@
         _emgArmed = false; // the badge is admin-only knowledge
         _showServerSettings = false; // admin tabs are gone with the session
         await JS.InvokeVoidAsync("neolink.lsSet", "neolink.auth", "");
+        await JS.InvokeVoidAsync("neolink.ssSet", SsoAutoKey, "1"); // signed out on purpose: no automatic way back in
         _showLogin = _authEnabled;
+    }
+
+    // ------------------------------------------------------------ identity-provider sign-in
+
+    private const string SsoAutoKey = "neolink.sso.auto";
+
+    /// <summary>The round trip only finishes at the address the redirect URL names: not under
+    /// Home Assistant ingress, in the desktop app, or against a remote server.</summary>
+    private bool SsoAvailable => _sso != null && !_isShell && ServerIsDefault
+        && string.Equals(_sso.Home.TrimEnd('/'), _origin.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+
+    private string SsoName => string.IsNullOrWhiteSpace(_sso?.Name) ? T["your identity provider"] : _sso!.Name!;
+
+    private async Task SsoStartAsync() => await JS.InvokeVoidAsync("neolink.ssoStart");
+
+    /// <summary>Picks up a refused round trip, or starts one on its own: once per browser session, so it cannot loop.</summary>
+    private async Task SsoAfterLoadAsync()
+    {
+        try
+        {
+            _ssoError = await JS.InvokeAsync<string?>("neolink.ssoTakeError");
+            if (!_showLogin || !SsoAvailable || !_sso!.Auto || _ssoError != null) return;
+            if (await JS.InvokeAsync<string?>("neolink.ssGet", SsoAutoKey) == "1") return;
+            await JS.InvokeVoidAsync("neolink.ssSet", SsoAutoKey, "1");
+            await SsoStartAsync();
+        }
+        catch { /* the password form is still there */ }
+    }
+
+    private ApiSsoSettings? _ssoAdmin;
+    private string _ssoSecret = "";
+    private bool _ssoBusy;
+    private string? _ssoStatus;
+    private string? _ssoEditUser;
+    private string _ssoEditLogin = "";
+
+    private async Task SaveSsoAsync()
+    {
+        if (_ssoAdmin == null || _ssoBusy) return;
+        _ssoBusy = true;
+        _ssoStatus = null;
+        try
+        {
+            var req = ApiRequest(HttpMethod.Put, "/api/admin/sso");
+            req.Content = JsonContent.Create(new
+            {
+                enabled = _ssoAdmin.Enabled,
+                authority = _ssoAdmin.Authority,
+                clientId = _ssoAdmin.ClientId,
+                clientSecret = _ssoSecret.Length > 0 ? _ssoSecret : null, // blank keeps the stored one
+                displayName = _ssoAdmin.DisplayName,
+                // An untouched field means the address this page is open at.
+                redirectUrl = string.IsNullOrWhiteSpace(_ssoAdmin.RedirectUrl) ? _origin.TrimEnd('/') + "/oidc/callback" : _ssoAdmin.RedirectUrl,
+                auto = _ssoAdmin.Auto,
+                usernameClaim = _ssoAdmin.UsernameClaim,
+                clientAuth = _ssoAdmin.ClientAuth,
+            });
+            using var res = await Http.SendAsync(req);
+            if (res.IsSuccessStatusCode)
+            {
+                _ssoAdmin = await res.Content.ReadFromJsonAsync<ApiSsoSettings>() ?? _ssoAdmin;
+                _ssoSecret = "";
+                _ssoStatus = _ssoAdmin.Problem == null ? T["Saved."] : T.F("Saved, but the provider could not be reached: {0}", _ssoAdmin.Problem);
+                await RefreshSsoStatusAsync();
+            }
+            else
+                _ssoStatus = await ApiErrorAsync(res) ?? T.F("Cannot load settings ({0})", (int)res.StatusCode);
+        }
+        catch (Exception ex)
+        {
+            _ssoStatus = ex.Message;
+        }
+        finally
+        {
+            _ssoBusy = false;
+        }
+    }
+
+    /// <summary>The sign-in screen's copy of the provider, refreshed after the admin changes it.</summary>
+    private async Task RefreshSsoStatusAsync()
+    {
+        try
+        {
+            using var res = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/auth/status"));
+            _sso = (await res.Content.ReadFromJsonAsync<ApiAuthStatus>())?.Sso;
+        }
+        catch { }
+    }
+
+    private async Task SetUserSsoAsync(string name)
+    {
+        _usersError = null;
+        var req = ApiRequest(HttpMethod.Put, $"/api/users/{Uri.EscapeDataString(name)}/sso");
+        req.Content = JsonContent.Create(new { login = _ssoEditLogin });
+        using var res = await Http.SendAsync(req);
+        if (!res.IsSuccessStatusCode)
+        {
+            _usersError = await ApiErrorAsync(res) ?? T["cannot change the provider login"];
+            return;
+        }
+        _ssoEditUser = null;
+        await LoadUsersAsync();
     }
 
     /// <summary>
@@ -5449,6 +5627,7 @@
         _emailTestStatus = null; _webhookTestStatus = null;
         _ai = null; _aiStatus = null; _aiApiKey = ""; _aiAnthropicKey = "";
         _security = null; _securityStatus = null;
+        _ssoAdmin = null; _ssoStatus = null; _ssoSecret = ""; _ssoEditUser = null;
         // Cleared with the rest: the tab must not survive into a session that is
         // no longer an admin, and a stale arm prompt must never reopen primed.
         _emg = null; _emgStatus = null; _emgArmConfirm = false; _emgConfig = false; _emgAdvanced = false;
@@ -5506,6 +5685,13 @@
                 _security = await sres.Content.ReadFromJsonAsync<ApiSecuritySettings>();
         }
         catch { /* the sign-in protection section just stays hidden */ }
+        try
+        {
+            using var ores = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/admin/sso"));
+            if (ores.IsSuccessStatusCode)
+                _ssoAdmin = await ores.Content.ReadFromJsonAsync<ApiSsoSettings>();
+        }
+        catch { /* the identity provider section just stays hidden */ }
         try
         {
             using var res = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/admin/config"));

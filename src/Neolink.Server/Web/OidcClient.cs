@@ -1,0 +1,251 @@
+// Copyright (c) 2026 Oluwabori Olaleye
+// Licensed under the GNU Affero General Public License v3.0; see the LICENSE file
+// in the repository root.
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace Neolink.Web;
+
+/// <summary>Identity-provider sign-in settings, persisted in users.json.</summary>
+public sealed class SsoSettings
+{
+    public bool Enabled { get; set; }
+    /// <summary>The provider's issuer address; its discovery document is fetched from below it.</summary>
+    public string Authority { get; set; } = "";
+    public string ClientId { get; set; } = "";
+    /// <summary>Empty for a public client (PKCE only).</summary>
+    public string ClientSecret { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+    /// <summary>This server's public https://host/oidc/callback, exactly as registered at the provider.</summary>
+    public string RedirectUrl { get; set; } = "";
+    /// <summary>Send a signed-out browser straight to the provider.</summary>
+    public bool Auto { get; set; }
+    /// <summary>The claim compared with an account's provider login; empty = preferred_username.</summary>
+    public string UsernameClaim { get; set; } = "";
+    /// <summary>"post" sends the secret in the form body; anything else uses HTTP Basic.</summary>
+    public string ClientAuth { get; set; } = "";
+
+    public SsoSettings Copy() => (SsoSettings)MemberwiseClone();
+}
+
+/// <summary>A sign-in the provider or its answer got wrong; the message is for the server log.</summary>
+public sealed class OidcException(string message) : Exception(message);
+
+/// <summary>
+/// OpenID Connect authorization-code sign-in with PKCE. The ID token comes straight from
+/// the provider's token endpoint over TLS, which stands in for checking its signature.
+/// </summary>
+public sealed class OidcClient
+{
+    public const string Cookie = "neolink_oidc";
+    private const string Scopes = "openid profile email";
+
+    public sealed record Discovery(string Issuer, string AuthorizationEndpoint, string TokenEndpoint, string? UserinfoEndpoint);
+    public sealed record Identity(string Issuer, string Subject, string? Username);
+
+    private readonly HttpClient _http = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(10),
+        MaxResponseContentBufferSize = 1024 * 1024,
+    };
+
+    private readonly object _gate = new();
+    private (string Authority, Discovery Doc, DateTime At)? _cached;
+
+    /// <summary>What is wrong with these settings, or null when they can be used.</summary>
+    public static string? Validate(SsoSettings s)
+    {
+        if (!IsSecure(s.Authority))
+            return "the provider address must be an https:// URL";
+        if (string.IsNullOrWhiteSpace(s.ClientId))
+            return "the client ID is required";
+        if (!IsSecure(s.RedirectUrl) || !new Uri(s.RedirectUrl).AbsolutePath.EndsWith("/oidc/callback", StringComparison.Ordinal)
+            || new Uri(s.RedirectUrl).Query.Length > 0)
+            return "the redirect URL must be this server's public address followed by /oidc/callback, over https";
+        return null;
+    }
+
+    /// <summary>The page address the redirect URL belongs to: the only place the round trip can finish.</summary>
+    public static string HomeOf(SsoSettings s) =>
+        s.RedirectUrl[..^"oidc/callback".Length];
+
+    /// <summary>The cookie path that covers both /oidc endpoints behind any proxy prefix.</summary>
+    public static string CookiePathOf(SsoSettings s) =>
+        new Uri(s.RedirectUrl).AbsolutePath[..^"/callback".Length];
+
+    /// <summary>https, or plain http on this machine only (a test provider).</summary>
+    public static bool IsSecure(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u)
+        && (u.Scheme == Uri.UriSchemeHttps
+            || (u.Scheme == Uri.UriSchemeHttp
+                && (u.Host == "localhost" || (IPAddress.TryParse(u.Host.Trim('[', ']'), out var ip) && IPAddress.IsLoopback(ip)))));
+
+    public static string NewSecret() => Base64Url(RandomNumberGenerator.GetBytes(32));
+
+    /// <summary>The provider's endpoints, cached for an hour per authority.</summary>
+    public async Task<Discovery> DiscoverAsync(SsoSettings s, CancellationToken ct)
+    {
+        lock (_gate)
+            if (_cached is { } c && c.Authority == s.Authority && DateTime.UtcNow - c.At < TimeSpan.FromHours(1))
+                return c.Doc;
+        var url = s.Authority.TrimEnd('/') + "/.well-known/openid-configuration";
+        using var res = await _http.GetAsync(url, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode)
+            throw new OidcException($"{url} answered {(int)res.StatusCode}");
+        using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        var doc = new Discovery(
+            Str(json.RootElement, "issuer") ?? "",
+            Str(json.RootElement, "authorization_endpoint") ?? "",
+            Str(json.RootElement, "token_endpoint") ?? "",
+            Str(json.RootElement, "userinfo_endpoint"));
+        if (doc.Issuer.Contains("{tenantid}", StringComparison.OrdinalIgnoreCase))
+            throw new OidcException("this is a multi-tenant Microsoft address: use your own tenant's, " +
+                                    "https://login.microsoftonline.com/<tenant-id>/v2.0");
+        if (doc.Issuer.Length == 0 || doc.Issuer.Contains(' '))
+            throw new OidcException("the provider's discovery document has no usable issuer");
+        if (!Uri.TryCreate(doc.AuthorizationEndpoint, UriKind.Absolute, out _))
+            throw new OidcException("the provider's discovery document has no authorization endpoint");
+        // The unsigned-token trust rests on TLS to these two, so plain http is refused.
+        if (!IsSecure(doc.TokenEndpoint) || (doc.UserinfoEndpoint != null && !IsSecure(doc.UserinfoEndpoint)))
+            throw new OidcException("the provider advertises a token or userinfo endpoint that is not https: " +
+                                    "fix the provider's public URL setting");
+        lock (_gate) _cached = (s.Authority, doc, DateTime.UtcNow);
+        return doc;
+    }
+
+    /// <summary>Where to send the browser. Nonce and PKCE verifier derive from the cookie seed and the state.</summary>
+    public static string AuthorizeUrl(Discovery d, SsoSettings s, string seed, string state)
+    {
+        var challenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(Derive(seed, "pkce", state))));
+        var query = Form(new()
+        {
+            ["response_type"] = "code",
+            ["client_id"] = s.ClientId,
+            ["redirect_uri"] = s.RedirectUrl,
+            ["scope"] = Scopes,
+            ["state"] = state,
+            ["nonce"] = Derive(seed, "nonce", state),
+            ["code_challenge"] = challenge,
+            ["code_challenge_method"] = "S256",
+        });
+        return d.AuthorizationEndpoint + (d.AuthorizationEndpoint.Contains('?') ? '&' : '?') + query;
+    }
+
+    /// <summary>Redeems the callback's code and returns who the provider says signed in.</summary>
+    public async Task<Identity> RedeemAsync(SsoSettings s, string seed, string state, string code, CancellationToken ct)
+    {
+        var d = await DiscoverAsync(s, ct).ConfigureAwait(false);
+        var form = new Dictionary<string, string>
+        {
+            ["grant_type"] = "authorization_code",
+            ["code"] = code,
+            ["redirect_uri"] = s.RedirectUrl,
+            ["code_verifier"] = Derive(seed, "pkce", state),
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post, d.TokenEndpoint);
+        bool basic = s.ClientSecret.Length > 0 && !s.ClientAuth.Equals("post", StringComparison.OrdinalIgnoreCase);
+        if (basic)
+            req.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(
+                Encoding.UTF8.GetBytes($"{Uri.EscapeDataString(s.ClientId)}:{Uri.EscapeDataString(s.ClientSecret)}")));
+        else
+        {
+            form["client_id"] = s.ClientId;
+            if (s.ClientSecret.Length > 0) form["client_secret"] = s.ClientSecret;
+        }
+        req.Content = new StringContent(Form(form), Encoding.UTF8, "application/x-www-form-urlencoded");
+        req.Headers.Accept.ParseAdd("application/json");
+
+        using var res = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        var body = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        JsonDocument tokens;
+        try { tokens = JsonDocument.Parse(body); }
+        catch (JsonException) { throw new OidcException($"the token endpoint answered {(int)res.StatusCode} without JSON"); }
+        using (tokens)
+        {
+            if (!res.IsSuccessStatusCode)
+                throw new OidcException($"the token endpoint refused the code ({(int)res.StatusCode} " +
+                    $"{Str(tokens.RootElement, "error")}: {Str(tokens.RootElement, "error_description")})");
+            var idToken = Str(tokens.RootElement, "id_token")?.Split('.');
+            if (idToken is not { Length: >= 2 })
+                throw new OidcException("the token endpoint returned no ID token");
+            JsonDocument claims;
+            try { claims = JsonDocument.Parse(FromBase64Url(idToken[1])); }
+            catch (Exception ex) when (ex is JsonException or FormatException)
+            { throw new OidcException("the ID token is not readable"); }
+            using (claims)
+            {
+                var c = claims.RootElement;
+                var subject = Str(c, "sub");
+                if (Str(c, "iss") != d.Issuer)
+                    throw new OidcException("the ID token names a different issuer");
+                if (!AudienceIs(c, s.ClientId))
+                    throw new OidcException("the ID token was issued to a different client");
+                if (!c.TryGetProperty("exp", out var exp) || !exp.TryGetInt64(out var expiry)
+                    || DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expiry + 60)
+                    throw new OidcException("the ID token has expired");
+                if (Str(c, "nonce") != Derive(seed, "nonce", state))
+                    throw new OidcException("the ID token does not belong to this browser's sign-in");
+                if (subject is not { Length: > 0 and <= 255 } || subject.Any(char.IsControl))
+                    throw new OidcException("the ID token has no usable subject");
+
+                var claim = s.UsernameClaim.Length > 0 ? s.UsernameClaim : "preferred_username";
+                var username = Str(c, claim);
+                // Some providers keep profile claims out of the ID token and serve them here.
+                if (username == null && d.UserinfoEndpoint != null && Str(tokens.RootElement, "access_token") is { } access)
+                    username = await UserinfoAsync(d.UserinfoEndpoint, access, subject, claim, ct).ConfigureAwait(false);
+                return new Identity(d.Issuer, subject, username);
+            }
+        }
+    }
+
+    private async Task<string?> UserinfoAsync(string endpoint, string accessToken, string subject, string claim, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var res = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        if (!res.IsSuccessStatusCode) return null;
+        try
+        {
+            using var info = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            // A userinfo answer about someone else must never name this sign-in.
+            return Str(info.RootElement, "sub") == subject ? Str(info.RootElement, claim) : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>aud is the client alone, or a list holding it with azp naming it.</summary>
+    private static bool AudienceIs(JsonElement claims, string clientId)
+    {
+        if (!claims.TryGetProperty("aud", out var aud)) return false;
+        if (aud.ValueKind == JsonValueKind.String) return aud.GetString() == clientId;
+        if (aud.ValueKind != JsonValueKind.Array) return false;
+        var all = aud.EnumerateArray().Select(a => a.ValueKind == JsonValueKind.String ? a.GetString() : null).ToList();
+        return all.Contains(clientId) && (all.Count == 1 || Str(claims, "azp") == clientId);
+    }
+
+    private static string Derive(string seed, string purpose, string state) =>
+        Base64Url(HMACSHA256.HashData(Encoding.ASCII.GetBytes(seed), Encoding.UTF8.GetBytes($"{purpose}:{state}")));
+
+    private static string? Str(JsonElement el, string name) =>
+        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+            ? v.GetString() : null;
+
+    private static string Form(Dictionary<string, string> fields) =>
+        string.Join('&', fields.Select(f => $"{Uri.EscapeDataString(f.Key)}={Uri.EscapeDataString(f.Value)}"));
+
+    private static string Base64Url(byte[] data) =>
+        Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static byte[] FromBase64Url(string s)
+    {
+        var b64 = s.Replace('-', '+').Replace('_', '/');
+        return Convert.FromBase64String(b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '='));
+    }
+}

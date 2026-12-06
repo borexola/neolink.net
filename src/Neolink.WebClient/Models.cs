@@ -398,13 +398,32 @@ public sealed class ApiDetect
 /// Language is the signed-in account's own choice (null = follows the server's);
 /// DefaultLanguage is what everyone else gets, including the sign-in screen.</summary>
 public sealed record ApiAuthStatus(bool Enabled, bool SetupRequired, bool ResetAvailable,
-    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null);
+    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null, ApiSso? Sso = null);
+
+/// <summary>Identity-provider sign-in as the login screen needs it. Home: the page address it works from.</summary>
+public sealed record ApiSso(string? Name, bool Auto, string Home);
+
+/// <summary>GET/PUT /api/admin/sso. The secret never comes back; Problem: why the provider could not be reached.</summary>
+public sealed class ApiSsoSettings
+{
+    public bool Enabled { get; set; }
+    public string Authority { get; set; } = "";
+    public string ClientId { get; set; } = "";
+    public bool SecretSet { get; set; }
+    public string DisplayName { get; set; } = "";
+    public string RedirectUrl { get; set; } = "";
+    public bool Auto { get; set; }
+    public string UsernameClaim { get; set; } = "";
+    public string ClientAuth { get; set; } = "";
+    public string? Problem { get; set; }
+}
 
 /// <summary>POST /api/auth/login|setup reply.</summary>
 public sealed record ApiAuthToken(string Token, string User, bool Admin);
 
 /// <summary>GET /api/users: one account row. Cameras: the only ones it may see; null = all.</summary>
-public sealed record ApiUserInfo(string Name, bool Admin, List<string>? Cameras = null);
+public sealed record ApiUserInfo(string Name, bool Admin, List<string>? Cameras = null,
+    string? SsoLogin = null, bool SsoLinked = false);
 
 /// <summary>GET /api/admin/rtsp-users: the config.json "users" names (passwords never leave the server).</summary>
 public sealed record ApiRtspUsers(bool Writable, bool RestartNeeded, List<string> Users);

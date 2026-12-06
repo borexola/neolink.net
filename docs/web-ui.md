@@ -197,6 +197,46 @@ fresh address by sending the header themselves. A proxy that adds no such
 header leaves every sign-in looking like the proxy, in which case account
 lockouts carry the load and the per-address block is best left off.
 
+## Sign in through an identity provider (OIDC)
+
+People can sign in through your own OpenID Connect provider (Microsoft Entra
+ID, Authelia, Authentik, Keycloak, Pocket ID and others) instead of typing a
+Neolink password. It is off by default, set up on the *Users* tab under
+**Identity provider**, and applies as soon as you save: no restart.
+
+1. At the provider, register a confidential ("web") client with the redirect
+   URL `https://<your address>/oidc/callback` and note its client ID and secret.
+2. In **Identity provider**, switch it on and fill in the provider address,
+   client ID, client secret and the same redirect URL.
+3. On each account that should use it, set **provider login…** to that
+   person's username at the provider (for Entra ID, their sign-in email).
+
+| Provider | Provider address |
+|---|---|
+| Microsoft Entra ID | `https://login.microsoftonline.com/<tenant-id>/v2.0` (your own tenant, not `common`) |
+| Authelia, Pocket ID | the provider's own address, e.g. `https://auth.example.com` |
+| Authentik | `https://<authentik>/application/o/<application-slug>/` |
+| Keycloak | `https://<keycloak>/realms/<realm>` |
+
+Only accounts you gave a provider login can sign in this way; nobody is
+created automatically, and the admin stays the one admin. The first sign-in
+pins the account to that person's permanent ID at the provider, so a later
+rename or a reused username cannot take the account over. Saving the provider
+login again unlinks it and signs the account out everywhere.
+
+The **Sign in with…** button only appears when the page is open at the address
+in the redirect URL, which must be `https` (plain `http` works for `localhost`
+only). So it is not offered through Home Assistant ingress or in the desktop
+app; password sign-in keeps working everywhere. **Skip the sign-in screen**
+sends a signed-out browser straight to the provider, once per browser session,
+so signing out or a refused sign-in still leaves you at the password form.
+
+Sessions last 30 days like any other and do not follow the provider: to cut
+someone off, unlink or delete their account. If a provider refuses the sign-in
+the server log says why. Two settings cover unusual providers: **Username
+claim** (default `preferred_username`) and sending the client secret in the
+request body instead of the Authorization header.
+
 ## Language
 
 The UI ships in English, French, German, Spanish, Dutch, Polish and
