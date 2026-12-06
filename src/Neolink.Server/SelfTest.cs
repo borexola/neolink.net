@@ -8691,6 +8691,73 @@ public static class SelfTest
                 "status LED write must touch lightState alone");
         });
 
+        Test("white LED: a fresh write outranks the camera's late echo until it agrees or expires", () =>
+        {
+            var now = DateTime.UtcNow;
+            var stale = new Streaming.WhiteLedState(40, false, 0);
+            var write = new Streaming.CameraControl.WhiteLedWrite(null, true, null, now.AddSeconds(30));
+            AssertEq(Streaming.CameraControl.SettleWhiteLed(stale, write, now), (stale with { On = true }, true));
+            AssertEq(Streaming.CameraControl.SettleWhiteLed(stale with { On = true }, write, now), (stale with { On = true }, false));
+            AssertEq(Streaming.CameraControl.SettleWhiteLed(stale, write, now.AddSeconds(31)), (stale, false));
+            AssertEq(Streaming.CameraControl.SettleWhiteLed(stale, null, now), (stale, false));
+        });
+
+        Test("HA spotlight on a white-LED camera: on/off and state ride the HTTP white LED", () =>
+        {
+            // Issue 83 (TrackMix PoE): lightState is the status LED there, so the
+            // spotlight entity must never read or write it.
+            var spot = new SpotlightStub("spotcam", whiteLed: true) { LightState = "open" };
+            var (bridge, published) = SpotlightBridge(spot);
+
+            bridge.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+            var light = published["homeassistant/light/neolink_spotcam/spotlight/config"];
+            Assert(light.Contains("neolink/spotcam/spotlight_brightness/set"), "the light carries brightness");
+            Assert(published["homeassistant/switch/neolink_spotcam/status_led/config"].Contains("\"Status LED\""),
+                "lightState gets its own status LED switch");
+            // The status LED is lit and the spotlight is not: the two states stay apart.
+            AssertEq(published["neolink/spotcam/spotlight"], "OFF");
+            AssertEq(published["neolink/spotcam/spotlight_brightness"], "40");
+            AssertEq(published["neolink/spotcam/status_led"], "ON");
+
+            bridge.HandleCommandAsync("spotlight", "ON").GetAwaiter().GetResult();
+            AssertEq(spot.LastWhiteLedSet, ((int?)null, (bool?)true, (int?)null));
+            AssertEq(spot.LedSets, 0);
+            AssertEq(published["neolink/spotcam/spotlight"], "ON");
+            bridge.HandleCommandAsync("spotlight_brightness", "80").GetAwaiter().GetResult();
+            Assert(spot.WhiteLed is { Bright: 80, On: true }, "brightness leaves on/off alone");
+
+            bridge.HandleCommandAsync("status_led", "OFF").GetAwaiter().GetResult();
+            AssertEq(spot.LightState, "close");
+            AssertEq(published["neolink/spotcam/status_led"], "OFF");
+            AssertEq(published["neolink/spotcam/spotlight"], "ON");
+
+            // Switched off in the Reolink app: the next publish follows the camera.
+            spot.WhiteLed = spot.WhiteLed with { On = false };
+            bridge.RepublishAsync(CancellationToken.None).GetAwaiter().GetResult();
+            AssertEq(published["neolink/spotcam/spotlight"], "OFF");
+            bridge.HandleCommandAsync("spotlight", "OFF").GetAwaiter().GetResult();
+            AssertEq(spot.LedSets, 1);
+        });
+
+        Test("HA spotlight without the HTTP white LED: on/off stays on lightState", () =>
+        {
+            var spot = new SpotlightStub("lumus", whiteLed: false);
+            var (bridge, published) = SpotlightBridge(spot);
+
+            bridge.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+            var light = published["homeassistant/light/neolink_lumus/spotlight/config"];
+            Assert(!light.Contains("spotlight_brightness"), "no HTTP white LED, no brightness");
+            Assert(published.GetValueOrDefault("homeassistant/switch/neolink_lumus/status_led/config", "") == "",
+                "the spotlight owns lightState, so there is no status LED switch");
+            AssertEq(published["neolink/lumus/spotlight"], "OFF");
+            Assert(!published.ContainsKey("neolink/lumus/status_led"), "no status LED state either");
+
+            bridge.HandleCommandAsync("spotlight", "ON").GetAwaiter().GetResult();
+            AssertEq(spot.LightState, "open");
+            AssertEq(spot.WhiteLedSets, 0);
+            AssertEq(published["neolink/lumus/spotlight"], "ON");
+        });
+
         Test("HA detection-events switch: shares the web UI setting + persists", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
@@ -13020,6 +13087,56 @@ public static class SelfTest
             Directory.CreateDirectory(dir);
             try
             {
+        Test("emergency mode lights a white-LED spotlight over HTTP and leaves its status LED alone", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var track = new SpotlightStub("Track", whiteLed: true) { LightState = "open" };
+                var ownLight = new SpotlightStub("OwnLight", whiteLed: true);
+                ownLight.WhiteLed = ownLight.WhiteLed with { On = true }; // lit by the user already
+                var lumus = new SpotlightStub("Lumus", whiteLed: false);
+                var cams = new List<Notifications.EmergencyCamera>
+                {
+                    new Notifications.EmergencyCamera("Track", track), new Notifications.EmergencyCamera("OwnLight", ownLight), new Notifications.EmergencyCamera("Lumus", lumus),
+                };
+                var store = new Notifications.EmergencyStore(dir);
+                var mode = new Notifications.EmergencyMode(store, () => cams);
+
+                var next = store.Snapshot();
+                next.Enabled = true;
+                next.Lights = true;
+                mode.ApplyAsync(next, default).GetAwaiter().GetResult();
+                Assert(track.WhiteLed.On, "the spotlight itself is lit");
+                Assert(track.LedSets == 0 && track.LightState == "open", "the status LED is never written");
+                Assert(lumus.LightState == "open" && lumus.WhiteLedSets == 0,
+                    "a spotlight with no HTTP white LED still rides lightState");
+
+                // A reconnect whose probe missed the white LED must not send the restore to lightState.
+                track.HasWhiteLed = false;
+                mode.SetEnabledAsync(false, default).GetAwaiter().GetResult();
+                Assert(!track.WhiteLed.On && track.LedSets == 0, "disarming switches the spotlight back off");
+                Assert(ownLight.WhiteLed.On, "a spotlight the user had lit stays lit");
+                AssertEq(lumus.LightState, "close");
+
+                // Armed by a version that drove lightState, then restarted on this one: the
+                // stored reading is the status LED's and must never be replayed on the spotlight.
+                var legacy = new SpotlightStub("Legacy", whiteLed: false) { LightState = "open" };
+                cams.Clear();
+                cams.Add(new Notifications.EmergencyCamera("Legacy", legacy));
+                mode.ApplyAsync(next, default).GetAwaiter().GetResult();
+                AssertEq(legacy.LedSets, 1);
+                legacy.HasWhiteLed = true;
+                var restarted = new Notifications.EmergencyMode(new Notifications.EmergencyStore(dir), () => cams);
+                restarted.ResumeAsync(default).GetAwaiter().GetResult();
+                restarted.SetEnabledAsync(false, default).GetAwaiter().GetResult();
+                Assert(!legacy.WhiteLed.On, "the status LED's old reading does not light the spotlight");
+                Assert(legacy.LedSets == 1 && legacy.LightState == "open", "and the status LED is left as it is");
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+        });
+
                 var cam = new DeterrentControl("Dozing");
                 bool held = false;
                 var cams = new List<Notifications.EmergencyCamera>
@@ -13764,6 +13881,57 @@ public static class SelfTest
         }
     }
 
+    /// <summary>A spotlight camera: lightState over Baichuan, plus the HTTP white LED when asked for.</summary>
+    private sealed class SpotlightStub(string name, bool whiteLed) : StubCameraControl(name)
+    {
+        public string LightState = "close";
+        public Streaming.WhiteLedState WhiteLed = new(40, false, 0);
+        /// <summary>Whether the capability probe sees the HTTP white LED; writes to it work either way.</summary>
+        public bool HasWhiteLed = whiteLed;
+        public int LedSets, WhiteLedSets;
+        public (int? Bright, bool? On, int? Mode) LastWhiteLedSet;
+
+        public override Task<Streaming.CameraCapabilities> GetCapabilitiesAsync(CancellationToken ct) =>
+            Task.FromResult(new Streaming.CameraCapabilities(null, null,
+                new Streaming.CameraFeatures(Ptz: false, Led: true, Pir: false, Battery: false, Talk: false,
+                    WhiteLed: HasWhiteLed, Spotlight: true)));
+
+        public override Task<System.Xml.Linq.XElement?> GetLedStateAsync(CancellationToken ct) =>
+            Task.FromResult<System.Xml.Linq.XElement?>(new System.Xml.Linq.XElement("LedState",
+                new System.Xml.Linq.XElement("lightState", LightState)));
+
+        public override Task SetLedStateAsync(string? state, string? lightState,
+            string? doorbellLightState, int? irBrightness, CancellationToken ct)
+        {
+            LedSets++;
+            if (lightState != null) LightState = lightState;
+            return Task.CompletedTask;
+        }
+
+        public override Task<Streaming.WhiteLedState?> GetWhiteLedAsync(CancellationToken ct) =>
+            Task.FromResult(HasWhiteLed ? WhiteLed : null);
+
+        public override Task SetWhiteLedAsync(int? bright, bool? on, int? mode, CancellationToken ct)
+        {
+            WhiteLedSets++;
+            LastWhiteLedSet = (bright, on, mode);
+            WhiteLed = new(bright ?? WhiteLed.Bright, on ?? WhiteLed.On, mode ?? WhiteLed.Mode);
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>A bridge over <paramref name="spot"/> with no broker, and everything it publishes.</summary>
+    private static (Mqtt.CameraBridge Bridge, Dictionary<string, string> Published) SpotlightBridge(SpotlightStub spot)
+    {
+        var cam = new Web.WebCameraInfo(spot.CameraName, new List<Web.WebStreamInfo>(), spot, null);
+        var hub = new Mqtt.HomeAssistantMqtt(
+            new Config.MqttConfig { Broker = "127.0.0.1", Port = 1 }, // never connected
+            new List<Web.WebCameraInfo> { cam }, "test");
+        var published = new Dictionary<string, string>();
+        hub.PublishObserver = (topic, payload) => published[topic] = payload;
+        return (new Mqtt.CameraBridge(cam, hub), published);
+    }
+
     /// <summary>A stream source whose session is always the given one.</summary>
     private sealed class LiveSource(Protocol.IBcCamera camera) : Streaming.ILiveCameraSource
     {
@@ -13813,8 +13981,8 @@ public static class SelfTest
         public Task<System.Xml.Linq.XElement?> GetFloodlightTasksAsync(CancellationToken ct) =>
             Task.FromResult<System.Xml.Linq.XElement?>(null);
         public Task SetFloodlightTasksAsync(System.Xml.Linq.XElement task, CancellationToken ct) => Task.CompletedTask;
-        public Task<Streaming.WhiteLedState?> GetWhiteLedAsync(CancellationToken ct) => Task.FromResult<Streaming.WhiteLedState?>(null);
-        public Task SetWhiteLedAsync(int? bright, bool? on, int? mode, CancellationToken ct) => Task.CompletedTask;
+        public virtual Task<Streaming.WhiteLedState?> GetWhiteLedAsync(CancellationToken ct) => Task.FromResult<Streaming.WhiteLedState?>(null);
+        public virtual Task SetWhiteLedAsync(int? bright, bool? on, int? mode, CancellationToken ct) => Task.CompletedTask;
         public Task<Streaming.HttpFeatures?> GetHttpFeaturesAsync(CancellationToken ct) =>
             Task.FromResult<Streaming.HttpFeatures?>(null);
         public Task<Streaming.ImageSettings?> GetImageSettingsAsync(CancellationToken ct) =>

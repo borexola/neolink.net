@@ -14,6 +14,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 - **The camera picker on the wall stays inside the window.** Opened near an edge it now moves to fit, and a long camera list scrolls instead of running off the screen (#77).
 
+- **The spotlight switches on and off on cameras such as the TrackMix PoE.** The camera panel has a real *Spotlight* switch next to the automatic night mode, and the Home Assistant spotlight and emergency mode now light the spotlight instead of the status LED, which gets its own Home Assistant switch (#83).
 ## 1.2.6
 
 Chime silent time in Home Assistant (beta), one-press copy of a detection zone to every detection type, a Timeline that lists quickly after a restart, and a Test connection that waits for sleeping battery cameras.

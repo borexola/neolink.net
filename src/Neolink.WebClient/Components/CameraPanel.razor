@@ -651,24 +651,27 @@
                         </button>
                     </div>
                 }
-                @* The white spotlight over the HTTP API (Elite, ...): its on/off is the
-                   white-LED mode; brightness only matters (and only shows) while it's on. *@
+                @* The white spotlight over the HTTP API (Elite, TrackMix, ...): "state" lights it
+                   now, "mode" lets the camera light it at night. Brightness shows while either is on. *@
                 @if (_caps.Features?.WhiteLed == true && _whiteLed is { } wl)
                 {
-                    var spotOn = _pendingWlAuto ?? (wl.Mode != 0);
+                    var spotOn = _pendingWlOn ?? wl.On;
+                    var spotAuto = _pendingWlAuto ?? (wl.Mode != 0);
                     <div class="control-row">
-                        <span>@T["Spotlight"]</span>
-                        <button class="chip @(wl.On ? "" : "chip-off")" disabled="@_applying"
-                                @onclick="ToggleWhiteLedAsync">@(wl.On ? T["on"] : T["off"])</button>
-                    </div>
-                    <div class="control-row">
-                        <span>@T["Auto: on motion at night"] @PendingMark(_pendingWlAuto?.ToString())</span>
-                        <button class="chip @(spotOn ? "" : "chip-off") @(_pendingWlAuto != null ? "chip-pending" : "")"
-                                disabled="@_applying" @onclick="StageWlAutoToggle">
+                        <span>@T["Spotlight"] @PendingMark(_pendingWlOn?.ToString())</span>
+                        <button class="chip @(spotOn ? "" : "chip-off") @(_pendingWlOn != null ? "chip-pending" : "")"
+                                disabled="@_applying" @onclick="StageWlOnToggle">
                             @(spotOn ? T["on"] : T["off"])
                         </button>
                     </div>
-                    @if (spotOn || wl.On)
+                    <div class="control-row">
+                        <span>@T["Auto: on motion at night"] @PendingMark(_pendingWlAuto?.ToString())</span>
+                        <button class="chip @(spotAuto ? "" : "chip-off") @(_pendingWlAuto != null ? "chip-pending" : "")"
+                                disabled="@_applying" @onclick="StageWlAutoToggle">
+                            @(spotAuto ? T["on"] : T["off"])
+                        </button>
+                    </div>
+                    @if (spotOn || spotAuto)
                     {
                         <div class="control-row">
                             <span>@T["Spotlight brightness"] @PendingMark(_pendingWlBright?.ToString())</span>
@@ -2163,6 +2166,7 @@
     private long? _pendingFlBrightness;
     private bool? _pendingFlAuto;
     private long? _pendingWlBright;      // white-LED brightness (0-100)
+    private bool? _pendingWlOn;          // white-LED on/off right now (state)
     private bool? _pendingWlAuto;        // white-LED "on automatically at night" (mode)
     // HTTP-API extras (beta): staged like the rest.
     private long? _pendingBright, _pendingContrast, _pendingSaturation, _pendingHue, _pendingSharpen;
@@ -2190,7 +2194,8 @@
         _pendingStreams.Count + (_pendingIr != null ? 1 : 0)
         + (_pendingStatusLed != null ? 1 : 0) + (_pendingPir != null ? 1 : 0)
         + (_pendingFlBrightness != null ? 1 : 0) + (_pendingFlAuto != null ? 1 : 0)
-        + (_pendingWlBright != null ? 1 : 0) + (_pendingWlAuto != null ? 1 : 0)
+        + (_pendingWlBright != null ? 1 : 0) + (_pendingWlOn != null ? 1 : 0)
+        + (_pendingWlAuto != null ? 1 : 0)
         + (_pendingBright != null ? 1 : 0) + (_pendingContrast != null ? 1 : 0)
         + (_pendingSaturation != null ? 1 : 0) + (_pendingHue != null ? 1 : 0)
         + (_pendingSharpen != null ? 1 : 0)
@@ -2312,20 +2317,15 @@
         _pendingFlAuto = target == _floodlight?.Auto ? null : target;
     }
 
-    private async Task ToggleWhiteLedAsync()
-    {
-        if (_applying || _whiteLed is not { } current) return;
-        _applying = true;
-        try
-        {
-            if (await PostAsync("whiteled", new { on = !current.On }))
-                _whiteLed = await GetAsync<ApiWhiteLed?>("whiteled") ?? current;
-        }
-        finally { _applying = false; }
-    }
-
     private void StageWlBright(long value) =>
         _pendingWlBright = value == _whiteLed?.Bright ? null : value;
+
+    private void StageWlOnToggle()
+    {
+        bool cur = _whiteLed?.On == true;
+        var target = !(_pendingWlOn ?? cur);
+        _pendingWlOn = target == cur ? null : target;
+    }
 
     private void StageWlAutoToggle()
     {
@@ -2764,7 +2764,7 @@
         _pendingFlBrightness = null;
         _pendingFlAuto = null;
         _pendingWlBright = null;
-        _pendingWlAuto = null;
+        _pendingWlOn = _pendingWlAuto = null;
         _pendingBright = _pendingContrast = _pendingSaturation = _pendingHue = _pendingSharpen = null;
         _pendingDayNight = _pendingAntiFlicker = null;
         _pendingFlip = _pendingMirror = null;
@@ -2814,15 +2814,16 @@
                 _pendingFlAuto = null;
                 applied.Add(T["floodlight behavior"]);
             }
-            if ((_pendingWlBright != null || _pendingWlAuto != null)
+            if ((_pendingWlBright != null || _pendingWlOn != null || _pendingWlAuto != null)
                 && await PostAsync("whiteled", new
                 {
                     brightness = _pendingWlBright,
+                    on = _pendingWlOn,
                     mode = _pendingWlAuto is { } a ? (a ? 1 : 0) : (int?)null,
                 }))
             {
                 _pendingWlBright = null;
-                _pendingWlAuto = null;
+                _pendingWlOn = _pendingWlAuto = null;
                 applied.Add(T["spotlight"]);
             }
             if (_pendingDoorbellLed is { } dbl && await PostAsync("led", new { doorbellLightState = dbl }))

@@ -620,20 +620,30 @@ public sealed class EmergencyMode
         }
     }
 
+    /// <summary>Prefix of a prior light state that belongs to the HTTP white LED, not lightState.</summary>
+    private const string HttpLight = "http:";
+
+    /// <summary>Switches the light: the HTTP white LED where the camera has one (lightState
+    /// is only its status LED there), else the Baichuan lightState.</summary>
+    private static Task SetLightAsync(ICameraControl control, bool whiteLed, string state, CancellationToken ct) =>
+        whiteLed
+            ? control.SetWhiteLedAsync(null, state == "open", null, ct)
+            : control.SetLedStateAsync(null, state, null, null, ct);
+
     private async Task LightAsync(string name, ICameraControl control, bool on, CancellationToken ct)
     {
-        if (!on)
-        {
-            bool ours;
-            lock (_state) ours = _priorLight.ContainsKey(name);
-            // Restore ONLY what this feature turned on: a light the user lit
-            // themselves must not be switched off by disarming.
-            if (!ours) return;
-        }
+        string? stored;
+        lock (_state) _priorLight.TryGetValue(name, out stored);
+        // Restore ONLY what this feature turned on: a light the user lit
+        // themselves must not be switched off by disarming.
+        if (!on && stored == null) return;
         try
         {
             var f = (await control.GetCapabilitiesAsync(ct).ConfigureAwait(false)).Features;
-            if (!f.Floodlight && !f.Spotlight && !f.WhiteLed)
+            // A light lit over HTTP goes back over HTTP, even when this session's probe missed the white LED.
+            bool marked = stored?.StartsWith(HttpLight, StringComparison.Ordinal) == true;
+            bool http = marked || f.WhiteLed;
+            if (!http && !f.Floodlight && !f.Spotlight)
             {
                 // Nothing to drive, including a restore seeded by a restart.
                 lock (_state) { _priorLight.Remove(name); _pendingLight.Remove(name); }
@@ -641,18 +651,29 @@ public sealed class EmergencyMode
             }
             if (on)
             {
-                var prior = (string?)(await control.GetLedStateAsync(ct).ConfigureAwait(false))
-                    ?.Element("lightState");
-                // TryAdd: a retry after a partial arm must keep the ORIGINAL reading,
-                // not the forced-on state it is looking at now.
-                lock (_state) _priorLight.TryAdd(name, prior ?? "close");
-                await control.SetLedStateAsync(null, "open", null, null, ct).ConfigureAwait(false);
+                if (!http)
+                {
+                    var prior = (string?)(await control.GetLedStateAsync(ct).ConfigureAwait(false))
+                        ?.Element("lightState");
+                    // TryAdd: a retry after a partial arm must keep the ORIGINAL reading,
+                    // not the forced-on state it is looking at now.
+                    lock (_state) _priorLight.TryAdd(name, prior ?? "close");
+                }
+                else if (!marked)
+                {
+                    // An unmarked prior (a restart's seed, an older version's reading) is
+                    // lightState's: what the white LED was before is unknown, so off.
+                    bool wasOn = stored == null
+                        && (await control.GetWhiteLedAsync(ct).ConfigureAwait(false)
+                            ?? throw new IOException("the white LED could not be read")).On;
+                    lock (_state) _priorLight[name] = HttpLight + (wasOn ? "open" : "close");
+                }
+                await SetLightAsync(control, http, "open", ct).ConfigureAwait(false);
             }
             else
             {
-                string? restore;
-                lock (_state) _priorLight.TryGetValue(name, out restore);
-                await control.SetLedStateAsync(null, restore ?? "close", null, null, ct).ConfigureAwait(false);
+                var restore = marked ? stored![HttpLight.Length..] : http ? "close" : stored!;
+                await SetLightAsync(control, http, restore, ct).ConfigureAwait(false);
                 lock (_state) _priorLight.Remove(name);
             }
             lock (_state) _pendingLight.Remove(name);

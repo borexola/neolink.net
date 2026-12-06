@@ -94,7 +94,7 @@ Alternatively, skip MQTT for the picture entirely: point a Home Assistant
 | Record audio (beta) | `switch` | The camera-side flag that puts the microphone into every stream and recording, only on cameras whose firmware exposes it |
 | Auto-tracking (beta) | `switch` | Follow detected subjects, on cameras that support AI tracking |
 | PTZ preset (beta) | `select` | The camera's saved positions; picking one moves the camera there |
-| Spotlight (beta) | `light` | White-LED cameras (Lumus/Elite): on/off, plus brightness where the HTTP white LED answers |
+| Spotlight (beta) | `light` | White-LED cameras (Lumus/Elite/TrackMix): on/off, plus brightness where the HTTP white LED answers |
 | IR brightness | `number` | Infrared LED intensity 0-100, on cameras that report it |
 | Doorbell light (beta) | `switch` | The doorbell's button light |
 | Chime silent time (beta) | `number` | One control per paired chime that reports its silent timer. Set minutes (up to 1440) to temporarily mute the physical chime, or set 0 to cancel. The displayed time is refreshed from the doorbell about once a minute, so it counts down while a silence runs; exclude the entity from the recorder if you do not want that history |

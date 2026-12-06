@@ -70,11 +70,12 @@ namespace Neolink.Mqtt;
 ///   • switch:        auto-tracking, beta                (GetAbility-gated, HTTP API)
 ///   • select:        PTZ preset, picking one moves the
 ///                    camera there, beta                 (via the camera's HTTP API)
-///   • light:         spotlight (on/off + brightness), beta (white-LED cameras
-///                    without a FloodlightTask: Lumus/Elite)
+///   • light:         spotlight (on/off + brightness), beta (spotlight cameras
+///                    without a FloodlightTask: Lumus/Elite/TrackMix)
 ///   • number:        IR brightness 0-100                (cameras reporting it)
 ///   • switch:        status LED                         (cameras whose lightState
-///                    is the little status LED, i.e. no floodlight, no spotlight)
+///                    is the little status LED: no floodlight, and no spotlight
+///                    unless that one is driven over the HTTP API)
 ///   • switch:        doorbell light, beta               (video doorbells)
 ///   • select:        play quick reply, beta             (video doorbells; picking
 ///                                                        an option plays it)
@@ -672,12 +673,12 @@ internal sealed class CameraBridge
     private bool _hasSpotlight, _hasWhiteLedBrightness, _isDoorbell, _ptzCapable;
     private bool _hasIrBrightness, _hasDoorbellLight, _hasLightState; // from the LedState probe
 
-    /// <summary>Whether this camera gets the plain "Status LED" switch. LedState's
-    /// lightState is shared: it drives the floodlight on floodlight cams and the
-    /// white spotlight on Lumus/Elite, and is only the little status LED when the
-    /// camera has neither. Gating on that keeps exactly ONE entity owning
-    /// lightState, so the three can never fight over the same field.</summary>
-    private bool HasStatusLed => _hasLightState && !_hasFloodlight && !_hasSpotlight;
+    /// <summary>Whether lightState is the little status LED here: no floodlight, and no
+    /// spotlight unless the HTTP white LED drives it. Exactly one entity owns lightState.</summary>
+    private bool HasStatusLed => _hasLightState && !_hasFloodlight && !SpotlightOnLightState;
+
+    /// <summary>A spotlight switched by the Baichuan lightState (Lumus): it has no HTTP white LED.</summary>
+    private bool SpotlightOnLightState => _hasSpotlight && !_hasWhiteLedBrightness;
     private bool _hasMdSens;              // motion-detection sensitivity (1-50)
     private string[]? _aiSensTypes;       // AI types the camera answered GetAiAlarm for
     private bool _hasHdr;                 // ISP hdr field present
@@ -1093,15 +1094,14 @@ internal sealed class CameraBridge
             await AnnounceEntityAsync("select", "ptz_preset", PtzPresetSelectConfig(), ct).ConfigureAwait(false);
         else
             await ClearEntityAsync("select", "ptz_preset", ct).ConfigureAwait(false);
-        // The white spotlight (Lumus/Elite, no FloodlightTask): on/off rides the
-        // Baichuan light state; brightness rides the HTTP white LED when available.
+        // The white spotlight (no FloodlightTask): on/off and brightness ride the HTTP
+        // white LED when the camera has one, else on/off rides the Baichuan lightState.
         if (_hasSpotlight)
             await AnnounceEntityAsync("light", "spotlight", SpotlightConfig(), ct).ConfigureAwait(false);
         else
             await ClearEntityAsync("light", "spotlight", ct).ConfigureAwait(false);
-        // The little status/power LED on cameras with no floodlight or spotlight:
-        // the same lightState toggle those use, so only one of the three is ever
-        // announced. Config category: it's a device setting, not a room light.
+        // The little status/power LED: lightState on cameras where no floodlight or
+        // spotlight owns that field. Config category: a device setting, not a room light.
         if (HasStatusLed)
             await AnnounceEntityAsync("switch", "status_led",
                 SwitchConfig("Status LED", "status_led", "mdi:led-on", "config"), ct).ConfigureAwait(false);
@@ -1623,8 +1623,8 @@ internal sealed class CameraBridge
         availability_mode = "all",
     };
 
-    /// <summary>The white spotlight (Lumus/Elite): on/off rides the Baichuan light
-    /// state, brightness (when the camera has the HTTP white LED) 0-100 (beta).</summary>
+    /// <summary>The white spotlight (beta): on/off plus brightness 0-100 over the HTTP
+    /// white LED when the camera has one, else on/off alone over the Baichuan lightState.</summary>
     private object SpotlightConfig() => new
     {
         name = "Spotlight",
@@ -1990,6 +1990,7 @@ internal sealed class CameraBridge
                 await ProbeHttpExtrasAsync(f, ct).ConfigureAwait(false);
                 if (_isDoorbell) WarnRingSwitchOnce();
                 _featuresAnnounced = true;
+                _lastStatePoll = DateTime.MinValue; // publish the new entities' states below, not a minute on
                 _announcedEvents = _cam.EventsAvailableNow;
                 await AnnounceAsync(ct).ConfigureAwait(false);
                 await PublishHttpExtrasAsync(ct).ConfigureAwait(false);
@@ -2021,6 +2022,8 @@ internal sealed class CameraBridge
             _lastStatePoll = DateTime.UtcNow;
             if (feat?.Battery == true) await PublishBatteryAsync(ct).ConfigureAwait(false);
             if (feat?.Led == true) await PublishLedAsync(ct).ConfigureAwait(false);
+            if (_hasWhiteLedBrightness && DateTime.UtcNow >= _whiteLedPollAfter)
+                await PublishWhiteLedAsync(ct).ConfigureAwait(false);
             if (feat?.Pir == true) await PublishPirAsync(ct).ConfigureAwait(false);
             if (feat?.Doorbell == true) await RefreshChimeTimersAsync(ct).ConfigureAwait(false);
         }
@@ -2073,9 +2076,10 @@ internal sealed class CameraBridge
             var caps = await TryGetCapabilitiesAsync(ct).ConfigureAwait(false);
             var feat = caps?.Features;
             if (feat?.Led == true) await PublishLedAsync(ct).ConfigureAwait(false);
+            if (_hasWhiteLedBrightness) await PublishWhiteLedAsync(ct).ConfigureAwait(false);
             if (feat?.Pir == true) await PublishPirAsync(ct).ConfigureAwait(false);
             if (feat?.Doorbell == true) await RefreshChimeTimersAsync(ct).ConfigureAwait(false);
-            if (_httpExtrasKnown || _hasWhiteLedBrightness)
+            if (_httpExtrasKnown)
             {
                 _lastHttpPublish = DateTime.UtcNow; // this publish counts; don't double up on the next refresh
                 await PublishHttpExtrasAsync(ct).ConfigureAwait(false);
@@ -2115,8 +2119,7 @@ internal sealed class CameraBridge
         return _httpExtrasKnown;
     }
 
-    /// <summary>Publishes the volume / auto-track / picture / spotlight-brightness
-    /// states read over the HTTP API.</summary>
+    /// <summary>Publishes the volume / auto-track / picture states read over the HTTP API.</summary>
     private async Task PublishHttpExtrasAsync(CancellationToken ct)
     {
         _lastHttpPublish = DateTime.UtcNow;
@@ -2158,12 +2161,6 @@ internal sealed class CameraBridge
             // Served from the control layer's hours-long cache, no cloud chatter.
             if (_fwCheckable && await _control.CheckFirmwareAsync(ct).ConfigureAwait(false) is { } fw)
                 await _hub.PublishAsync(StateTopic("firmware_update"), fw.UpdateAvailable ? "ON" : "OFF", ct).ConfigureAwait(false);
-            if (_hasWhiteLedBrightness && await _control.GetWhiteLedAsync(ct).ConfigureAwait(false) is { } wl)
-            {
-                await _hub.PublishAsync(StateTopic("spotlight_brightness"), wl.Bright.ToString(), ct).ConfigureAwait(false);
-                if (_hasSpotlight)
-                    await _hub.PublishAsync(StateTopic("spotlight"), wl.On ? "ON" : "OFF", ct).ConfigureAwait(false);
-            }
             // Preset names can change (the panel saves new ones): refresh the list
             // and re-announce the select so its options never go stale.
             if (_presets != null && await _control.GetPtzPresetsAsync(ct).ConfigureAwait(false) is { } fresh)
@@ -2261,9 +2258,9 @@ internal sealed class CameraBridge
             _floodlightOn = fl == "open"; // keep the push edge-detector in sync with the poll
             await _hub.PublishAsync(StateTopic("floodlight"), _floodlightOn.Value ? "ON" : "OFF", ct).ConfigureAwait(false);
         }
-        // The beta LedState-backed entities (spotlight cams have no floodlight, so
-        // lightState is free to feed the spotlight here).
-        if (_hasSpotlight && !_hasWhiteLedBrightness && Str(led, "lightState") is { Length: > 0 } sp)
+        // The beta LedState-backed entities. A spotlight on the HTTP white LED is
+        // published by PublishWhiteLedAsync, and lightState is its status LED.
+        if (SpotlightOnLightState && Str(led, "lightState") is { Length: > 0 } sp)
             await _hub.PublishAsync(StateTopic("spotlight"), sp == "open" ? "ON" : "OFF", ct).ConfigureAwait(false);
         if (HasStatusLed && Str(led, "lightState") is { Length: > 0 } sl)
             await _hub.PublishAsync(StateTopic("status_led"), sl == "open" ? "ON" : "OFF", ct).ConfigureAwait(false);
@@ -2271,6 +2268,34 @@ internal sealed class CameraBridge
             await _hub.PublishAsync(StateTopic("ir_brightness"), irb.ToString(), ct).ConfigureAwait(false);
         if (_isDoorbell && _hasDoorbellLight && Str(led, "doorbellLightState") is { Length: > 0 } dbl)
             await _hub.PublishAsync(StateTopic("doorbell_light"), dbl == "open" ? "ON" : "OFF", ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The HTTP white LED as the camera reports it, or null when it cannot be read.</summary>
+    private async Task<WhiteLedState?> ReadWhiteLedAsync(CancellationToken ct)
+    {
+        try { return await _control.GetWhiteLedAsync(ct).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Debug($"MQTT: white LED read for '{Id}' failed: {Log.Flatten(ex)}");
+            return null;
+        }
+    }
+
+    /// <summary>A failed white LED read holds the minute poll off until then, so a dead
+    /// HTTP API cannot stall every refresh of the cameras behind this one.</summary>
+    private DateTime _whiteLedPollAfter = DateTime.MinValue;
+
+    /// <summary>Publishes the spotlight's on/off and brightness from the HTTP white LED.</summary>
+    private async Task PublishWhiteLedAsync(CancellationToken ct)
+    {
+        if (await ReadWhiteLedAsync(ct).ConfigureAwait(false) is not { } wl)
+        {
+            _whiteLedPollAfter = DateTime.UtcNow + TimeSpan.FromMinutes(5);
+            return;
+        }
+        _whiteLedPollAfter = DateTime.MinValue;
+        await _hub.PublishAsync(StateTopic("spotlight"), wl.On ? "ON" : "OFF", ct).ConfigureAwait(false);
+        await _hub.PublishAsync(StateTopic("spotlight_brightness"), wl.Bright.ToString(), ct).ConfigureAwait(false);
     }
 
     private async Task PublishPirAsync(CancellationToken ct)
@@ -2526,30 +2551,26 @@ internal sealed class CameraBridge
                         await _hub.PublishAsync(StateTopic("ptz_preset"), preset.Name, ct).ConfigureAwait(false);
                     }
                     break;
+                case "spotlight" when _hasWhiteLedBrightness:
+                    // The white LED's own on/off: lightState is the status LED on these cameras.
+                    await _control.SetWhiteLedAsync(null, payload == "ON", null, ct).ConfigureAwait(false);
+                    // The confirmed write, not a read-back: the camera's echo can still be the old state.
+                    await _hub.PublishAsync(StateTopic("spotlight"), payload == "ON" ? "ON" : "OFF", ct).ConfigureAwait(false);
+                    break;
                 case "spotlight":
-                    if (_hasWhiteLedBrightness)
-                    {
-                        await _control.SetWhiteLedAsync(null, payload == "ON", null, ct).ConfigureAwait(false);
-                        if (await _control.GetWhiteLedAsync(ct).ConfigureAwait(false) is { } actual)
-                            await _hub.PublishAsync(StateTopic("spotlight"), actual.On ? "ON" : "OFF", ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await _control.SetLedStateAsync(null, payload == "ON" ? "open" : "close", null, null, ct).ConfigureAwait(false);
-                        await PublishLedAsync(ct).ConfigureAwait(false);
-                    }
+                    await _control.SetLedStateAsync(null, payload == "ON" ? "open" : "close", null, null, ct).ConfigureAwait(false);
+                    await PublishLedAsync(ct).ConfigureAwait(false);
                     break;
                 case "status_led":
-                    // Same lightState toggle as the spotlight/floodlight, only one of
-                    // the three is ever announced, so this can't collide with them.
+                    // Same lightState toggle as the floodlight and the Lumus spotlight; only
+                    // one of the three is ever announced, so this can't collide with them.
                     await _control.SetLedStateAsync(null, payload == "ON" ? "open" : "close", null, null, ct).ConfigureAwait(false);
                     await PublishLedAsync(ct).ConfigureAwait(false);
                     break;
                 case "spotlight_brightness" when int.TryParse(payload, out var sb):
                     sb = Math.Clamp(sb, 0, 100);
                     await _control.SetWhiteLedAsync(sb, null, null, ct).ConfigureAwait(false);
-                    if (await _control.GetWhiteLedAsync(ct).ConfigureAwait(false) is { } actualBrightness)
-                        await _hub.PublishAsync(StateTopic("spotlight_brightness"), actualBrightness.Bright.ToString(), ct).ConfigureAwait(false);
+                    await _hub.PublishAsync(StateTopic("spotlight_brightness"), sb.ToString(), ct).ConfigureAwait(false);
                     break;
                 case "ir_brightness" when int.TryParse(payload, out var irb):
                     await _control.SetLedStateAsync(null, null, null, Math.Clamp(irb, 0, 100), ct).ConfigureAwait(false);

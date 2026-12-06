@@ -583,7 +583,6 @@ public sealed class CameraControl : ICameraControl
     private readonly IReadOnlyList<ILiveCameraSource> _sources;
     private readonly ReolinkHttpApi? _httpApi;
     private readonly OnvifClient? _onvif;
-    private readonly SemaphoreSlim _whiteLedWriteGate = new(1, 1);
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     /// <summary>Which transport last served picture settings: true = the Reolink HTTP
@@ -750,8 +749,8 @@ public sealed class CameraControl : ICameraControl
             bool privacy = privacyTask.Result != null; // camera answered the sleep query
             // A physical white spotlight is advertised by ledCtrl bit 2 in Support:
             // this picks out the Lumus/Elite lines and leaves status-LED-only models
-            // (E1 Pro) and the doorbell out. Its ON/OFF rides the Baichuan lightState
-            // toggle; brightness rides HTTP when it answers, else FloodlightTask 289.
+            // (E1 Pro) and the doorbell out. With the HTTP white LED, on/off and brightness
+            // ride that; without it, on/off is lightState and brightness FloodlightTask 289.
             bool spotlight = !floodlight && spotlightBit;
             bool whiteLed = spotlight && whiteLedTask.Result != null;
             // A real video doorbell advertises doorbellVersion in its Support block.
@@ -1143,27 +1142,52 @@ public sealed class CameraControl : ICameraControl
     public async Task<WhiteLedState?> GetWhiteLedAsync(CancellationToken ct)
     {
         if (_httpApi == null) return null;
-        try { return ParseWhiteLed(await _httpApi.GetWhiteLedAsync(ct).ConfigureAwait(false)); }
+        try
+        {
+            var read = ParseWhiteLed(await _httpApi.GetWhiteLedAsync(ct).ConfigureAwait(false));
+            var (shown, keep) = SettleWhiteLed(read, _whiteLedWritten, DateTime.UtcNow);
+            if (!keep) _whiteLedWritten = null;
+            return shown;
+        }
         catch (Exception ex) when (ex is ReolinkApiException or IOException or TimeoutException) { return null; }
+    }
+
+    private readonly SemaphoreSlim _whiteLedGate = new(1, 1);
+
+    /// <summary>The last white LED write: the camera can echo the old values for a while after it.</summary>
+    internal sealed record WhiteLedWrite(int? Bright, bool? On, int? Mode, DateTime Until);
+    private volatile WhiteLedWrite? _whiteLedWritten;
+
+    /// <summary>A read with a fresh write laid over it, until the camera agrees or the write expires.</summary>
+    internal static (WhiteLedState Shown, bool Keep) SettleWhiteLed(WhiteLedState read, WhiteLedWrite? written, DateTime now)
+    {
+        if (written == null || now >= written.Until) return (read, false);
+        var want = new WhiteLedState(written.Bright ?? read.Bright, written.On ?? read.On, written.Mode ?? read.Mode);
+        return (want, want != read);
     }
 
     public async Task SetWhiteLedAsync(int? bright, bool? on, int? mode, CancellationToken ct)
     {
         if (_httpApi == null) throw new InvalidOperationException("camera has no HTTP API for the white LED");
-        // Serialize the entire read-modify-write, not only individual HTTP requests.
-        // HA sends brightness and ON in quick succession; concurrent reads otherwise
-        // allow a later ON to restore the previous brightness (or vice versa).
-        await _whiteLedWriteGate.WaitAsync(ct).ConfigureAwait(false);
+        // One writer at a time: a brightness and an on/off sent together must not undo each other.
+        await _whiteLedGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // Read-modify-write so the camera's schedule and AI-detect config ride along.
             var wl = await _httpApi.GetWhiteLedAsync(ct).ConfigureAwait(false);
-            if (bright is { } b) wl["bright"] = Math.Clamp(b, 0, 100);
+            // A write still settling rides along, or this one would put the camera's stale echo back.
+            var prior = _whiteLedWritten is { } w && DateTime.UtcNow < w.Until ? w : null;
+            bright = bright is { } b ? Math.Clamp(b, 0, 100) : prior?.Bright;
+            on ??= prior?.On;
+            mode ??= prior?.Mode;
+            if (bright is { } nb) wl["bright"] = nb;
             if (on is { } o) wl["state"] = o ? 1 : 0;
             if (mode is { } m) wl["mode"] = m;
             await _httpApi.SetWhiteLedAsync(wl, ct).ConfigureAwait(false);
-            Log.Info($"{CameraName}: white LED set (bright={bright}, on={on}, mode={mode})");
+            _whiteLedWritten = new WhiteLedWrite(bright, on, mode, DateTime.UtcNow + TimeSpan.FromSeconds(30));
         }
-        finally { _whiteLedWriteGate.Release(); }
+        finally { _whiteLedGate.Release(); }
+        Log.Info($"{CameraName}: white LED set (bright={bright}, on={on}, mode={mode})");
     }
 
     // ------------------------------------------------- HTTP-API extras (beta)
