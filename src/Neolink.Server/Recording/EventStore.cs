@@ -218,6 +218,14 @@ public sealed class EventStore
             var tmp = Path.Combine(dir, "event.json.tmp");
             File.WriteAllText(tmp, JsonSerializer.Serialize(rec, JsonOpts));
             File.Move(tmp, Path.Combine(dir, "event.json"), overwrite: true);
+            // A cached event GIF (animation.gif) stops where its first fetch
+            // happened. Once the record is no longer running that slice is
+            // stale — and a better camera copy arriving for an ALREADY closed
+            // event is worth rebuilding over too — so drop it and let the next
+            // view regenerate from whatever footage now stands.
+            if (!rec.Ongoing)
+                try { File.Delete(Path.Combine(dir, "animation.gif")); }
+                catch { /* already absent */ }
         }
         catch (Exception ex)
         {

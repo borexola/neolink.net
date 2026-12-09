@@ -4,6 +4,14 @@ Release notes for Neolink.NET. Releasing works by tagging `vX.Y.Z`: the docker
 workflow bakes the tag into the app as its version (see "Versioning & releases"
 in docs/development.md). Paste the matching section below into the GitHub release.
 
+## Unreleased
+
+A hosted moving preview for phone notifications: with a public URL set, JSON webhooks point the notification's image at a GIF the server generates and serves on demand.
+
+### Added
+
+- **A hosted moving preview for phone notifications.** With a public URL set, the JSON webhook payload gains an `animationUrl` pointing at `GET /media/events/{id}/animation.gif`: generated on first fetch from the same sources as the embedded animated preview, cached next to the clip (and rebuilt once when the event ends, so it covers the whole thing). The endpoint is unauthenticated for now — it sits outside the session-gated `/api` prefix because a notification image cannot carry a session — and an event id is not a secret, so the footage already rides inside the notification that links to it.
+
 ## 1.2.7
 
 Sign-in through your own identity provider (OIDC), animated previews on event webhooks, a working spotlight switch on cameras such as the TrackMix PoE, and a wall camera picker that stays inside the window.

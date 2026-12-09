@@ -9581,6 +9581,135 @@ public static class SelfTest
                 "ffmpeg output that is not a GIF is not sent");
         });
 
+        Test("webhook: the hosted GIF url rides the json payload beside the link", () =>
+        {
+            var ev = new Notifications.EventInfo("Driveway", new[] { "person" }, DateTime.UtcNow.AddSeconds(-10), 10,
+                Ongoing: true, Id: "Driveway~2026-01-01~120000-abcd");
+            var alert = new Notifications.Alert("event:1", false, "s", "h", "b",
+                Channels: Notifications.AlertChannels.Webhook, Event: ev);
+            static string Body(HttpRequestMessage r) => r.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+
+            var s = new Notifications.NotificationSettings
+            {
+                WebhookUrl = "http://127.0.0.1:1/hook",
+                PublicUrl = "https://neolink.example.com/",  // trailing slash must not double up
+            };
+            using (var r = Notifications.WebhookSender.BuildRequest(s, "", alert, "selftest"))
+            {
+                var root = System.Text.Json.JsonDocument.Parse(Body(r)).RootElement;
+                AssertEq(root.GetProperty("link").GetString(),
+                    "https://neolink.example.com/events?event=Driveway~2026-01-01~120000-abcd");
+                AssertEq(root.GetProperty("animationUrl").GetString(),
+                    "https://neolink.example.com/media/events/Driveway~2026-01-01~120000-abcd/animation.gif");
+            }
+            // No PublicUrl: no hosted url, and the payload otherwise keeps its shape.
+            s.PublicUrl = "";
+            using (var r = Notifications.WebhookSender.BuildRequest(s, "", alert, "selftest"))
+                Assert(!Body(r).Contains("animationUrl"), "without a PublicUrl there is no hosted url");
+
+            // Server alerts carry no event: no url either.
+            s.PublicUrl = "https://neolink.example.com";
+            using var r3 = Notifications.WebhookSender.BuildRequest(s, "",
+                new Notifications.Alert("storage", false, "s", "h", "b", Channels: Notifications.AlertChannels.Webhook), "selftest");
+            Assert(!Body(r3).Contains("animationUrl"), "server alerts have no event to point at");
+        });
+
+        Test("event gif: generated once from the best source, then served from the cache", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var events = new Recording.EventStore(Path.Combine(dir, "rec"));
+                var gif = new Notifications.EventGif(events, () => new Notifications.NotificationSettings());
+
+                // Unknown event: a clean 404-shaped answer.
+                AssertEq(gif.GetAsync("nope", CancellationToken.None).GetAwaiter().GetResult(),
+                    (null, "unknown event"));
+
+                // A closed event with no footage: a reason, never an exception.
+                var bare = events.Create("Cam", DateTime.UtcNow.AddSeconds(-10), new[] { "person" });
+                bare.EndUtc = DateTime.UtcNow; bare.Ongoing = false;
+                Directory.CreateDirectory(events.EventDir(bare));
+                events.Save(bare);
+                var (barePath, bareErr) = gif.GetAsync(bare.Id, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(barePath == null && bareErr != null, $"no footage: a clear reason ({bareErr})");
+
+                if (Ffmpeg.ExePath is not { } ffmpeg)
+                {
+                    Console.WriteLine("    (no ffmpeg, generation part skipped)");
+                    return;
+                }
+                var clip = Path.Combine(dir, "clip.mp4");
+                var psi = new System.Diagnostics.ProcessStartInfo(ffmpeg) { RedirectStandardError = true, UseShellExecute = false };
+                foreach (var a in new[] { "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=640x360:rate=10:duration=8", "-pix_fmt", "yuv420p", "-g", "20", clip })
+                    psi.ArgumentList.Add(a);
+                using (var p = System.Diagnostics.Process.Start(psi)!)
+                {
+                    var err = p.StandardError.ReadToEnd();
+                    p.WaitForExit();
+                    if (p.ExitCode != 0 || !File.Exists(clip))
+                    {
+                        Console.WriteLine($"    (this ffmpeg cannot make the test clip, skipped: {err.Trim().Split('\n').LastOrDefault()})");
+                        return;
+                    }
+                }
+
+                var rec = events.Create("Cam", DateTime.UtcNow.AddSeconds(-8), new[] { "person" });
+                rec.EndUtc = DateTime.UtcNow; rec.Ongoing = false;
+                Directory.CreateDirectory(events.EventDir(rec));
+                File.Copy(clip, Path.Combine(events.EventDir(rec), "preview.mp4"));
+                rec.HasPreview = true;
+                events.Save(rec);
+
+                var (path, err2) = gif.GetAsync(rec.Id, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(path != null && err2 == null && File.Exists(path!), $"the GIF was generated ({err2})");
+                Assert(Notifications.EventAnimation.IsGif(File.ReadAllBytes(path!)), "it really is a GIF");
+                var firstWrite = new FileInfo(path!).LastWriteTimeUtc;
+
+                // A second call reads the cache: the same file, unregenerated.
+                var (path2, _) = gif.GetAsync(rec.Id, CancellationToken.None).GetAwaiter().GetResult();
+                AssertEq(path2, path);
+                AssertEq(new FileInfo(path!).LastWriteTimeUtc, firstWrite);
+
+                // Concurrent first fetches for another event end in exactly one file.
+                var rec2 = events.Create("Cam", DateTime.UtcNow.AddSeconds(-8), new[] { "vehicle" });
+                rec2.EndUtc = DateTime.UtcNow; rec2.Ongoing = false;
+                Directory.CreateDirectory(events.EventDir(rec2));
+                File.Copy(clip, Path.Combine(events.EventDir(rec2), "preview.mp4"));
+                rec2.HasPreview = true;
+                events.Save(rec2);
+                var both = Task.WhenAll(gif.GetAsync(rec2.Id, CancellationToken.None),
+                                        gif.GetAsync(rec2.Id, CancellationToken.None)).GetAwaiter().GetResult();
+                AssertEq(both[0].Path, both[1].Path);
+                Assert(both[0].Path != null && File.Exists(both[0].Path!) && !File.Exists(both[0].Path! + ".tmp"),
+                    "the concurrent first fetches leave one complete file and no temp litter");
+
+                // A RUNNING event's cached GIF is only a slice up to the fetch: closing
+                // the record drops it, so the next view rebuilds from the finished footage.
+                var rec3 = events.Create("Cam", DateTime.UtcNow.AddSeconds(-8), new[] { "person" });
+                Directory.CreateDirectory(events.EventDir(rec3));
+                File.Copy(clip, Path.Combine(events.EventDir(rec3), "preview.mp4"));
+                rec3.HasPreview = true;
+                events.Save(rec3);
+                var (p3, _) = gif.GetAsync(rec3.Id, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(p3 != null && File.Exists(p3!), "a running event's GIF is generated from what it has so far");
+                rec3.EndUtc = DateTime.UtcNow; rec3.Ongoing = false;
+                events.Save(rec3);
+                Assert(!File.Exists(p3!), "closing the event drops the cached slice — the footage is no longer what it was");
+                var (p3b, _) = gif.GetAsync(rec3.Id, CancellationToken.None).GetAwaiter().GetResult();
+                AssertEq(p3b, p3);
+                Assert(File.Exists(p3!), "the next view rebuilds from the finished footage");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+
+
         Test("event animation: a finished clip and tapped frames both become a GIF (needs ffmpeg)", () =>
         {
             if (Ffmpeg.ExePath is not { } ffmpeg)
@@ -12048,6 +12177,10 @@ public static class SelfTest
                     using var res = http.Send(req);
                     AssertEq((int)res.StatusCode, 401); // metadata stays session-only
                 }
+                // The hosted event GIF lives OUTSIDE /api: a notification-image client
+                // cannot carry a session. This test event has no footage to animate, so
+                // the clean 404 must come from the route itself — not the gate's 401.
+                AssertEq((int)http.GetAsync($"/media/events/{Uri.EscapeDataString(evId)}/animation.gif").Result.StatusCode, 404);
                 AssertEq((int)http.GetAsync("/api/auth/status").Result.StatusCode, 200);
 
                 // Both token transports authenticate: Bearer header (component fetches)

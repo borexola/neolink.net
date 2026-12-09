@@ -4212,6 +4212,11 @@ public static class WebApi
 
         if (events != null)
         {
+            // The hosted event GIFs (animation.gif endpoint): reads the live
+            // snapshot-mode setting, like everything else in this block.
+            var gif = new Neolink.Notifications.EventGif(events,
+                () => o.Notifier is { } n ? n.Store.Snapshot() : new Neolink.Notifications.NotificationSettings());
+
             object Shape(EventRecord r) => new
             {
                 id = r.Id,
@@ -4476,6 +4481,33 @@ public static class WebApi
                     return Results.Json(new { error = "no preview for this event" }, statusCode: 404);
                 SetArtifactCaching(ctx, events.Find(id));
                 return ServeMp4(ctx, path);
+            });
+
+            // The event as an animated GIF — the URL form of the webhook's moving
+            // preview, so a phone notification's image field can point at it (the
+            // base64 copy in the payload cannot). The FIRST fetch generates it
+            // (a few seconds of ffmpeg) and caches it next to the clip; later
+            // fetches read the file. Deliberately OUTSIDE /api: the session gate
+            // owns that prefix, and a notification-image client (a phone rendering
+            // data.image) cannot carry a session — while the same footage already
+            // travels unauthenticated inside the very webhook that links here, as
+            // base64. An event id (camera + timestamp + four random hex digits) is
+            // not secret-grade. If that trade changes, serve it under
+            // /api/events/{id}/animation.gif with an EventMediaAuth check like its
+            // siblings — the route body stays as it is.
+            app.MapGet("/media/events/{id}/animation.gif", async (string id, HttpContext ctx) =>
+            {
+                var (path, error) = await gif.GetAsync(id, ctx.RequestAborted);
+                if (path == null)
+                    return Results.Json(new { error }, statusCode: 404);
+                // A running event's GIF is only a slice up to the fetch — the close
+                // drops it server-side, so no-store here makes the phone come back
+                // for the finished rebuild. A closed event's GIF is final: cache it
+                // hard (a late camera copy would just rebuild it once).
+                ctx.Response.Headers.CacheControl = events.Find(id) is { Ongoing: false }
+                    ? "public, max-age=31536000, immutable"
+                    : "no-store";
+                return Results.File(path, "image/gif");
             });
 
             app.MapPost("/api/events/{id}/review", (string id, ReviewRequest req, HttpContext ctx) =>

@@ -57,3 +57,33 @@ included. Off by default.
 - **Size:** a preview over 8 MB is rebuilt smaller, and left out if it is still
   too large; the webhook then goes out with its snapshots as before. It needs
   ffmpeg, which the Docker image includes.
+
+## The moving preview as a URL
+
+A base64 GIF in a webhook payload is what ntfy and Discord want; a phone
+notification's image field wants an address it can fetch on its own. When the
+**public URL** is set on the same page (the one the link in the payload uses),
+the JSON payload also carries an **`animationUrl`**:
+
+```
+https://your-server/media/events/<event id>/animation.gif
+```
+
+Point the notification's image at that address and it shows the event moving.
+The first fetch generates the GIF (a few seconds of ffmpeg, from the same
+sources and rules as the embedded preview — the camera's own copy when that is
+the best footage) and stores it next to the clip; later views read that file, so
+the phone never pays for the rendering twice. An event still running serves a
+slice up to the fetch; when it ends the cached slice is dropped and the next
+view rebuilds from the finished footage. It needs ffmpeg, which the Docker image
+includes.
+
+The endpoint is **unauthenticated** in this version — it lives outside the
+`/api` prefix the session gate owns, because a phone fetching a notification
+image holds no Neolink session and cannot carry one. An event id (camera name,
+date, time and four random hex digits) is not secret-grade either: the same
+footage already travels inside the very notification that carries the link, as
+base64. If your reverse proxy enforces its own sign-in on every path, this URL
+needs a public exception there too. If you would rather gate the endpoint like
+the clip and preview routes, `WebApi.cs` says exactly what to change: one path
+and one check.

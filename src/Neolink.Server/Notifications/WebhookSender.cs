@@ -147,6 +147,19 @@ internal static class WebhookSender
             : $"{baseUrl}/events?event={Uri.EscapeDataString(e.Id)}";
     }
 
+    /// <summary>The hosted URL of this event's animated GIF — a notification
+    /// "image:" can point at it where a base64 body cannot be (phones) — or ""
+    /// when the server has no PublicUrl configured or the alert is not an event.
+    /// Lives outside /api on purpose: image clients carry no session (see the
+    /// route). The endpoint generates the GIF on first fetch; see EventGif.</summary>
+    internal static string AnimationUrl(NotificationSettings s, Alert alert)
+    {
+        var baseUrl = s.PublicUrl.Trim().TrimEnd('/');
+        return baseUrl.Length == 0 || alert.Event is not { Id.Length: > 0 } e
+            ? ""
+            : $"{baseUrl}/media/events/{Uri.EscapeDataString(e.Id)}/animation.gif";
+    }
+
     private static string Template(string configured, string fallback) =>
         string.IsNullOrWhiteSpace(configured) ? fallback : configured;
 
@@ -168,6 +181,9 @@ internal static class WebhookSender
             message = alert.Brief ?? alert.Body,
             detail = alert.Brief != null ? alert.Body : null,
             link = Link(s, alert) is { Length: > 0 } l ? l : null,
+            // The hosted moving preview (a notification "image:" target); the
+            // base64 animation above stays for consumers that embed it.
+            animationUrl = AnimationUrl(s, alert) is { Length: > 0 } u ? u : null,
             camera = e?.Camera,
             labels = e?.Labels,
             time = (e?.StartUtc ?? DateTime.UtcNow).ToLocalTime()
