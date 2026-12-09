@@ -60,6 +60,13 @@ public sealed class Notifier
 
     public NotificationStore Store => _store;
 
+    /// <summary>Generates an event's hosted GIF ahead of a phone fetching it as its
+    /// notification image: when a webhook that advertises an <c>animationUrl</c> is
+    /// delivered, the render starts in parallel with the send itself (see
+    /// <see cref="EventGif"/>), so the fetch lands on work already running or done
+    /// instead of a cold build. Set by the host; null = lazy generation only.</summary>
+    public Func<string, Task>? PrewarmAnimation { get; set; }
+
     internal static bool EmailReady(NotificationSettings s) =>
         s.Enabled && !string.IsNullOrWhiteSpace(s.Recipient) && !string.IsNullOrWhiteSpace(s.SmtpHost);
 
@@ -217,6 +224,13 @@ public sealed class Notifier
         }
         if (alert.Channels.HasFlag(AlertChannels.Webhook) && WebhookReady(s))
         {
+            // The phone's image fetch arrives a few seconds after this POST. Start the
+            // GIF render before it, in parallel with it, so that fetch lands on work
+            // already running or done: a client that waits out its timeout during a
+            // cold build gives up without retrying and the notification shows no image.
+            if (PrewarmAnimation is { } prewarm && ShouldPrewarm(s, alert)
+                && alert.Event is { Id.Length: > 0 } ev)
+                _ = Prewarm(prewarm, ev.Id);
             try
             {
                 await WebhookSender.SendAsync(s, _store.WebhookToken(), alert, _serverName, ct)
@@ -233,6 +247,24 @@ public sealed class Notifier
             }
         }
     }
+
+    /// <summary>Whether a delivered webhook should prewarm its event's hosted GIF:
+    /// only when the payload actually advertises one (a public URL is set) and there
+    /// is an event id to point at — with no url, nothing can be fetched anyway.</summary>
+    internal static bool ShouldPrewarm(NotificationSettings s, Alert alert) =>
+        WebhookSender.AnimationUrl(s, alert) != "" && alert.Event is { Id.Length: > 0 };
+
+    // Fire-and-forget with a catch-all: a failed prewarm just means the route's lazy
+    // generation serves a later fetch instead — log it, never throw into delivery.
+    private static Task Prewarm(Func<string, Task> prewarm, string eventId) =>
+        Task.Run(async () =>
+        {
+            try { await prewarm(eventId).ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                Log.Warn($"event GIF prewarm failed ({eventId}): {Log.Flatten(ex)}");
+            }
+        });
 
     internal static string WebhookHost(string? url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var u) ? $"{u.Scheme}://{u.Host}" : "(webhook)";

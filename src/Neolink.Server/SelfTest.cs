@@ -9408,6 +9408,24 @@ public static class SelfTest
             }
         });
 
+        Test("notifier: only a webhook that advertises a hosted GIF url prewarms it", () =>
+        {
+            var ev = new Notifications.EventInfo("Driveway", new[] { "person" },
+                DateTime.UtcNow.AddSeconds(-5), 5, Ongoing: false, Id: "Driveway~2026-01-01~120000-abcd");
+            var alert = new Notifications.Alert("event:1", false, "s", "h", "b",
+                Channels: Notifications.AlertChannels.Webhook, Event: ev);
+
+            Assert(Notifications.Notifier.ShouldPrewarm(
+                new Notifications.NotificationSettings { PublicUrl = "https://neolink.example.com" }, alert),
+                "an event webhook with a public url prewarms its GIF");
+            Assert(!Notifications.Notifier.ShouldPrewarm(new Notifications.NotificationSettings(), alert),
+                "no public url: the payload advertises nothing to fetch, so no prewarm");
+            Assert(!Notifications.Notifier.ShouldPrewarm(
+                new Notifications.NotificationSettings { PublicUrl = "https://neolink.example.com" },
+                new Notifications.Alert("storage", false, "s", "h", "b")),
+                "server alerts carry no event id to point at: no prewarm");
+        });
+
         Test("notification settings: Clone copies every property (reflection sweep)", () =>
         {
             // A property added to NotificationSettings but forgotten in Clone

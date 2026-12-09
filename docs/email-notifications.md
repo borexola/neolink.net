@@ -70,13 +70,20 @@ https://your-server/media/events/<event id>/animation.gif
 ```
 
 Point the notification's image at that address and it shows the event moving.
-The first fetch generates the GIF (a few seconds of ffmpeg, from the same
+The GIF is generated on first view (a few seconds of ffmpeg, from the same
 sources and rules as the embedded preview — the camera's own copy when that is
-the best footage) and stores it next to the clip; later views read that file, so
-the phone never pays for the rendering twice. An event still running serves a
-slice up to the fetch; when it ends the cached slice is dropped and the next
-view rebuilds from the finished footage. It needs ffmpeg, which the Docker image
-includes.
+the best footage) and stored next to the clip; later views read that file, so
+the phone never pays for the rendering twice. A phone's image fetch arrives a
+few seconds after the notification, so the server starts the render in parallel
+with the send itself — the fetch lands on work already running or done instead
+of waiting out a cold build (a client that times out there gives up without
+retrying, and the notification simply shows no image). An event still running
+serves a slice up to the fetch; when it ends the cached slice is dropped and
+the next view rebuilds from the finished footage. It needs ffmpeg, which the
+Docker image includes. A fetch that comes up empty (footage not ready yet,
+ffmpeg missing, …) answers 404 with the reason AND leaves a line in the server
+log: `event GIF fetch found nothing: …` — the one place to look when a
+notification arrives without its picture.
 
 The endpoint is **unauthenticated** in this version — it lives outside the
 `/api` prefix the session gate owns, because a phone fetching a notification

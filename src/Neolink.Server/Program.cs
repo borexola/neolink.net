@@ -371,6 +371,15 @@ if (storage != null)
 var secretProtector = new Neolink.Notifications.SecretProtector(stateDir);
 var notificationStore = new Neolink.Notifications.NotificationStore(stateDir, secretProtector);
 var notifier = new Neolink.Notifications.Notifier(notificationStore, Environment.MachineName);
+// When a webhook that advertises a hosted GIF url is delivered, prewarm that GIF in
+// parallel with the send (see Notifier.DeliverAsync): the phone's notification-image
+// fetch must not have to wait on a cold ffmpeg build. A second EventGif instance is
+// cheap — generation dedupes per event through the static gate shared with /media.
+if (eventStore is { } gifEvents)
+{
+    var gifPrewarm = new Neolink.Notifications.EventGif(gifEvents, () => notificationStore.Snapshot());
+    notifier.PrewarmAnimation = id => gifPrewarm.GetAsync(id, CancellationToken.None);
+}
 // Detection-event emails: one emailer for all cameras (its per-camera opt-in
 // and cooldown live in settings); wired to each recorder as it is built below.
 Neolink.Notifications.EventEmailer? eventEmailer = null;

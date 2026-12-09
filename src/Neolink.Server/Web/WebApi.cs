@@ -4499,7 +4499,13 @@ public static class WebApi
             {
                 var (path, error) = await gif.GetAsync(id, ctx.RequestAborted);
                 if (path == null)
+                {
+                    // The success path already logs ("event GIF built"); log the failures
+                    // too — an image client that comes up empty never reports it, so this
+                    // line is the only trace that its fetch arrived at all.
+                    Log.Info($"{events.Find(id)?.Camera ?? id}: event GIF fetch found nothing: {error}");
                     return Results.Json(new { error }, statusCode: 404);
+                }
                 // A running event's GIF is only a slice up to the fetch — the close
                 // drops it server-side, so no-store here makes the phone come back
                 // for the finished rebuild. A closed event's GIF is final: cache it

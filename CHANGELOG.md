@@ -10,7 +10,8 @@ A hosted moving preview for phone notifications: with a public URL set, JSON web
 
 ### Added
 
-- **A hosted moving preview for phone notifications.** With a public URL set, the JSON webhook payload gains an `animationUrl` pointing at `GET /media/events/{id}/animation.gif`: generated on first fetch from the same sources as the embedded animated preview, cached next to the clip (and rebuilt once when the event ends, so it covers the whole thing). The endpoint is unauthenticated for now — it sits outside the session-gated `/api` prefix because a notification image cannot carry a session — and an event id is not a secret, so the footage already rides inside the notification that links to it.
+- **A hosted moving preview for phone notifications.** With a public URL set, the JSON webhook payload gains an `animationUrl` pointing at `GET /media/events/{id}/animation.gif`: generated on first fetch from the same sources as the embedded animated preview, cached next to the clip (and rebuilt once when the event ends, so it covers the whole thing); the render starts in parallel with the notification send, so a phone's image fetch lands on work already running or done instead of waiting out a cold build. The endpoint is unauthenticated for now — it sits outside the session-gated `/api` prefix because a notification image cannot carry a session — and an event id is not a secret, so the footage already rides inside the notification that links to it.
+>>>>>>> 964dfbd (Prewarm the hosted event GIF while the notification is being sent)
 
 ## 1.2.7
 

@@ -12,7 +12,9 @@ namespace Neolink.Notifications;
 /// clients carry no session), so a notification's image field can point at the moving
 /// preview instead of its base64 copy. The FIRST request generates it from the best footage available
 /// (a few seconds of ffmpeg) and caches it as animation.gif next to the clip;
-/// later requests read the file. While an event still runs, a cached GIF is only
+/// later requests read the file. When a notification goes out, the server prewarms the
+/// render in parallel with the send (Notifier.DeliverAsync), so that first request —
+/// usually a phone's notification-image fetch — lands on work already running or done. While an event still runs, a cached GIF is only
 /// a slice up to the fetch — the record's close drops it (EventStore.Save), so
 /// the next view after the end rebuilds from the finished footage (and a better
 /// camera copy arriving late for a closed event regenerates the same way).
