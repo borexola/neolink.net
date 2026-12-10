@@ -681,6 +681,9 @@ public sealed class ClipWriter : IDisposable
             var trak = new byte[headLen + tables.Length];
             init.AsSpan(t.Start, headLen).CopyTo(trak);
             tables.CopyTo(trak.AsSpan(headLen));
+            // A file written with the camera's overstated level gets the corrected one in its index.
+            if (isVideo && FMp4.FindOverstatedAvcLevel(trak.AsSpan(0, headLen)) is { } fix)
+                trak[fix.AvcC] = trak[fix.Sps] = fix.Level;
             int grow = tables.Length - (t.Len - headLen);
             foreach (int off in new[] { 0, t.MdiaOff - t.Start, t.MinfOff - t.Start, t.StblOff - t.Start })
             {

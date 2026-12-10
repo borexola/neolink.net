@@ -31,7 +31,9 @@ public static class FMp4
     public static string CodecString(VideoCodec codec, byte[] sps)
     {
         if (codec == VideoCodec.H264)
-            return sps.Length >= 4 ? $"avc1.{sps[1]:X2}{sps[2]:X2}{sps[3]:X2}" : "avc1.42E01F";
+            return sps.Length >= 4
+                ? $"avc1.{sps[1]:X2}{sps[2]:X2}{H26x.RealisticH264Level(sps):X2}" // matches BuildInit
+                : "avc1.42E01F";
 
         var ptl = H265ProfileTierLevel(sps);
         if (ptl == null) return "hvc1.1.6.L120.B0";
@@ -46,6 +48,18 @@ public static class FMp4
         return $"hvc1.{profileIdc}.{reversed:X}.{(highTier ? 'H' : 'L')}{level}.B0";
     }
 
+    /// <summary>Where the two level bytes of an avcC inside <paramref name="head"/> sit and what
+    /// they should say, when its level is overstated; null when there is nothing to fix.</summary>
+    internal static (int AvcC, int Sps, byte Level)? FindOverstatedAvcLevel(ReadOnlySpan<byte> head)
+    {
+        int cfg = head.IndexOf("avcC"u8) + 4; // configurationVersion
+        if (cfg < 4 || cfg + 12 > head.Length || (head[cfg + 5] & 0x1F) == 0) return null;
+        int sps = cfg + 8, spsLen = (head[cfg + 6] << 8) | head[cfg + 7];
+        if (spsLen < 4 || sps + spsLen > head.Length) return null;
+        byte level = H26x.RealisticH264Level(head.Slice(sps, spsLen));
+        return level == head[sps + 3] ? null : (cfg + 3, sps + 3, level);
+    }
+
     /// <summary>
     /// Builds ftyp + moov (the MSE initialization segment). When
     /// <paramref name="aacConfig"/> is given, a second (AAC audio) track is
@@ -54,6 +68,9 @@ public static class FMp4
     public static byte[] BuildInit(VideoCodec codec, byte[] sps, byte[] pps, byte[]? vps, uint width, uint height,
         byte[]? aacConfig = null, int aacRate = 0, int aacChannels = 0)
     {
+        // Cameras overstate the level (5.1 on a sub stream), which makes strict
+        // hardware decoders reserve more frame buffers than they have.
+        if (codec == VideoCodec.H264) sps = H26x.WithRealisticH264Level(sps);
         var w = new Mp4Writer();
         bool audio = aacConfig != null && aacRate > 0;
 

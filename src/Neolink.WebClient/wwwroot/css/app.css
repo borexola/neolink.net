@@ -5182,6 +5182,9 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
    than they were worth once the chips themselves say what they do. */
 .player-div { color: var(--muted); opacity: 0.45; user-select: none; }
 
+/* Says which copy is on screen when the chosen one could not be played. */
+.player-note { margin-top: 4px; font-size: 12px; color: var(--muted); }
+
 /* Phones: seven chips have to share the width, so they lose their roomy padding
    rather than the row losing its shape. */
 @media (max-width: 560px) {
@@ -6530,3 +6533,7 @@ textarea.ai-prompt {
 
 .ptz-more > summary { cursor: pointer; font-size: 12px; color: var(--muted); padding: 6px 0; }
 .ptz-more[open] > summary { color: var(--text); }
+
+/* Telegram Connect: the message to send the bot. */
+.tg-code { font-size: 15px; letter-spacing: 0.08em; user-select: all; }
+.tg-cmd { color: var(--text); user-select: all; }

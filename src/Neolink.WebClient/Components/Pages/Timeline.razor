@@ -1232,7 +1232,7 @@
                     // The clip can be shorter than the event when the stream died mid-way.
                     double clipDur = ev.ClipSeconds is { } written && written > 0 ? Math.Min(written, dur) : dur;
                     segs.Add(new Seg(s, clipDur,
-                        $"{url}{(url.Contains('?') ? '&' : '?')}v={ev.ArtifactVersion}"));
+                        $"{url}{(url.Contains('?') ? '&' : '?')}v={ev.VideoVersion}"));
                 }
                 // The camera's own copy from its SD card covers only the gap before Neolink's
                 // own recording began (the seconds a battery camera spent waking up).
@@ -1246,7 +1246,7 @@
                             _sdSegs[ev.Camera] = sdSegs = new List<Seg>();
                         var camUrl = $"{Base}/api/events/{Uri.EscapeDataString(ev.Id)}/camera{TokenQuery('?')}";
                         sdSegs.Add(new Seg(cs, lead,
-                            $"{camUrl}{(camUrl.Contains('?') ? '&' : '?')}v={ev.ArtifactVersion}"));
+                            $"{camUrl}{(camUrl.Contains('?') ? '&' : '?')}v={ev.VideoVersion}"));
                     }
                 }
             }

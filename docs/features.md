@@ -69,7 +69,8 @@
 - **Tiered storage** (SSD clips tier + cold archive, capacity watching and
   fill forecasts; see [Tiered storage](recording.md#tiered-storage-optional)),
   **footage encryption at rest**, **email alerts** for critical
-  conditions ([Email notifications](email-notifications.md#email-notifications)) and per-user
+  conditions ([Email notifications](email-notifications.md#email-notifications)),
+  **Telegram** and other webhook targets ([Telegram](email-notifications.md#telegram)) and per-user
   **browser alerts**
 - **Multiple languages**: English, French, German, Spanish, Dutch, Polish and
   Portuguese. Picked at first-run setup or under ⚙ → Language, applied live

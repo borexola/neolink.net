@@ -317,11 +317,36 @@ public sealed class ApiNotifications
     public string WebhookPreset { get; set; } = "json";
     public bool WebhookServerAlerts { get; set; } = true;
     public bool WebhookEventAnimation { get; set; }
+    public string TelegramChatId { get; set; } = "";
+    public int TelegramTopicId { get; set; }
+    public string TelegramChatName { get; set; } = "";
+    public bool HasTelegramToken { get; set; }
     public string PublicUrl { get; set; } = "";
     public bool OfflineAttachSnapshots { get; set; }
     public int OfflineSnapshotCount { get; set; } = 3;
     public int OfflineSnapshotLookbackMinutes { get; set; } = 60;
     public List<string> Cameras { get; set; } = new();
+}
+
+/// <summary>A Telegram Connect attempt: the bot and the code first, then where the wait stands.</summary>
+public sealed class ApiTelegramConnect
+{
+    public string Id { get; set; } = "";
+    public string BotName { get; set; } = "";
+    public string BotUsername { get; set; } = "";
+    public string Code { get; set; } = "";
+    public int SecondsLeft { get; set; }
+    public string StrayFrom { get; set; } = "";
+    public string StrayType { get; set; } = "";
+    public bool StrayWrong { get; set; }
+    public bool StrayStart { get; set; }
+    public int Strays { get; set; }
+    public string State { get; set; } = "";
+    public string Kind { get; set; } = "";
+    public string Error { get; set; } = "";
+    public string ChatId { get; set; } = "";
+    public string ChatTitle { get; set; } = "";
+    public int TopicId { get; set; }
 }
 
 /// <summary>One camera's emergency overrides; null follows the all-cameras value.</summary>
@@ -594,6 +619,10 @@ public sealed record ApiEvent(string Id, string Camera, DateTime Start, DateTime
     /// cached immutable, so a fetch made before the event settled must live under
     /// a DIFFERENT URL than the finished clip, never shadow it.</summary>
     public string ArtifactVersion => Ongoing ? "live" : End.Ticks.ToString();
+
+    /// <summary><see cref="ArtifactVersion"/> for the video files. The suffix changes when the server
+    /// starts serving existing files differently, so browsers drop the copies they cached.</summary>
+    public string VideoVersion => Ongoing ? "live" : $"{End.Ticks}.2";
 
     /// <summary>"Human detected", "Human + Vehicle detected", ...</summary>
     public string Title => LocalTitle(s => s);

@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Oluwabori Olaleye
 // Licensed under the GNU Affero General Public License v3.0; see the LICENSE file
 // in the repository root.
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using Neolink.Media;
 
 namespace Neolink.Recording;
 
@@ -66,10 +68,7 @@ public static class VirtualMp4
             snapshotMTime = info.LastWriteTimeUtc;
             growing = false;
             if (!ClipWriter.IsFragmented(file))
-            {
-                file.Seek(0, SeekOrigin.Begin);
-                return file; // classic already: serve raw
-            }
+                return WithRealisticLevel(path, file, info); // classic already: served as it is on disk
             // The writer flushes at least per GOP, so an old mtime means an
             // old-format archive, not a recording in progress.
             growing = DateTime.UtcNow - info.LastWriteTimeUtc < TimeSpan.FromSeconds(15);
@@ -101,6 +100,104 @@ public static class VirtualMp4
         {
             file.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Where a classic file's overstated H.264 level sits, by path; AvcCPos -1 = nothing to fix.</summary>
+    private static readonly ConcurrentDictionary<string, LevelFix> LevelFixes = new();
+    private sealed record LevelFix(long Length, DateTime MTime, long AvcCPos, long SpsPos, byte Level);
+
+    /// <summary>The file itself, or a view of it with an overstated H.264 level corrected
+    /// (see <see cref="H26x.RealisticH264Level"/>). The file on disk is not touched.</summary>
+    private static Stream WithRealisticLevel(string path, Stream file, FileInfo info)
+    {
+        if (!LevelFixes.TryGetValue(path, out var fix) || fix.Length != info.Length || fix.MTime != info.LastWriteTimeUtc)
+        {
+            fix = new LevelFix(info.Length, info.LastWriteTimeUtc, -1, -1, 0);
+            try
+            {
+                if (FindMoov(file) is { } moov)
+                {
+                    var head = new byte[(int)Math.Min(moov.Size, 8192)]; // the video track's codec config sits early
+                    file.Seek(moov.Off, SeekOrigin.Begin);
+                    file.ReadExactly(head);
+                    if (FMp4.FindOverstatedAvcLevel(head) is { } f)
+                        fix = fix with { AvcCPos = moov.Off + f.AvcC, SpsPos = moov.Off + f.Sps, Level = f.Level };
+                }
+            }
+            catch { } // a file we cannot follow is served untouched
+            if (LevelFixes.Count >= 512) LevelFixes.Clear();
+            LevelFixes[path] = fix;
+        }
+        file.Seek(0, SeekOrigin.Begin);
+        return fix.AvcCPos < 0 ? file : new LevelPatchStream(file, fix.AvcCPos, fix.SpsPos, fix.Level);
+    }
+
+    /// <summary>Finds the top-level moov by walking box heads: a handful of small reads.</summary>
+    private static (long Off, long Size)? FindMoov(Stream file)
+    {
+        var h = new byte[16];
+        long pos = 0, len = file.Length;
+        for (int i = 0; i < 16 && pos + 8 <= len; i++)
+        {
+            file.Seek(pos, SeekOrigin.Begin);
+            int got = file.ReadAtLeast(h, 8, throwOnEndOfStream: false);
+            if (got < 8) return null;
+            long size = BinaryPrimitives.ReadUInt32BigEndian(h);
+            if (size == 1 && got == 16) size = (long)BinaryPrimitives.ReadUInt64BigEndian(h.AsSpan(8));
+            else if (size == 0) size = len - pos;
+            if (size < 8) return null;
+            if (h.AsSpan(4, 4).SequenceEqual("moov"u8)) return (pos, size);
+            pos += size;
+        }
+        return null;
+    }
+
+    /// <summary>A read-only view of a file with its two H.264 level bytes replaced.</summary>
+    private sealed class LevelPatchStream(Stream inner, long avcCPos, long spsPos, byte level) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            long pos = inner.Position;
+            int n = inner.Read(buffer);
+            Patch(buffer[..n], pos);
+            return n;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
+            ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            long pos = inner.Position;
+            int n = await inner.ReadAsync(buffer, ct).ConfigureAwait(false);
+            Patch(buffer.Span[..n], pos);
+            return n;
+        }
+
+        private void Patch(Span<byte> got, long pos)
+        {
+            if (avcCPos >= pos && avcCPos < pos + got.Length) got[(int)(avcCPos - pos)] = level;
+            if (spsPos >= pos && spsPos < pos + got.Length) got[(int)(spsPos - pos)] = level;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
         }
     }
 

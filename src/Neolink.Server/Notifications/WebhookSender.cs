@@ -13,7 +13,7 @@ namespace Neolink.Notifications;
 /// Delivers an alert to the user-configured HTTP endpoint. Body modes:
 /// "json" (full alert, snapshots base64), "text" (rendered template),
 /// "snapshot" (first image as body, text in headers, the ntfy shape),
-/// "multipart" (payload_json plus image files, the Discord shape).
+/// "multipart" (payload_json plus image files, the Discord shape); "telegram" is TelegramSender's.
 /// Placeholders render in the template and in header values.
 /// </summary>
 internal static class WebhookSender
@@ -55,11 +55,16 @@ internal static class WebhookSender
     public static async Task SendAsync(NotificationSettings s, string token, Alert alert,
         string serverName, CancellationToken ct)
     {
+        if (TelegramSender.Is(s))
+        {
+            await TelegramSender.SendAsync(s, token, alert, serverName, Client(s), TimeoutFor(alert), ct)
+                .ConfigureAwait(false);
+            return;
+        }
         using var req = BuildRequest(s, token, alert, serverName);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeoutFor(alert));
-        using var res = await (s.WebhookInsecureTls ? HttpInsecure : Http)
-            .SendAsync(req, cts.Token).ConfigureAwait(false);
+        using var res = await Client(s).SendAsync(req, cts.Token).ConfigureAwait(false);
         if (!res.IsSuccessStatusCode)
         {
             var body = "";
@@ -70,6 +75,12 @@ internal static class WebhookSender
                                   (body.Length > 0 ? $": {body}" : ""));
         }
     }
+
+    internal static HttpClient Client(NotificationSettings s) => InsecureTls(s) ? HttpInsecure : Http;
+
+    /// <summary>Telegram's own servers are always verified: the opt-in is for the user's endpoints.</summary>
+    internal static bool InsecureTls(NotificationSettings s) =>
+        s.WebhookInsecureTls && !(TelegramSender.Is(s) && string.IsNullOrWhiteSpace(s.TelegramApiUrl));
 
     internal static HttpRequestMessage BuildRequest(NotificationSettings s, string token,
         Alert alert, string serverName)
@@ -214,9 +225,14 @@ internal static class WebhookSender
     /// the push-length Brief when the alert carries one; {detail} is always the
     /// full body.</summary>
     internal static string Render(string template, Alert alert, string serverName,
-        bool jsonEscape = false, string link = "")
+        bool jsonEscape = false, string link = "") =>
+        Render(template, alert, serverName,
+            jsonEscape ? v => JsonEncodedText.Encode(v).ToString() : v => v, link);
+
+    /// <summary>The same substitution with the caller's own escaping of each value.</summary>
+    internal static string Render(string template, Alert alert, string serverName,
+        Func<string, string> V, string link)
     {
-        string V(string v) => jsonEscape ? JsonEncodedText.Encode(v).ToString() : v;
         var e = alert.Event;
         return template
             .Replace("{title}", V(alert.Headline))

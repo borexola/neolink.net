@@ -55,7 +55,7 @@ internal static class BcMediaMux
                     }
                     catch (Exception ex) { chunks.Writer.Complete(ex); }
                 }, ct);
-                var reader = new MediaFrameReader(chunks.Reader);
+                var reader = new MediaFrameReader(chunks.Reader, $"SD recording {Path.GetFileName(bcPath)}");
                 while (true)
                 {
                     MediaFrame frame;

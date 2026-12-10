@@ -96,7 +96,7 @@ public sealed class NotificationSettings
     public string WebhookMethod { get; set; } = "POST";
     /// <summary>"json" (full event + snapshots base64), "text" (rendered
     /// template), "snapshot" (first image as body, text in headers, ntfy),
-    /// "multipart" (payload_json + image files, Discord).</summary>
+    /// "multipart" (payload_json + image files, Discord), "telegram" (Bot API).</summary>
     public string WebhookBodyMode { get; set; } = "json";
     /// <summary>Body template for text/multipart modes; blank = mode default.
     /// Placeholders render here and in header values.</summary>
@@ -109,6 +109,16 @@ public sealed class NotificationSettings
     public bool WebhookServerAlerts { get; set; } = true;
     /// <summary>Event webhooks carry an animated GIF of the event's footage.</summary>
     public bool WebhookEventAnimation { get; set; }
+    /// <summary>Telegram mode: the chat that receives the messages, a numeric ID or @username.</summary>
+    public string TelegramChatId { get; set; } = "";
+    /// <summary>Telegram mode: the forum topic (message thread) to post in; 0 = none.</summary>
+    public int TelegramTopicId { get; set; }
+    /// <summary>Telegram mode: the chat's name as Connect found it, for display only; "" when the ID was typed.</summary>
+    public string TelegramChatName { get; set; } = "";
+    /// <summary>AES-GCM token of the bot token, kept apart from the access token so it never goes out as a Bearer header.</summary>
+    public string TelegramTokenEnc { get; set; } = "";
+    /// <summary>A self-hosted Bot API server; "" = Telegram's own.</summary>
+    public string TelegramApiUrl { get; set; } = "";
     /// <summary>The server's address as the USER reaches it (proxy, Docker and
     /// NAT hide it from the server itself). Optional; when set, webhook
     /// notifications carry a link that opens the event. "" = no links.</summary>
@@ -161,6 +171,11 @@ public sealed class NotificationSettings
         WebhookPreset = WebhookPreset,
         WebhookServerAlerts = WebhookServerAlerts,
         WebhookEventAnimation = WebhookEventAnimation,
+        TelegramChatId = TelegramChatId,
+        TelegramTopicId = TelegramTopicId,
+        TelegramChatName = TelegramChatName,
+        TelegramTokenEnc = TelegramTokenEnc,
+        TelegramApiUrl = TelegramApiUrl,
         PublicUrl = PublicUrl,
     };
 }
@@ -232,11 +247,25 @@ public sealed class NotificationStore
         get { lock (_gate) return _settings.WebhookTokenEnc.Length > 0; }
     }
 
+    /// <summary>The decrypted Telegram bot token; "" when none/unreadable.</summary>
+    public string TelegramToken()
+    {
+        string enc;
+        lock (_gate) enc = _settings.TelegramTokenEnc;
+        return _protector.Unprotect(enc) ?? "";
+    }
+
+    public bool HasTelegramToken
+    {
+        get { lock (_gate) return _settings.TelegramTokenEnc.Length > 0; }
+    }
+
     /// <summary>Replaces the settings. <paramref name="newPassword"/> and
     /// <paramref name="newWebhookToken"/> are write-only: null keeps the stored
     /// value, non-null re-encrypts (""=clear it). A pasted "Bearer " prefix is
     /// forgiven: the sender adds the scheme itself.</summary>
-    public void Save(NotificationSettings incoming, string? newPassword, string? newWebhookToken = null)
+    public void Save(NotificationSettings incoming, string? newPassword, string? newWebhookToken = null,
+        string? newTelegramToken = null)
     {
         lock (_gate)
         {
@@ -254,6 +283,12 @@ public sealed class NotificationStore
                 null => _settings.WebhookTokenEnc,
                 "" => "",
                 _ => _protector.Protect(newWebhookToken.Trim()),
+            };
+            incoming.TelegramTokenEnc = newTelegramToken?.Trim() switch
+            {
+                null => _settings.TelegramTokenEnc,
+                "" => "",
+                var t => _protector.Protect(t),
             };
             _settings = incoming;
             SaveLocked();

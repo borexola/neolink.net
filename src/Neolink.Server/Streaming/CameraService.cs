@@ -1615,7 +1615,7 @@ public sealed class CameraService : ILiveCameraSource
             // switch itself, Unavailable in Home Assistant. Hold the connection instead.
             videoTask = Task.Run(() => camera.StartVideoAsync(_kind, binary.Writer,
                 StallTolerable, linked.Token), CancellationToken.None);
-            var reader = new MediaFrameReader(binary.Reader);
+            var reader = new MediaFrameReader(binary.Reader, Tag);
             long frames = 0;
 
             while (!ct.IsCancellationRequested)

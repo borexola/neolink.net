@@ -4,6 +4,29 @@ Release notes for Neolink.NET. Releasing works by tagging `vX.Y.Z`: the docker
 workflow bakes the tag into the app as its version (see "Versioning & releases"
 in docs/development.md). Paste the matching section below into the GitHub release.
 
+## 1.2.8
+
+### Added
+
+- **Telegram notifications.** A new *Telegram* webhook preset sends alerts to a chat through your own bot: paste the bot token, press Connect and send the bot the short code shown to pick the chat, and events arrive with their snapshots or, with the animated preview on, as a GIF that plays in the chat (#87).
+
+### Fixed
+
+- **The event player shows which recording is really playing.** When the browser cannot play the HD or SD copy and the other one plays instead, the HD/SD buttons and a short note now say so, instead of the chosen button staying lit.
+- **Recordings from cameras that overstate their video level play with hardware decoding.** Recordings and the live view carry the H.264 level the picture actually needs, so strict hardware decoders (Chrome or Brave on NVIDIA through VA-API, for one) no longer reject them. Recordings made before the update are corrected as they are served.
+- **HD recordings play through Home Assistant ingress.** Finished event clips and Timeline recordings larger than 4 MB failed to load in the Home Assistant sidebar, so events silently played in SD; they now play and seek there (#85).
+- **The "15wb" audio packets that newer firmware sends are accepted, as on the OMVI 2i Ultra.** The log no longer repeats the *Media stream desynchronized* warning for each of them (#88).
+
+### Changed
+
+- **Release images are published only after the server self-tests pass.**
+
+### Security
+
+- **Identity-provider sign-in checks the ID token's signature** against the provider's published keys (RS256, PS256, ES256 and their larger sizes), or the client secret for providers that sign with it, such as Authentik without a signing key; unsigned and forged tokens are refused. A public client whose provider signs with its client secret now needs a signing key set at the provider.
+- **Sign out ends the session on the server,** so a copied session token stops working, live streams included, instead of staying valid for 30 days.
+- **users.json keeps the session-signing secret and the identity-provider client secret encrypted** with the server's secret key, converted on first start. Going back to 1.2.7 afterwards signs everyone out at each restart until an account is saved, and needs the client secret entered again.
+
 ## 1.2.7
 
 Sign-in through your own identity provider (OIDC), animated previews on event webhooks, a working spotlight switch on cameras such as the TrackMix PoE, and a wall camera picker that stays inside the window.

@@ -53,6 +53,20 @@ jobs:
       # action repo is ever compromised); the comment tracks the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Release tags don't run ci.yml, so a failing server self-test stops the release here.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build (warnings are errors)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: dotnet build src/Neolink.Server/Neolink.Server.csproj -c Release -warnaserror -nologo
+
+      - name: Self-tests
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: dotnet src/Neolink.Server/bin/Release/net10.0/neolink.net.dll selftest
+
       # amd64 + arm64 (Raspberry Pi / ARM NAS boxes are common camera hosts)
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1

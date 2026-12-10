@@ -2557,6 +2557,7 @@
                                         <option value="discord">Discord</option>
                                         <option value="gotify">Gotify</option>
                                         <option value="slack">Slack</option>
+                                        <option value="telegram">Telegram</option>
                                         <option value="json">@T["JSON (full event data + snapshots)"]</option>
                                         <option value="custom">@T["Custom"]</option>
                                     </select></div>
@@ -2564,6 +2565,71 @@
                                 {
                                     <div class="notice small">@hint</div>
                                 }
+                                @if (WebhookIsTelegram)
+                                {
+                                    @if (TelegramConnected)
+                                    {
+                                        <div class="control-row">
+                                            <span>@TelegramConnectedText</span>
+                                            @TelegramDisconnectButtons
+                                        </div>
+                                        <div class="event-sub email-sub">@T["Disconnect forgets the bot here. To invalidate the token itself, send /revoke to @BotFather."]</div>
+                                    }
+                                    else
+                                    {
+                                    <div class="control-row"><span>@T["Bot token"]</span>
+                                        <input class="notif-input" type="password" autocomplete="new-password"
+                                               placeholder="@(_notif.HasTelegramToken ? T["•••• stored (blank keeps it)"] : "123456:ABC-DEF…")"
+                                               title="@T["The token @BotFather gave your bot. Encrypted at rest and never shown again."]"
+                                               @bind="_telegramToken" @bind:event="oninput" /></div>
+                                    @if (_tgConnect is { } tgWait)
+                                    {
+                                        <div class="control-row">
+                                            <span>@T.F("Waiting for the code, {0} left", $"{tgWait.SecondsLeft / 60}:{tgWait.SecondsLeft % 60:00}")</span>
+                                            <button class="chip" @onclick="CancelTelegramConnectAsync">@T["Cancel"]</button>
+                                        </div>
+                                        <div class="control-row">
+                                            <span>@T.F("Send this message to {0} (@{1}) in Telegram", tgWait.BotName, tgWait.BotUsername)</span>
+                                            <code class="tg-code">/start @tgWait.Code</code>
+                                        </div>
+                                        <div class="event-sub email-sub">@T["In a group: add the bot to it and send this there:"] <code class="tg-cmd">@($"/start@{tgWait.BotUsername} {tgWait.Code}")</code></div>
+                                        @if (tgWait.Strays > 0)
+                                        {
+                                            <div class="notice small warn" role="status">@TelegramStrayText(tgWait)</div>
+                                        }
+                                    }
+                                    else
+                                    {
+                                        <div class="control-row">
+                                            <span>@T["Find the chat ID for me"]</span>
+                                            <button class="chip" disabled="@(_tgConnecting || _tgDisconnecting || !TelegramConnectable)"
+                                                    title="@T["Neolink reads the bot's messages for up to five minutes, only to catch the code, and then stops."]"
+                                                    @onclick="TelegramConnectAsync">
+                                                @(_tgConnecting ? T["Checking the token…"] : T["Connect"])</button>
+                                        </div>
+                                    }
+                                    }
+                                    @if (_tgConnect == null && _tgConnectStatus != null)
+                                    {
+                                        <div class="notice small @(_tgConnectError ? "fail" : "ok")">@_tgConnectStatus</div>
+                                    }
+                                    <div class="control-row"><span>@T["Chat ID"]</span>
+                                        <input class="notif-input" placeholder="123456789" @bind="TelegramChatText" /></div>
+                                    <div class="control-row"><span>@T["Topic ID"]</span>
+                                        <input class="notif-input" inputmode="numeric" placeholder="0"
+                                               title="@T["Only for groups with topics: the topic's message thread ID. Leave empty to post in the chat itself."]"
+                                               @bind="TelegramTopicText" /></div>
+                                    @if (!TelegramConnected && TelegramDisconnectable)
+                                    {
+                                        <div class="control-row">
+                                            <span>@T["Forget this bot and chat"]</span>
+                                            @TelegramDisconnectButtons
+                                        </div>
+                                        <div class="event-sub email-sub">@T["Disconnect forgets the bot here. To invalidate the token itself, send /revoke to @BotFather."]</div>
+                                    }
+                                }
+                                else
+                                {
                                 <div class="control-row"><span>@T["Webhook URL"]</span>
                                     <input class="notif-input" placeholder="@WebhookUrlPlaceholder" @bind="_notif.WebhookUrl" /></div>
                                 <div class="control-row"><span>@T["Access token (optional)"]</span>
@@ -2577,6 +2643,7 @@
                                             title="@T["For internal CAs and homelab TLS (e.g. a reverse proxy with an OPNsense or step-ca certificate): the server will trust whatever certificate this URL presents"]"
                                             @onclick="() => _notif.WebhookInsecureTls = !_notif.WebhookInsecureTls">@(_notif.WebhookInsecureTls ? T["on"] : T["off"])</button>
                                 </div>
+                                }
                                 <div class="control-row">
                                     <span>@T["Also send server alerts (storage, camera offline…) here"]</span>
                                     <button class="chip @(_notif.WebhookServerAlerts ? "" : "chip-off")"
@@ -2589,7 +2656,7 @@
                                 </div>
                                 @if (_notif.WebhookEventAnimation)
                                 {
-                                    <div class="notice small">@T["Sends the event as a short moving image, with the seconds before the detection included, so you see what happened and not only one moment of it. ntfy, Discord and the JSON preset carry it. With Send after at 0 it covers the whole event and, on cameras that fetch their own copy of each event, shows that copy; the notification then waits up to 90 seconds for it."]</div>
+                                    <div class="notice small">@T["Sends the event as a short moving image, with the seconds before the detection included, so you see what happened and not only one moment of it. ntfy, Discord, Telegram and the JSON preset carry it. With Send after at 0 it covers the whole event and, on cameras that fetch their own copy of each event, shows that copy; the notification then waits up to 90 seconds for it."]</div>
                                 }
                                 <div class="control-row"><span>@T["Server address for links (optional)"]</span>
                                     <input class="notif-input" placeholder="https://cams.example.com"
@@ -2602,32 +2669,39 @@
                                 </div>
                                 @if (_webhookAdvanced)
                                 {
+                                    @if (!WebhookIsTelegram)
+                                    {
                                     <div class="control-row"><span>@T["Method"]</span>
                                         <select class="event-filter webhook-select" @bind="_notif.WebhookMethod">
                                             <option value="POST">POST</option>
                                             <option value="PUT">PUT</option>
                                         </select></div>
+                                    }
                                     <div class="control-row"><span>@T["Body"]</span>
                                         <select class="event-filter webhook-select" @bind="_notif.WebhookBodyMode">
                                             <option value="json">@T["JSON (full event data + snapshots)"]</option>
                                             <option value="text">@T["Text (template below)"]</option>
                                             <option value="snapshot">@T["Snapshot image (text in headers, the ntfy shape)"]</option>
                                             <option value="multipart">@T["Multipart (template + image files, the Discord shape)"]</option>
+                                            <option value="telegram">@T["Telegram Bot API (bot token and chat ID)"]</option>
                                         </select></div>
                                     @if (_notif.WebhookBodyMode != "json")
                                     {
                                         <div class="control-row"><span>@T["Body template"]</span></div>
                                         <textarea class="notif-input ai-prompt" rows="2" @bind="_notif.WebhookBodyTemplate"></textarea>
                                     }
+                                    @if (!WebhookIsTelegram)
+                                    {
                                     <div class="control-row"><span>@T["Extra headers, one per line (Name: value)"]</span></div>
                                     <textarea class="notif-input ai-prompt" rows="3" @bind="WebhookHeadersText"></textarea>
+                                    }
                                     <div class="event-sub email-sub">
                                         @T["Placeholders for template and header values: {title} {message} {detail} {link} {camera} {labels} {time} {duration} {status} {server}. {message} is the short push text, {detail} the full story, {link} opens the event (needs the server address above)"]
                                     </div>
                                 }
                                 <div class="control-row">
                                     <span></span>
-                                    <button class="chip" disabled="@(_notifBusy || string.IsNullOrWhiteSpace(_notif.WebhookUrl))"
+                                    <button class="chip" disabled="@(_notifBusy || !WebhookTestable)"
                                             @onclick="SendTestWebhookAsync">
                                         @(_webhookTesting ? T["Sending…"] : T["Send test webhook"])</button>
                                 </div>
@@ -3415,16 +3489,25 @@
                     </span>
                     @if (_playEvent.HasPreview)
                     {
+                        // A copy this browser could not play stays greyed out and leaves the other one on screen.
+                        bool sdDead = PlayCopyDead("preview"), hdDead = PlayCopyDead("clip");
+                        bool sdOn = !sdDead && (hdDead || _playSd);
                         <span class="player-div" aria-hidden="true">|</span>
                         <span class="player-group" title="@T["Recording quality"]">
-                            <button class="chip @(_playSd ? "" : "chip-active")" title="@T["Full-quality main-stream recording"]"
-                                    @onclick="() => SetPlayStreamAsync(sd: false)">HD</button>
-                            <button class="chip @(_playSd ? "chip-active" : "")"
+                            <button class="chip @(sdOn ? "" : "chip-active")" title="@T["Full-quality main-stream recording"]"
+                                    disabled="@hdDead" @onclick="() => SetPlayStreamAsync(sd: false)">HD</button>
+                            <button class="chip @(sdOn ? "chip-active" : "")"
                                     title="@T["Low-res sub-stream recording: smoother fast-forward on slow storage"]"
-                                    @onclick="() => SetPlayStreamAsync(sd: true)">SD</button>
+                                    disabled="@sdDead" @onclick="() => SetPlayStreamAsync(sd: true)">SD</button>
                         </span>
                     }
                 </div>
+                @if (PlayCopyDead("preview") || PlayCopyDead("clip"))
+                {
+                    <div class="player-note">@(PlayCopyDead("preview")
+                        ? T["This browser could not play the SD copy, so HD is showing"]
+                        : T["This browser could not play the HD copy, so SD is showing"])</div>
+                }
             }
             else
             {
@@ -3704,6 +3787,10 @@
         webhookPreset = _notif.WebhookPreset,
         webhookServerAlerts = _notif.WebhookServerAlerts,
         webhookEventAnimation = _notif.WebhookEventAnimation,
+        telegramChatId = _notif.TelegramChatId,
+        telegramTopicId = _notif.TelegramTopicId,
+        telegramChatName = _notif.TelegramChatName,
+        telegramToken = string.IsNullOrEmpty(_telegramToken) ? null : _telegramToken,
         publicUrl = _notif.PublicUrl,
     };
 
@@ -3711,6 +3798,219 @@
     private bool _webhookTesting;
     private bool _alertsAdvanced;
     private string _webhookToken = "";
+    private string _telegramToken = "";
+
+    private bool WebhookIsTelegram => _notif?.WebhookBodyMode == "telegram";
+
+    // Telegram needs no URL: a chat ID and a bot token (stored or typed) are what a test cannot go without.
+    private bool WebhookTestable => _notif != null && (WebhookIsTelegram
+        ? !string.IsNullOrWhiteSpace(_notif.TelegramChatId) && (_notif.HasTelegramToken || !string.IsNullOrWhiteSpace(_telegramToken))
+        : !string.IsNullOrWhiteSpace(_notif.WebhookUrl));
+
+    private ApiTelegramConnect? _tgConnect;
+    private bool _tgConnecting;
+    private string? _tgConnectStatus;
+    private bool _tgConnectError;
+
+    private bool TelegramConnectable => _notif != null && (_notif.HasTelegramToken || !string.IsNullOrWhiteSpace(_telegramToken));
+
+    private string TelegramConnectError(string? kind, string? detail, int strays = 0) => kind switch
+    {
+        "timeout" when strays > 0 => T["Time ran out: messages arrived, but none had the code. Press Connect again and send the message exactly as shown."],
+        "token" => T["Telegram does not accept this bot token. Copy it again from @BotFather."],
+        "webhook" => T["This bot has a webhook set, so its messages go to another service and Neolink cannot see yours. Use a separate bot for Neolink, or enter the chat ID by hand."],
+        "conflict" => T["Another program is already reading this bot's messages (often Home Assistant's Telegram integration). Use a separate bot for Neolink, or enter the chat ID by hand."],
+        "filtered" => T["This bot is set to not pass on messages (another program limited its updates). Use a separate bot for Neolink, or enter the chat ID by hand."],
+        "timeout" => T["No code arrived in time. Press Connect again and send the bot the message shown."],
+        "guesses" => T["Too many wrong codes arrived, so this attempt was ended. Press Connect again for a new code."],
+        "reply" => T.F("The chat was found, but the bot cannot write to it: {0}", detail),
+        "unreachable" => T.F("Could not reach Telegram: {0}", detail),
+        _ => T.F("Telegram answered: {0}", detail),
+    };
+
+    private string TelegramStrayText(ApiTelegramConnect wait) => TelegramStrayLine(wait)
+        + (wait.Strays > 1 ? " " + T.F("{0} messages without the right code so far.", wait.Strays) : "");
+
+    private string TelegramStrayLine(ApiTelegramConnect wait) => T.F(wait.StrayWrong ? "A wrong code arrived from {0}. Send the message exactly as shown here." : wait.StrayType switch
+    {
+        "private" when wait.StrayStart => "{0} pressed Start. Now send the bot the message shown here.",
+        "private" => "A message arrived from {0}, but without the code. Send the message exactly as shown here.",
+        "channel" => "A post arrived in the channel {0}, but without the code. Post the code there to pick that channel.",
+        _ => "A message arrived from {0} in a group, but without the code. Send the group message shown here, with the bot's name in it.",
+    }, wait.StrayFrom);
+
+    private async Task TelegramConnectAsync()
+    {
+        if (_notif == null || _tgConnecting) return;
+        _tgConnecting = true; _tgConnectStatus = null; _tgConnect = null;
+        try
+        {
+            var req = ApiRequest(HttpMethod.Post, "/api/admin/notifications/telegram-connect");
+            req.Content = JsonContent.Create(NotifBody());
+            using var res = await Http.SendAsync(req);
+            var got = await res.Content.ReadFromJsonAsync<ApiTelegramConnect>();
+            if (res.IsSuccessStatusCode && got != null)
+            {
+                _tgConnect = got;
+                _ = WatchTelegramConnectAsync(got);
+            }
+            else if (got?.Kind != "cancelled") // ended by a Disconnect or a newer Connect, whose own message stands
+            {
+                _tgConnectError = true;
+                _tgConnectStatus = TelegramConnectError(got?.Kind,
+                    string.IsNullOrEmpty(got?.Error) ? $"HTTP {(int)res.StatusCode}" : got.Error);
+            }
+        }
+        catch (Exception ex) { _tgConnectError = true; _tgConnectStatus = ex.Message; }
+        finally { _tgConnecting = false; }
+    }
+
+    // Polls the server's wait every two seconds; leaving the form ends the wait there too.
+    private async Task WatchTelegramConnectAsync(ApiTelegramConnect run)
+    {
+        var giveUp = DateTime.UtcNow.AddSeconds(run.SecondsLeft + 30);
+        while (ReferenceEquals(_tgConnect, run))
+        {
+            await Task.Delay(2000);
+            if (!ReferenceEquals(_tgConnect, run)) return;
+            if (_bgStop || !_showServerSettings || !WebhookIsTelegram) { await CancelTelegramConnectAsync(); return; }
+            ApiTelegramConnect? st = null;
+            try
+            {
+                using var res = await Http.SendAsync(ApiRequest(HttpMethod.Get,
+                    $"/api/admin/notifications/telegram-connect?id={Uri.EscapeDataString(run.Id)}"));
+                if (res.IsSuccessStatusCode) st = await res.Content.ReadFromJsonAsync<ApiTelegramConnect>();
+            }
+            catch { /* a missed poll: the next one catches up */ }
+            if (!ReferenceEquals(_tgConnect, run)) return;
+            if (st is { State: "waiting" } || (st == null && DateTime.UtcNow < giveUp))
+            {
+                run.SecondsLeft = st?.SecondsLeft ?? Math.Max(0, run.SecondsLeft - 2);
+                if (st != null) (run.Strays, run.StrayFrom, run.StrayType, run.StrayWrong, run.StrayStart) = (st.Strays, st.StrayFrom, st.StrayType, st.StrayWrong, st.StrayStart);
+                await InvokeAsync(StateHasChanged);
+                continue;
+            }
+            _tgConnect = null;
+            if (st is { State: "connected" } && _notif != null)
+            {
+                _notif.TelegramChatId = st.ChatId;
+                _notif.TelegramTopicId = st.TopicId;
+                _notif.TelegramChatName = st.ChatTitle;
+                _tgConnectError = false;
+                _tgConnectStatus = T.F("Found {0}. The chat ID is filled in: save to connect.",
+                    st.ChatTitle.Length > 0 ? st.ChatTitle : st.ChatId);
+            }
+            else if (st is { State: "failed" })
+            {
+                _tgConnectError = true;
+                _tgConnectStatus = TelegramConnectError(st.Kind, st.Error, st.Strays);
+            }
+            await InvokeAsync(StateHasChanged);
+            return;
+        }
+    }
+
+    private async Task CancelTelegramConnectAsync()
+    {
+        if (_tgConnect is not { } run) return;
+        _tgConnect = null;
+        try
+        {
+            using var res = await Http.SendAsync(ApiRequest(HttpMethod.Delete,
+                $"/api/admin/notifications/telegram-connect?id={Uri.EscapeDataString(run.Id)}"));
+        }
+        catch { /* the server ends a wait nobody asks about */ }
+    }
+
+    private bool _tgDisconnecting;
+
+    // What the server holds, whatever the form says: a stored token with a saved chat is Connected.
+    private (bool Token, string Chat, int Topic, string Name) _tgSaved = (false, "", 0, "");
+
+    private void TelegramSaved(ApiNotifications? saved) => _tgSaved = saved == null ? (false, "", 0, "")
+        : (saved.HasTelegramToken, saved.TelegramChatId, saved.TelegramTopicId, saved.TelegramChatName);
+
+    private bool TelegramConnected => _tgSaved.Token && _tgSaved.Chat.Length > 0;
+
+    private bool TelegramDisconnectable => _tgSaved.Token || _tgSaved.Chat.Length > 0 || _tgSaved.Topic > 0;
+
+    private string TelegramConnectedText
+    {
+        get
+        {
+            var chat = _tgSaved.Name.Length > 0 ? _tgSaved.Name : _tgSaved.Chat;
+            return _tgSaved.Topic > 0 ? T.F("Connected to {0}, topic {1}", chat, _tgSaved.Topic) : T.F("Connected to {0}", chat);
+        }
+    }
+
+    // A chat ID typed by hand is no longer the chat Connect named, unless it is the saved one again.
+    private string TelegramChatText
+    {
+        get => _notif?.TelegramChatId ?? "";
+        set
+        {
+            if (_notif == null || value == _notif.TelegramChatId) return;
+            _notif.TelegramChatId = value ?? "";
+            _notif.TelegramChatName = _notif.TelegramChatId.Trim() == _tgSaved.Chat ? _tgSaved.Name : "";
+        }
+    }
+
+    private bool _tgConfirmDisconnect;
+
+    /// <summary>Disconnect with its confirm step, like Restart.</summary>
+    private RenderFragment TelegramDisconnectButtons => @<text>
+        @if (!_tgConfirmDisconnect)
+        {
+            <button class="chip" disabled="@(_tgDisconnecting || _tgConnecting)" @onclick="() => _tgConfirmDisconnect = true">@T["Disconnect…"]</button>
+        }
+        else
+        {
+            <span class="row-actions">
+                <button class="chip chip-danger" disabled="@_tgDisconnecting" @onclick="DisconnectTelegramAsync">@T["Confirm disconnect"]</button>
+                <button class="chip" @onclick="() => _tgConfirmDisconnect = false">@T["Cancel"]</button>
+            </span>
+        }
+    </text>;
+
+    // Forgets the bot on the server once confirmed; the rest of the form, saved or not, stays as it is.
+    private async Task DisconnectTelegramAsync()
+    {
+        if (_notif == null || _tgDisconnecting) return;
+        _tgConfirmDisconnect = false;
+        _tgDisconnecting = true;
+        _tgConnect = null; // the server ends the wait itself
+        try
+        {
+            using var res = await Http.SendAsync(ApiRequest(HttpMethod.Delete, "/api/admin/notifications/telegram"));
+            var saved = res.IsSuccessStatusCode ? await res.Content.ReadFromJsonAsync<ApiNotifications>() : null;
+            if (saved != null && _notif is { } form)
+            {
+                (form.HasTelegramToken, form.TelegramChatId, form.TelegramTopicId, form.TelegramChatName) = (false, "", 0, "");
+                _telegramToken = "";
+                TelegramSaved(saved);
+                // The baseline is what the server now holds, so only the form's other edits still count as unsaved.
+                var (password, webhookToken) = (_notifPassword, _webhookToken);
+                (_notif, _notifPassword, _webhookToken) = (saved, "", "");
+                _notifSignature = NotifSig();
+                (_notif, _notifPassword, _webhookToken) = (form, password, webhookToken);
+                _tgConnectError = false;
+                _tgConnectStatus = T["Disconnected: the bot token and chat are forgotten here."];
+            }
+            else
+            {
+                _tgConnectError = true;
+                _tgConnectStatus = T.F("Could not disconnect: {0}", $"HTTP {(int)res.StatusCode}");
+            }
+        }
+        catch (Exception ex) { _tgConnectError = true; _tgConnectStatus = ex.Message; }
+        finally { _tgDisconnecting = false; }
+    }
+
+    private string TelegramTopicText
+    {
+        get => _notif is { TelegramTopicId: > 0 } n ? n.TelegramTopicId.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
+        set { if (_notif != null) _notif.TelegramTopicId = int.TryParse(value?.Trim(), out var id) && id > 0 ? id : 0; }
+    }
 
     private string WebhookHeadersText
     {
@@ -3774,6 +4074,12 @@
                 _notif.WebhookBodyTemplate = "{\"text\":\"*{title}*\\n{message}\\n{link}\"}";
                 SetPresetHeaders("Content-Type: application/json");
                 break;
+            case "telegram":
+                _notif.WebhookMethod = "POST";
+                _notif.WebhookBodyMode = "telegram";
+                _notif.WebhookBodyTemplate = "<b>{title}</b>\n{message}\n{link}";
+                SetPresetHeaders();
+                break;
             case "json":
                 _notif.WebhookMethod = "POST";
                 _notif.WebhookBodyMode = "json";
@@ -3792,6 +4098,8 @@
         "discord" => T["Channel settings → Integrations → Webhooks → copy the webhook URL. Snapshots arrive as image attachments."],
         "gotify" => T["Use your server's /message URL with the app token, e.g. https://gotify.example.com/message?token=…"],
         "slack" => T["Create an incoming webhook in Slack and paste its URL. Snapshots are not supported by Slack webhooks."],
+        "telegram" when TelegramConnected => T["With the animated preview on, the event arrives as a GIF in place of the snapshots."],
+        "telegram" => T["Create a bot with @BotFather, paste its token below and press Connect to pick the chat. With the animated preview on, the event arrives as a GIF in place of the snapshots."],
         "json" => T["Sends the full event as JSON (snapshots as base64), for Node-RED, n8n, Home Assistant or your own script."],
         _ => null,
     };
@@ -3855,8 +4163,12 @@
             if (res.IsSuccessStatusCode)
             {
                 _notif = await res.Content.ReadFromJsonAsync<ApiNotifications>();
+                TelegramSaved(_notif);
                 _notifPassword = "";
                 _webhookToken = "";
+                _telegramToken = "";
+                _ = CancelTelegramConnectAsync(); // a wait left running would fill in another chat after the save
+                if (!_tgConnectError || TelegramConnected) _tgConnectStatus = null;
                 _notifSignature = NotifSig(); // saved state is the new baseline
                 _notifError = false;
                 _notifStatus = T["Notification settings saved."];
@@ -5215,6 +5527,8 @@
 
     private async Task LogoutAsync()
     {
+        var tgCancel = CancelTelegramConnectAsync(); // built now, while the session can still sign it
+        if (!_isShell) _ = SignOutOnServerAsync(tgCancel); // the desktop app keeps using its own session
         _authToken = null;
         _authUser = null;
         _authAdmin = false;
@@ -5223,6 +5537,14 @@
         await JS.InvokeVoidAsync("neolink.lsSet", "neolink.auth", "");
         await JS.InvokeVoidAsync("neolink.ssSet", SsoAutoKey, "1"); // signed out on purpose: no automatic way back in
         _showLogin = _authEnabled;
+    }
+
+    /// <summary>Ends the session on the server after any Telegram cancel; the request is built before the token is cleared.</summary>
+    private async Task SignOutOnServerAsync(Task before)
+    {
+        using var req = ApiRequest(HttpMethod.Post, "/api/auth/logout");
+        try { await before; } catch { }
+        try { using var _ = await Http.SendAsync(req); } catch { }
     }
 
     // ------------------------------------------------------------ identity-provider sign-in
@@ -5623,8 +5945,11 @@
         _confirmRestart = false;
         _adminEdits.Clear();
         _adminCams = null; _camEdit = null; _camTestResult = null; _camDeleteConfirm = null;
-        _notif = null; _notifStatus = null; _notifPassword = ""; _webhookToken = "";
-        _emailTestStatus = null; _webhookTestStatus = null;
+        _notif = null; _notifStatus = null; _notifPassword = ""; _webhookToken = ""; _telegramToken = "";
+        _emailTestStatus = null; _webhookTestStatus = null; _tgConnectStatus = null;
+        _tgConfirmDisconnect = false;
+        TelegramSaved(null);
+        _ = CancelTelegramConnectAsync();
         _ai = null; _aiStatus = null; _aiApiKey = ""; _aiAnthropicKey = "";
         _security = null; _securityStatus = null;
         _ssoAdmin = null; _ssoStatus = null; _ssoSecret = ""; _ssoEditUser = null;
@@ -5648,6 +5973,7 @@
             if (nres.IsSuccessStatusCode)
             {
                 _notif = await nres.Content.ReadFromJsonAsync<ApiNotifications>();
+                TelegramSaved(_notif);
                 _notifSignature = NotifSig(); // baseline for the unsaved-change signal
             }
         }
@@ -7216,7 +7542,7 @@
     private string EventArtifactUrl(ApiEvent ev, string kind)
     {
         var url = $"{_server.TrimEnd('/')}/api/events/{Uri.EscapeDataString(ev.Id)}/{kind}{TokenQuery('?')}";
-        return $"{url}{(url.Contains('?') ? '&' : '?')}v={ev.ArtifactVersion}";
+        return $"{url}{(url.Contains('?') ? '&' : '?')}v={(kind == "thumb" ? ev.ArtifactVersion : ev.VideoVersion)}";
     }
 
     /// <summary>A cached snapshot still, used as a live tile's poster so the grid
@@ -7676,6 +8002,18 @@
     private string? PlayerFallback =>
         _playEvent is { HasPreview: true, HasClip: true }
             ? EventArtifactUrl(_playEvent, _playSd ? "clip" : "preview") : null;
+
+    /// <summary>The event copy this browser could not play; the player fell back to the other one.</summary>
+    private string? _playFailedUrl;
+    private bool PlayCopyDead(string kind) =>
+        _playEvent != null && _playFailedUrl == EventArtifactUrl(_playEvent, kind);
+
+    [JSInvokable]
+    public Task OnEventCopyFailed(string url) => InvokeAsync(() =>
+    {
+        _playFailedUrl = url;
+        StateHasChanged();
+    });
 
     private async Task SetPlaySpeedAsync(double s)
     {

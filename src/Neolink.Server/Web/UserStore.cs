@@ -26,6 +26,8 @@ public sealed class UserRecord
     public string? SsoLogin { get; set; }
     /// <summary>"issuer subject" of the provider identity that first signed in as <see cref="SsoLogin"/>.</summary>
     public string? SsoPin { get; set; }
+    /// <summary>Unix seconds: sessions issued at or before it are refused (set when its sign-out list overflows).</summary>
+    public long? RevokedBefore { get; set; }
 }
 
 /// <summary>
@@ -35,16 +37,19 @@ public sealed class UserRecord
 ///
 /// Passwords are stored as PBKDF2-SHA256 (210k iterations, 16-byte random salt,
 /// constant-time comparison): the file is safe to check into a password-manager
-/// era world, nothing recoverable. Sessions are stateless signed tokens:
-/// base64url(name|expiry|pwTag).base64url(HMAC-SHA256(secret, payload)); the
+/// era world, nothing recoverable. Sessions are signed tokens:
+/// base64url(name|expiry|pwTag|nonce).base64url(HMAC-SHA256(secret, payload)); the
 /// pwTag is derived from the current password hash, so changing a password
-/// instantly invalidates that user's outstanding tokens.
+/// instantly invalidates that user's outstanding tokens. Signed-out sessions are
+/// listed in the file until they expire.
 /// </summary>
 public sealed class UserStore
 {
     private const int Iterations = 210_000;
     private const int MaxSettingsBytes = 256 * 1024;
     private static readonly TimeSpan TokenLifetime = TimeSpan.FromDays(30);
+    /// <summary>Signed-out sessions remembered per account; past it the account's older sessions all end instead.</summary>
+    private const int MaxRevokedPerUser = 256;
 
     private readonly string _file;
     private readonly object _gate = new();
@@ -54,6 +59,11 @@ public sealed class UserStore
     private LoginGuardSettings _security = new();
     private SsoSettings _sso = new();
     private List<UserRecord> _users = new();
+    private readonly Notifications.SecretProtector? _protector;
+    /// <summary>A stored client secret this key cannot decrypt, written back untouched until the admin sets a new one.</summary>
+    private string? _ssoSecretUnreadable;
+    /// <summary>Signed-out session ids, kept until the session would have expired anyway.</summary>
+    private Dictionary<string, RevokedSession> _revoked = new();
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -61,9 +71,14 @@ public sealed class UserStore
         WriteIndented = true,
     };
 
+    public sealed record RevokedSession(string Id, string User, long Exp);
+
     private sealed class FileModel
     {
+        /// <summary>Plaintext (base64) token-signing secret: files from 1.2.7 and before, or no usable secret key.</summary>
         public string Secret { get; set; } = "";
+        /// <summary>The same secret encrypted with the state dir's secret key.</summary>
+        public string? ProtectedSecret { get; set; }
         /// <summary>The UI language for anyone who has not chosen one: the sign-in
         /// and first-run screens, and accounts that never picked. Kept here rather
         /// than in config.json so changing it applies live: config edits need a
@@ -76,11 +91,14 @@ public sealed class UserStore
         /// <summary>Identity-provider sign-in; here, not in config.json, so it applies without a restart.</summary>
         public SsoSettings? Sso { get; set; }
         public List<UserRecord> Users { get; set; } = new();
+        public List<RevokedSession>? RevokedSessions { get; set; }
     }
 
-    public UserStore(string stateDir, string? legacyDir = null)
+    /// <summary>With a <paramref name="protector"/>, the token-signing and client secrets are stored encrypted.</summary>
+    public UserStore(string stateDir, string? legacyDir = null, Notifications.SecretProtector? protector = null)
     {
         _file = Path.Combine(stateDir, "users.json");
+        _protector = protector;
         try
         {
             // A relocated state_dir picks the accounts up from the old location once.
@@ -94,20 +112,48 @@ public sealed class UserStore
             if (File.Exists(source))
             {
                 var model = JsonSerializer.Deserialize<FileModel>(File.ReadAllText(source), JsonOpts);
+                bool rewrite = source != _file;
                 if (model != null)
                 {
-                    if (model.Secret.Length > 0) _secret = Convert.FromBase64String(model.Secret);
+                    if (model.ProtectedSecret is { Length: > 0 } sealedSecret)
+                    {
+                        if (_protector?.Unprotect(sealedSecret) is { } plain) _secret = Convert.FromBase64String(plain);
+                        else
+                        {
+                            rewrite = true; // a fresh secret, kept from now on
+                            Log.Warn("users.json: the session-signing secret cannot be decrypted with this secret key " +
+                                     $"({Notifications.SecretProtector.KeyEnvVar} or secret.key changed): everyone signs in again");
+                        }
+                    }
+                    else if (model.Secret.Length > 0) _secret = Convert.FromBase64String(model.Secret);
                     _defaultLanguage = model.DefaultLanguage;
                     _security = model.Security ?? new LoginGuardSettings();
                     _sso = model.Sso ?? new SsoSettings();
+                    if (_sso.ProtectedClientSecret is { Length: > 0 } sealedClient)
+                    {
+                        if (_protector?.Unprotect(sealedClient) is { } plain) _sso.ClientSecret = plain;
+                        else
+                        {
+                            _ssoSecretUnreadable = sealedClient;
+                            Log.Warn("users.json: the identity provider client secret cannot be decrypted with this secret key: " +
+                                     "enter it again under Users");
+                        }
+                    }
+                    _sso.ProtectedClientSecret = null;
                     _users = model.Users;
+                    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    _revoked = (model.RevokedSessions ?? new())
+                        .Where(r => r.Exp >= now && r.Id.Length > 0).DistinctBy(r => r.Id).ToDictionary(r => r.Id);
+                    // Plaintext from an older version is encrypted on first load.
+                    if (CanProtect && (model.Secret.Length > 0 || (model.Sso?.ClientSecret.Length ?? 0) > 0))
+                        rewrite = true;
                 }
-                if (source != _file)
+                if (rewrite)
                 {
                     // A failed migration copy is not a broken account list: the
                     // accounts are loaded and usable from the old location.
                     try { lock (_gate) { SaveLocked(); } }
-                    catch (Exception ex) { Log.Warn($"users.json could not be migrated to {_file}: {ex.Message}"); }
+                    catch (Exception ex) { Log.Warn($"users.json could not be rewritten at {_file}: {ex.Message}"); }
                 }
             }
         }
@@ -265,6 +311,8 @@ public sealed class UserStore
         lock (_gate)
         {
             _sso = settings.Copy();
+            _sso.ProtectedClientSecret = null;
+            if (_sso.ClientSecret.Length > 0) _ssoSecretUnreadable = null;
             SaveLocked();
         }
     }
@@ -300,6 +348,8 @@ public sealed class UserStore
                     && string.Equals(u.SsoLogin, login, StringComparison.OrdinalIgnoreCase)))
                 throw new ArgumentException($"provider login '{login}' already belongs to another account");
             user.SsoLogin = login;
+            // Unpinning restores the password-only tag, so a cut-off keeps the sessions it ended ended.
+            if (user.SsoPin != null) user.RevokedBefore = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 1;
             user.SsoPin = null; // also ends sessions issued while it was pinned
             SaveLocked();
             return true;
@@ -333,6 +383,7 @@ public sealed class UserStore
             var user = Find(name);
             if (user == null) return false;
             user.Hash = HashPassword(password); // also invalidates the user's tokens
+            ForgetRevokedLocked(user.Name);
             SaveLocked();
             return true;
         }
@@ -346,6 +397,7 @@ public sealed class UserStore
             var user = Find(name);
             if (user == null || user.Admin) return false;
             _users.Remove(user);
+            ForgetRevokedLocked(user.Name);
             SaveLocked();
             return true;
         }
@@ -444,14 +496,42 @@ public sealed class UserStore
     public string IssueToken(UserRecord user)
     {
         long expiry = DateTimeOffset.UtcNow.Add(TokenLifetime).ToUnixTimeSeconds();
-        var payload = $"{user.Name}|{expiry}|{SessionTag(user)}";
+        // The random last field makes every session distinct, so one can be signed out alone.
+        var payload = $"{user.Name}|{expiry}|{SessionTag(user)}|{Convert.ToHexString(RandomNumberGenerator.GetBytes(8))}";
         var payloadBytes = Encoding.UTF8.GetBytes(payload);
         var signature = HMACSHA256.HashData(_secret, payloadBytes);
         return $"{Base64Url(payloadBytes)}.{Base64Url(signature)}";
     }
 
-    /// <summary>Returns the token's user when the signature, expiry and password generation all check out.</summary>
-    public UserRecord? ValidateToken(string token)
+    /// <summary>Returns the token's user when the signature, expiry, password generation and sign-out state all check out.</summary>
+    public UserRecord? ValidateToken(string token) => Check(token)?.User;
+
+    /// <summary>Ends this session on the server; false when the token was not a live session.</summary>
+    public bool RevokeToken(string token)
+    {
+        if (Check(token) is not { } s) return false;
+        lock (_gate)
+        {
+            if (!ReferenceEquals(Find(s.User.Name), s.User)) return false; // deleted meanwhile
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach (var gone in _revoked.Values.Where(r => r.Exp < now).Select(r => r.Id).ToList())
+                _revoked.Remove(gone);
+            _revoked[s.Id] = new RevokedSession(s.Id, s.User.Name, s.Expiry);
+            var own = _revoked.Values.Where(r => string.Equals(r.User, s.User.Name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (own.Count > MaxRevokedPerUser)
+            {
+                // Bounded: one cut-off replaces the account's list, ending its sessions issued up to the newest listed one.
+                s.User.RevokedBefore = own.Max(r => r.Exp) - (long)TokenLifetime.TotalSeconds;
+                foreach (var r in own) _revoked.Remove(r.Id);
+            }
+            SaveLocked();
+        }
+        return true;
+    }
+
+    private sealed record Session(UserRecord User, string Id, long Expiry);
+
+    private Session? Check(string token)
     {
         var dot = token.IndexOf('.');
         if (dot <= 0) return null;
@@ -469,17 +549,29 @@ public sealed class UserStore
         if (!CryptographicOperations.FixedTimeEquals(expected, signature))
             return null;
 
+        // Three fields: a session issued by 1.2.7 or before, still honoured.
         var parts = Encoding.UTF8.GetString(payloadBytes).Split('|');
-        if (parts.Length != 3 || !long.TryParse(parts[1], out var expiry))
+        if (parts.Length is not (3 or 4) || !long.TryParse(parts[1], out var expiry))
             return null;
         if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expiry)
             return null;
+        var id = Convert.ToHexString(SHA256.HashData(signature))[..32];
+        long issued = expiry - (long)TokenLifetime.TotalSeconds;
 
         lock (_gate)
         {
             var user = Find(parts[0]);
-            return user != null && SessionTag(user) == parts[2] ? user : null;
+            if (user == null || SessionTag(user) != parts[2] || _revoked.ContainsKey(id)
+                || issued <= user.RevokedBefore)
+                return null;
+            return new Session(user, id, expiry);
         }
+    }
+
+    private void ForgetRevokedLocked(string name)
+    {
+        foreach (var r in _revoked.Values.Where(r => string.Equals(r.User, name, StringComparison.OrdinalIgnoreCase)).ToList())
+            _revoked.Remove(r.Id);
     }
 
     /// <summary>Short fingerprint of the password hash and pinned identity: changing either kills old tokens.</summary>
@@ -512,18 +604,31 @@ public sealed class UserStore
     private UserRecord? Find(string name) =>
         _users.FirstOrDefault(u => string.Equals(u.Name, name, StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>An in-memory key would make the stored secrets unreadable after a restart, so it is not used.</summary>
+    private bool CanProtect => _protector is { KeySource: not "ephemeral" };
+
     private void SaveLocked()
     {
         // The file still holds accounts the admin has to recover; never replace it
         // with what this process managed to read, which is nothing.
         if (_loadFailed) return;
+        var sso = _sso.Copy();
+        var secret = Convert.ToBase64String(_secret);
+        if (sso.ClientSecret.Length == 0) sso.ProtectedClientSecret = _ssoSecretUnreadable;
+        else if (CanProtect)
+        {
+            sso.ProtectedClientSecret = _protector!.Protect(sso.ClientSecret);
+            sso.ClientSecret = "";
+        }
         var model = new FileModel
         {
-            Secret = Convert.ToBase64String(_secret),
+            Secret = CanProtect ? "" : secret,
+            ProtectedSecret = CanProtect ? _protector!.Protect(secret) : null,
             DefaultLanguage = _defaultLanguage,
             Security = _security,
-            Sso = _sso,
+            Sso = sso,
             Users = _users,
+            RevokedSessions = _revoked.Count > 0 ? _revoked.Values.ToList() : null,
         };
         var tmp = _file + ".tmp";
         // The file holds the token-signing secret and every password hash, so it is
@@ -535,6 +640,8 @@ public sealed class UserStore
                 File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             using var w = new StreamWriter(fs);
             w.Write(JsonSerializer.Serialize(model, JsonOpts));
+            w.Flush();
+            fs.Flush(flushToDisk: true); // on disk before the rename, so a crash leaves the old file or the new one
         }
         File.Move(tmp, _file, overwrite: true);
     }

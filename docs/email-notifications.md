@@ -51,9 +51,49 @@ included. Off by default.
   whole event, and on a camera with **Fetch the camera's own copy of each event**
   switched on it shows that copy, which starts before Neolink's own recording
   did. The notification then waits up to 90 seconds for the copy to arrive.
-- **Which presets carry it:** ntfy (as the image), Discord (as the first file)
-  and JSON (as `animation`, base64, with `animationType`; `snapshots` is
-  unchanged). The Slack and Gotify presets send text only.
+- **Which presets carry it:** ntfy (as the image), Discord (as the first file),
+  Telegram (as a GIF that plays in the chat) and JSON (as `animation`, base64,
+  with `animationType`; `snapshots` is unchanged). The Slack and Gotify presets
+  send text only.
 - **Size:** a preview over 8 MB is rebuilt smaller, and left out if it is still
   too large; the webhook then goes out with its snapshots as before. It needs
   ffmpeg, which the Docker image includes.
+
+## Telegram
+
+The **Telegram** webhook preset sends alerts to a chat through your own bot.
+
+1. In Telegram, send `/newbot` to **@BotFather** and copy the token it gives
+   you (`123456:ABC-DEF…`).
+2. Under ⚙ **Server settings → Notifications**, turn on **Send webhook
+   notifications**, pick **Telegram**, paste the **Bot token** and press
+   **Connect**.
+3. In Telegram, open the bot (a new bot shows a **Start** button first: press
+   it) and send it the message Neolink shows (`/start` and a six-character
+   code): the chat ID fills in. Save: the section now reads **Connected to**
+   that chat. Then press **Send test webhook**.
+4. Switch on **Webhook events** on each camera that should notify you.
+
+- **What arrives:** one message per event: the GIF when the animated preview is
+  on, otherwise the snapshots (one photo, or an album of up to ten), with the
+  text as the caption.
+- **Connect** reads the bot's messages for at most five minutes, until the
+  code arrives, and marks what it read as received. A message that comes
+  without the code is named on the screen (sender only, never its text) and
+  answered once by the bot; ten wrong codes end the attempt.
+- **A group or channel:** add the bot to the group and send the group
+  message Neolink shows (`/start@yourbot` and the code) there. For a channel,
+  make the bot an admin and post the code there.
+- **Connect needs the bot to itself.** It cannot run on a bot that has a
+  webhook or that another program reads (Home Assistant's Telegram integration
+  in polling or webhook mode, for one): give Neolink its own bot, or type the
+  chat ID yourself (a number, negative for a group, or `@channelname`).
+- **Topic ID** posts into one topic of a group with topics; leave it empty
+  otherwise.
+- **The bot token** is stored encrypted like the SMTP password and never
+  returned by the API.
+- **Disconnect** forgets the bot token, chat ID and topic ID, so no new
+  Telegram alert goes out until you connect again (to change the chat,
+  disconnect and connect again, or edit the Chat ID). The token itself stays
+  valid: send `/revoke` to **@BotFather** to replace it.
+- The webhook has one target, so Telegram takes the place of ntfy or Discord.

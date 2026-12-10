@@ -3424,6 +3424,167 @@ public static class SelfTest
             AssertEq(frames48.Count, 10); // 4800/3 = 1600 samples out = 10×160
         });
 
+        Test("media reader: \"15wb\" audio between two video frames parses as AAC", () =>
+        {
+            // One ADTS frame: AAC-LC, 16 kHz, mono, 6 payload bytes (13 in all, so the packet is padded).
+            var adts = new byte[] { 0xFF, 0xF1, 0x60, 0x40, 0x01, 0xBF, 0xFC, 1, 2, 3, 4, 5, 6 };
+            var frames = ReadMediaPackets(VideoPacket(true, 0xA1), AudioPacket("15wb", adts), VideoPacket(false, 0xA2));
+            AssertEq(frames.Count, 3);
+            Assert(frames[0] is VideoFrame { Keyframe: true } v0 && v0.Data.All(b => b == 0xA1), "first video frame");
+            Assert(frames[1] is AacFrame, "\"15wb\" parses as AAC");
+            AssertSeq(((AacFrame)frames[1]).Data, adts);
+            var au = Adts.Split(((AacFrame)frames[1]).Data);
+            Assert(au is [{ SampleRate: 16000, Channels: 1, Data.Length: 6 }], "the payload is one ADTS frame");
+            Assert(frames[2] is VideoFrame { Keyframe: false } v2 && v2.Data.All(b => b == 0xA2), "second video frame");
+        });
+
+        Test("media reader: an unknown \"NNwb\" packet is skipped whole and warned about once", () =>
+        {
+            var said = new List<string>();
+            var tap = Log.Tap;
+            Log.Tap = (l, m) => { if (l == LogLevel.Warn && m.Contains("27wb")) lock (said) said.Add(m); };
+            List<MediaFrame> frames;
+            try
+            {
+                // The payload holds a video magic: a byte-by-byte hunt would stop on it.
+                var odd = AudioPacket("27wb", Encoding.ASCII.GetBytes("00dcH264-not-a-frame"));
+                frames = ReadMediaPackets("cam (Main)", VideoPacket(true, 0xB1), odd, odd, odd, VideoPacket(false, 0xB2));
+            }
+            finally { Log.Tap = tap; }
+            AssertEq(frames.Count, 2);
+            Assert(frames[1] is VideoFrame { Keyframe: false } v && v.Data.All(b => b == 0xB2), "the frame after survives");
+            AssertEq(said.Count, 1);
+            Assert(said[0].StartsWith("cam (Main): "), "the warning names the camera and stream");
+        });
+
+        Test("media reader: \"15wb\" without an ADTS header is not published as AAC", () =>
+        {
+            var said = new List<string>();
+            var tap = Log.Tap;
+            Log.Tap = (l, m) => { if (l == LogLevel.Warn && m.Contains("wb\"")) lock (said) said.Add(m); };
+            // An ADTS header further in must not rescue it: the hub would hunt for it.
+            var junk = new byte[] { 0x0A, 0x0B, 0x0C, 0x0D, 0xFF, 0xF1, 0x60, 0x40, 0x01, 0x3F, 0xFC, 1, 2 };
+            List<MediaFrame> frames;
+            try
+            {
+                frames = ReadMediaPackets(VideoPacket(true, 0xC1), AudioPacket("15wb", junk), AudioPacket("15wb", junk),
+                    AudioPacket("11wb", junk), VideoPacket(false, 0xC2));
+                AssertEq(frames.Count, 2);
+                Assert(frames.All(f => f is VideoFrame), "no audio frame comes out");
+                AssertEq(said.Count(m => m.Contains("15wb")), 1);
+                AssertEq(said.Count(m => m.Contains("11wb")), 1);
+
+                // "05wb" keeps its behaviour: the payload is handed on unchecked.
+                frames = ReadMediaPackets(AudioPacket("05wb", junk));
+                Assert(frames is [AacFrame], "\"05wb\" is still AAC whatever it holds");
+                AssertEq(said.Count, 2);
+            }
+            finally { Log.Tap = tap; }
+        });
+
+        Test("media reader: \"11wb\" with the ADPCM sub-header parses as ADPCM, and is dropped when too short", () =>
+        {
+            var frames = ReadMediaPackets(AudioPacket("11wb", new byte[] { 0x00, 0x01, 0x02, 0x00, 9, 8, 7, 6, 5 }),
+                VideoPacket(false, 0xD1));
+            Assert(frames is [AdpcmFrame, VideoFrame], "\"11wb\" parses as ADPCM");
+            AssertSeq(((AdpcmFrame)frames[0]).Data, new byte[] { 9, 8, 7, 6, 5 });
+            for (int n = 0; n <= 3; n++)
+            {
+                frames = ReadMediaPackets(VideoPacket(true, 0xD2), AudioPacket("11wb", new byte[n]), VideoPacket(false, 0xD3));
+                Assert(frames is [VideoFrame { Keyframe: true }, VideoFrame { Keyframe: false }], $"a {n}-byte payload is dropped");
+            }
+        });
+
+        Test("media reader: desync warns at first, then at most once a minute with a count", () =>
+        {
+            var said = new List<string>();
+            var tap = Log.Tap;
+            Log.Tap = (l, m) => { if (l == LogLevel.Warn && m.StartsWith("cam (Sub): ")) lock (said) said.Add(m); };
+            try
+            {
+                var channel = Channel.CreateUnbounded<byte[]>();
+                for (int i = 0; i < 24; i++)
+                {
+                    // Four episodes on the same bytes, then twenty on distinct ones.
+                    channel.Writer.TryWrite(i < 4 ? new byte[] { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE } : new byte[] { (byte)(0x80 + i), 0x11, 0x22, 0x33 });
+                    channel.Writer.TryWrite(VideoPacket(true, (byte)i));
+                }
+                channel.Writer.TryWrite(AudioPacket("27wb", new byte[8]));
+                channel.Writer.TryWrite(VideoPacket(false, 0xD4));
+                channel.Writer.Complete();
+                long now = 5000;
+                var reader = new MediaFrameReader(channel.Reader, "cam (Sub)") { Clock = () => now };
+                void Next() => Assert(reader.ReadFrameAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult() is VideoFrame, "a video frame");
+
+                Next();
+                AssertEq(said.Count, 1);
+                AssertEq(said[0], "cam (Sub): Media stream desynchronized (magic 0xddccbbaa); resynchronizing");
+                now += 1000;
+                Next();
+                Next();
+                AssertEq(said.Count, 1);
+                now += 60_000;
+                Next();
+                AssertEq(said.Count, 2);
+                AssertEq(said[1], "cam (Sub): Media stream desynchronized (magic 0xddccbbaa); resynchronizing (3 times since the last warning)");
+
+                // Desyncs, however many, leave the "NNwb" warnings their room.
+                for (int i = 0; i < 21; i++)
+                    Next();
+                AssertEq(said.Count, 3);
+                Assert(said[2].Contains("\"27wb\""), "the unknown packet type is still reported");
+            }
+            finally { Log.Tap = tap; }
+        });
+
+        Test("media reader: an \"NNwb\" packet whose two sizes differ is hunted past, not skipped by length", () =>
+        {
+            var said = new List<string>();
+            var tap = Log.Tap;
+            Log.Tap = (l, m) => { if (l == LogLevel.Warn && (m.Contains("desynchronized") || m.Contains("wb\""))) lock (said) said.Add(m); };
+            try
+            {
+                var odd = AudioPacket("27wb", new byte[8]);
+                odd[4] = odd[5] = 0xFF; // claims 65535 bytes, far past the end of the stream
+                var aac = AudioPacket("15wb", new byte[] { 0xFF, 0xF1, 0x60, 0x40, 0x01, 0x1F, 0xFC, 1 });
+                aac[6] ^= 1;
+                var frames = ReadMediaPackets(VideoPacket(true, 0xF1), odd, aac, VideoPacket(false, 0xF2));
+                Assert(frames is [VideoFrame { Keyframe: true }, VideoFrame { Keyframe: false }], "both video frames survive, no audio");
+                AssertEq(said.Count, 1);
+                AssertEq(said[0], "Media stream desynchronized (magic 0x62773732); resynchronizing");
+            }
+            finally { Log.Tap = tap; }
+        });
+
+        Test("media reader: one byte per chunk parses the same as whole packets", () =>
+        {
+            static byte[] Data(MediaFrame f) => f switch
+            {
+                VideoFrame v => v.Data,
+                AacFrame a => a.Data,
+                AdpcmFrame p => p.Data,
+                _ => Array.Empty<byte>(),
+            };
+            var packets = new[]
+            {
+                VideoPacket(true, 0xE1),
+                AudioPacket("15wb", new byte[] { 0xFF, 0xF1, 0x60, 0x40, 0x01, 0xBF, 0xFC, 1, 2, 3, 4, 5, 6 }),
+                AudioPacket("27wb", new byte[20]),
+                AudioPacket("11wb", new byte[] { 0x00, 0x01, 0x02, 0x00, 7 }),
+                AudioPacket("15wb", new byte[] { 1, 2, 3 }),
+                VideoPacket(false, 0xE2),
+            };
+            var whole = ReadMediaPackets(packets);
+            var bytewise = ReadMediaPackets(packets.SelectMany(p => p).Select(b => new[] { b }).ToArray());
+            Assert(whole is [VideoFrame, AacFrame, AdpcmFrame, VideoFrame], "whole packets parse as video, AAC, ADPCM, video");
+            AssertEq(bytewise.Count, whole.Count);
+            for (int i = 0; i < whole.Count; i++)
+            {
+                AssertEq(bytewise[i].GetType(), whole[i].GetType());
+                AssertSeq(Data(bytewise[i]), Data(whole[i]));
+            }
+        });
+
         Test("g711 backchannel: decode + RTP depacketize", () =>
         {
             // Zero-crossing companded codes must decode to (near) silence.
@@ -6488,6 +6649,92 @@ public static class SelfTest
                 puller.FeedRtpForTest(Rtp(t, true, new byte[] { 0x41, 0x9A, 0x00, 0x13 }));
             }
             AssertEq(sink.Frames.Count, 3);
+        });
+
+        Test("mp4 header: an overstated H.264 level is lowered to what the picture needs", () =>
+        {
+            // An Elite Duo's real sub stream: 1920x576 with one reference frame, declared level 5.1.
+            var duo = Convert.FromHexString("67640033AC1312A0780499");
+            var pps = Convert.FromHexString("68EE3CB0");
+            AssertEq(H26x.RealisticH264Level(duo), (byte)32);
+            var init = FMp4.BuildInit(VideoCodec.H264, duo, pps, null, 1920, 576);
+            int avcC = init.AsSpan().IndexOf("avcC"u8) + 4;
+            AssertEq(init[avcC + 3], (byte)32);      // AVCLevelIndication
+            AssertEq(init[avcC + 8 + 3], (byte)32);  // level_idc of the embedded SPS
+            AssertEq(FMp4.CodecString(VideoCodec.H264, duo), "avc1.640020");
+            AssertEq(duo[3], (byte)0x33);            // the hub's own SPS is left alone
+            Assert(H26x.TryGetDimensions(VideoCodec.H264, H26x.WithRealisticH264Level(duo), out var w, out var h)
+                && w == 1920 && h == 576, "the lowered SPS still parses to the same size");
+
+            // Honest levels stay: a 2304x1296 main at 5.0 and a 640x360 sub at 2.2.
+            foreach (var b64 in new[] { "Z2QAMqzSAJACjoQAAA+kAAJxoBA=", "Z2QAFqzSAoC/5YQAAA+kAADa+BA=" })
+            {
+                var sps = Convert.FromBase64String(b64);
+                Assert(ReferenceEquals(H26x.WithRealisticH264Level(sps), sps), "an honest level is not rewritten");
+            }
+        });
+
+        Test("serving: an older recording's overstated H.264 level is corrected on the way out, not on disk", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                static (byte, byte) Levels(byte[] mp4)
+                {
+                    int cfg = mp4.AsSpan().LastIndexOf("avcC"u8) + 4;
+                    return (mp4[cfg + 3], mp4[cfg + 11]);
+                }
+                // A file as the writer left it when it copied the camera's level 5.1 through.
+                var init = FMp4.BuildInit(VideoCodec.H264, Convert.FromHexString("67640033AC1312A0780499"),
+                    Convert.FromHexString("68EE3CB0"), null, 1920, 576);
+                int at = init.AsSpan().IndexOf("avcC"u8) + 4;
+                init[at + 3] = init[at + 11] = 0x33;
+                var path = Path.Combine(dir, "old.mp4");
+                using (var fs = File.Create(path))
+                {
+                    fs.Write(init);
+                    for (int i = 0; i < 10; i++)
+                    {
+                        bool key = i % 5 == 0;
+                        var sample = new byte[24];
+                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(sample, 20);
+                        sample[4] = key ? (byte)0x65 : (byte)0x41;
+                        fs.Write(FMp4.BuildFragment((uint)(i + 1), (ulong)(i * 3000), 3000, sample, key));
+                    }
+                }
+
+                // Still fragmented on disk: the synthesized index carries the corrected level.
+                byte[] served;
+                using (var v = Recording.VirtualMp4.Open(path))
+                {
+                    served = new byte[v.Length];
+                    v.ReadExactly(served);
+                }
+                AssertEq(Levels(served), ((byte)32, (byte)32));
+
+                // Classic on disk with the old level in its index: corrected in the served view only.
+                Assert(Recording.ClipWriter.RefinalizeClassic(path), "the file finalizes to the classic layout");
+                var disk = File.ReadAllBytes(path);
+                at = disk.AsSpan().LastIndexOf("avcC"u8) + 4;
+                disk[at + 3] = disk[at + 11] = 0x33;
+                File.WriteAllBytes(path, disk);
+                using (var v = Recording.VirtualMp4.Open(path))
+                {
+                    served = new byte[v.Length];
+                    v.ReadExactly(served);
+                    AssertEq(Levels(served), ((byte)32, (byte)32));
+                    v.Seek(at + 3, SeekOrigin.Begin);
+                    AssertEq(v.ReadByte(), 32); // a ranged read lands on the corrected byte too
+                }
+                served[at + 3] = served[at + 11] = 0x33;
+                Assert(served.AsSpan().SequenceEqual(disk), "nothing else in the served view differs");
+                AssertEq(Levels(File.ReadAllBytes(path)), ((byte)0x33, (byte)0x33));
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
         });
 
         Test("stream hub: an RTSP source's size follows its SPS, a Baichuan's stays as reported", () =>
@@ -9760,6 +10007,643 @@ public static class SelfTest
             }
         });
 
+        Test("telegram: each alert becomes one Bot API call, and only the URL carries the token", () =>
+        {
+            const string token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11";
+            var ev = new Notifications.EventInfo("Drive<way>", new[] { "person" }, DateTime.UtcNow.AddSeconds(-30), 30, Ongoing: false, Id: "ev1");
+            var jpeg = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 9, 9, 0xFF, 0xD9 };
+            var gif = "GIF89a-moving"u8.ToArray();
+            Notifications.EmailAttachment Jpeg(int i) => new($"Driveway-{i}.jpg", "image/jpeg", jpeg);
+            var text = new Notifications.Alert("event:1", false, "subj", "Person: Drive<way>", "body text",
+                Channels: Notifications.AlertChannels.Webhook, Event: ev, Brief: "Person on Drive<way> & co");
+            var s = new Notifications.NotificationSettings
+            {
+                WebhookEnabled = true, WebhookBodyMode = "telegram", TelegramTokenEnc = "enc",
+                TelegramChatId = " -1001234567890 ", PublicUrl = "https://cams.example.com",
+                // Left over from another preset: Telegram mode must never send the token there.
+                WebhookUrl = "https://ntfy.example.com/cams", WebhookInsecureTls = true,
+            };
+            static string Body(HttpRequestMessage r) => r.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            static string Field(string body, string name) => System.Text.RegularExpressions.Regex.Match(body,
+                $"name=\"?{name}\"?[^\r\n]*\r\n(?:[^\r\n]+\r\n)*\r\n(.*?)\r\n--", System.Text.RegularExpressions.RegexOptions.Singleline).Groups[1].Value;
+
+            // No picture: sendMessage, values escaped for Telegram's HTML, the event link last.
+            using (var r = Notifications.TelegramSender.BuildRequest(s, token, text, "selftest"))
+            {
+                AssertEq(r.Method, HttpMethod.Post);
+                AssertEq(r.RequestUri!.ToString(), $"https://api.telegram.org/bot{token}/sendMessage");
+                var form = System.Web.HttpUtility.ParseQueryString(Body(r));
+                AssertEq(form["chat_id"], "-1001234567890");
+                AssertEq(form["parse_mode"], "HTML");
+                AssertEq(form["text"], "<b>Person: Drive&lt;way&gt;</b>\nPerson on Drive&lt;way&gt; &amp; co\nhttps://cams.example.com/events?event=ev1");
+                Assert(form["message_thread_id"] == null, "no topic unless one is set");
+                Assert(!Body(r).Contains(token), "the token is not in the body");
+            }
+
+            // One snapshot: sendPhoto with the text as its caption, in the chosen topic.
+            s.TelegramTopicId = 42;
+            using (var r = Notifications.TelegramSender.BuildRequest(s, token, text with { Attachments = new[] { Jpeg(0) } }, "selftest"))
+            {
+                Assert(r.RequestUri!.AbsolutePath.EndsWith("/sendPhoto", StringComparison.Ordinal), r.RequestUri.AbsolutePath);
+                AssertEq(r.Content!.Headers.ContentType!.MediaType, "multipart/form-data");
+                var body = Body(r);
+                AssertEq(Field(body, "chat_id"), "-1001234567890");
+                AssertEq(Field(body, "message_thread_id"), "42");
+                AssertEq(Field(body, "parse_mode"), "HTML");
+                Assert(Field(body, "caption").StartsWith("<b>Person: Drive&lt;way&gt;</b>", StringComparison.Ordinal), Field(body, "caption"));
+                Assert(body.Contains("name=\"photo\"; filename=\"snapshot.jpg\""), "the photo is a named file part");
+            }
+
+            // Several snapshots: one album of at most ten, the caption on its first photo.
+            using (var r = Notifications.TelegramSender.BuildRequest(s, token,
+                text with { Attachments = Enumerable.Range(0, 25).Select(Jpeg).ToArray() }, "selftest"))
+            {
+                Assert(r.RequestUri!.AbsolutePath.EndsWith("/sendMediaGroup", StringComparison.Ordinal), r.RequestUri.AbsolutePath);
+                var body = Body(r);
+                var media = System.Text.Json.JsonDocument.Parse(Field(body, "media")).RootElement;
+                AssertEq(media.GetArrayLength(), 10);
+                AssertEq(media[0].GetProperty("type").GetString(), "photo");
+                AssertEq(media[9].GetProperty("media").GetString(), "attach://photo9");
+                Assert(media[0].GetProperty("caption").GetString()!.Contains("Drive&lt;way&gt;"), "first photo carries the caption");
+                Assert(!media[1].TryGetProperty("caption", out _), "the other photos carry none");
+                Assert(body.Contains("name=\"photo9\"") && !body.Contains("name=\"photo10\""), "ten files, no more");
+            }
+            AssertEq(string.Join(",", Notifications.TelegramSender.PickEvenly(Enumerable.Range(0, 25).ToList(), 10)), "0,2,5,8,10,13,16,18,21,24");
+
+            // A moving image is the one picture sent, and it plays because its name says GIF.
+            using (var r = Notifications.TelegramSender.BuildRequest(s, token, text with
+            {
+                Attachments = new[] { Jpeg(0), Jpeg(1) },
+                Animation = new Notifications.EmailAttachment("Driveway-event.gif", "image/gif", gif),
+            }, "selftest"))
+            {
+                Assert(r.RequestUri!.AbsolutePath.EndsWith("/sendAnimation", StringComparison.Ordinal), r.RequestUri.AbsolutePath);
+                var body = Body(r);
+                Assert(body.Contains("name=\"animation\"; filename=\"event.gif\"") && body.Contains("GIF89a-moving"), "the GIF is the file");
+                Assert(!body.Contains("snapshot"), "the snapshots stay behind");
+                Assert(Field(body, "caption").Length > 0, "the text rides as the caption");
+            }
+
+            // A caption that would not fit goes as cut plain text: half a tag would be refused outright.
+            s.WebhookBodyTemplate = "<b>{title}</b> {detail}";
+            var (cut, html) = Notifications.TelegramSender.Text(s, text with { Body = new string('x', 3000) }, "selftest", Notifications.TelegramSender.CaptionMax);
+            Assert(!html && cut.Length == Notifications.TelegramSender.CaptionMax && cut.StartsWith("Person: Drive<way> xxx", StringComparison.Ordinal) && cut.EndsWith('…'), cut[..40]);
+            s.WebhookBodyTemplate = "";
+
+            // Telegram rejected the HTML: the same text goes again with the tags taken out.
+            s.WebhookBodyTemplate = "<b>{title}</b> <oops> {message}";
+            using (var r = Notifications.TelegramSender.BuildRequest(s, token, text, "selftest", plain: true))
+            {
+                var form = System.Web.HttpUtility.ParseQueryString(Body(r));
+                AssertEq(form["text"], "Person: Drive<way>  Person on Drive<way> & co");
+                Assert(form["parse_mode"] == null, "plain text carries no parse mode");
+            }
+            s.WebhookBodyTemplate = "";
+            AssertEq(Notifications.TelegramSender.Escape("a\"b<c>&"), "a&quot;b&lt;c&gt;&amp;");
+            s.WebhookBodyTemplate = "{detail}";
+            var (pair, _) = Notifications.TelegramSender.Text(s, text with { Body = new string('x', 1022) + "\U0001F600" + new string('y', 50) },
+                "selftest", Notifications.TelegramSender.CaptionMax);
+            Assert(pair.Length == 1023 && pair.EndsWith("x…", StringComparison.Ordinal), "the cut never leaves half an emoji");
+            s.WebhookBodyTemplate = "";
+
+            // Only its own setting names a self-hosted Bot API server, and only that turns certificate checks off.
+            Assert(!Notifications.WebhookSender.InsecureTls(s), "Telegram's own servers are always verified");
+            s.TelegramApiUrl = "http://127.0.0.1:8081/";
+            using (var r = Notifications.TelegramSender.BuildRequest(s, token, text, "selftest"))
+                AssertEq(r.RequestUri!.ToString(), $"http://127.0.0.1:8081/bot{token}/sendMessage");
+            Assert(Notifications.WebhookSender.InsecureTls(s), "a self-hosted server may use the opt-in");
+            AssertEq(Notifications.Notifier.WebhookHost(s), "http://127.0.0.1");
+            s.TelegramApiUrl = "ftp://x/";
+            try { Notifications.TelegramSender.BuildRequest(s, token, text, "selftest").Dispose(); Assert(false, "a non-http server address must be refused"); }
+            catch (InvalidOperationException ex) { Assert(ex.Message.Contains("Bot API server"), ex.Message); }
+            s.TelegramApiUrl = "";
+
+            // Incomplete or malformed setup is a message for the user, never a request.
+            foreach (var bad in new[] { "", "not-a-token", "123456:short", $"{token}/../x", $"{token}?a=b" })
+                try { Notifications.TelegramSender.BuildRequest(s, bad, text, "selftest").Dispose(); Assert(false, $"token '{bad}' must be refused"); }
+                catch (InvalidOperationException ex) { Assert(ex.Message.Contains("bot token"), ex.Message); }
+            foreach (var bad in new[] { "", "my chat", "12a", "@" })
+            {
+                s.TelegramChatId = bad;
+                try { Notifications.TelegramSender.BuildRequest(s, token, text, "selftest").Dispose(); Assert(false, $"chat '{bad}' must be refused"); }
+                catch (InvalidOperationException ex) { Assert(ex.Message.Contains("chat ID", StringComparison.OrdinalIgnoreCase), ex.Message); }
+            }
+            s.TelegramChatId = "@my_channel";
+            using (var r = Notifications.TelegramSender.BuildRequest(s, token, text, "selftest"))
+                AssertEq(System.Web.HttpUtility.ParseQueryString(Body(r))["chat_id"], "@my_channel");
+
+            // Ready means a stored token and a chat, with no URL needed; the log names no host with a secret in it.
+            Assert(Notifications.Notifier.WebhookReady(s), "token + chat ID is a complete Telegram setup");
+            Assert(!Notifications.Notifier.WebhookReady(new Notifications.NotificationSettings
+                { WebhookEnabled = true, WebhookBodyMode = "telegram", TelegramChatId = "1" }), "no stored token, not ready");
+            Assert(!Notifications.Notifier.WebhookReady(new Notifications.NotificationSettings
+                { WebhookEnabled = true, WebhookBodyMode = "telegram", TelegramTokenEnc = "enc" }), "no chat ID, not ready");
+            Assert(!Notifications.Notifier.WebhookReady(new Notifications.NotificationSettings
+                { WebhookEnabled = true, WebhookBodyMode = "telegram", TelegramChatId = "1", WebhookTokenEnc = "enc" }),
+                "another target's access token is not a bot token");
+            AssertEq(Notifications.Notifier.WebhookHost(s), "Telegram");
+            Assert(s.Clone() is { TelegramChatId: "@my_channel", TelegramTopicId: 42, TelegramTokenEnc: "enc", TelegramApiUrl: "" },
+                "telegram knobs ride Clone");
+
+            AssertEq(Notifications.TelegramSender.Describe(400, """{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"""),
+                "Telegram answered 400: Bad Request: chat not found (check the chat ID, and that the bot was started or added to that chat)");
+            Assert(Notifications.TelegramSender.Describe(401, """{"ok":false,"error_code":401,"description":"Unauthorized"}""").EndsWith("(check the bot token)", StringComparison.Ordinal), "401 points at the token");
+            AssertEq(Notifications.TelegramSender.Describe(502, "<html>Bad Gateway</html>"), "Telegram answered 502: <html>Bad Gateway</html>");
+        });
+
+        Test("telegram: an alert travels the queue to the Bot API, and a refusal is reported without the token", () =>
+        {
+            const string token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11";
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            using var stop = new CancellationTokenSource();
+            var logged = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var priorTap = Log.Tap;
+            try
+            {
+                // A stand-in Bot API: keeps each request, answers with whatever is queued (200 when nothing is).
+                server.Start();
+                int port = ((System.Net.IPEndPoint)server.LocalEndpoint).Port;
+                var received = new System.Collections.Concurrent.BlockingCollection<(string Head, string Body)>();
+                var answers = new System.Collections.Concurrent.ConcurrentQueue<(int Status, string Json)>();
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (true)
+                        {
+                            using var client = await server.AcceptTcpClientAsync(stop.Token);
+                            var stream = client.GetStream();
+                            var all = new List<byte>();
+                            var chunk = new byte[65536];
+                            int headEnd = -1, length = 0;
+                            while (headEnd < 0 || all.Count < headEnd + 4 + length)
+                            {
+                                int n = await stream.ReadAsync(chunk, stop.Token);
+                                if (n <= 0) break;
+                                all.AddRange(chunk.AsSpan(0, n).ToArray());
+                                if (headEnd >= 0) continue;
+                                headEnd = Encoding.ASCII.GetString(all.ToArray()).IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                if (headEnd < 0) continue;
+                                var m = System.Text.RegularExpressions.Regex.Match(Encoding.ASCII.GetString(all.ToArray(), 0, headEnd),
+                                    @"Content-Length:\s*(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                                length = m.Success ? int.Parse(m.Groups[1].Value) : 0;
+                            }
+                            var (status, json) = answers.TryDequeue(out var a) ? a : (200, """{"ok":true,"result":{}}""");
+                            var payload = Encoding.UTF8.GetBytes(json);
+                            await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n"), stop.Token);
+                            await stream.WriteAsync(payload, stop.Token);
+                            var bytes = all.ToArray();
+                            received.Add((Encoding.ASCII.GetString(bytes, 0, Math.Max(0, headEnd)),
+                                Encoding.Latin1.GetString(bytes, Math.Min(bytes.Length, headEnd + 4), Math.Max(0, bytes.Length - headEnd - 4))));
+                        }
+                    }
+                    catch { /* stopped */ }
+                });
+
+                var store = new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir));
+                var settings = new Notifications.NotificationSettings
+                {
+                    WebhookEnabled = true,
+                    TelegramApiUrl = $"http://127.0.0.1:{port}/telegram",
+                    WebhookBodyMode = "telegram",
+                    TelegramChatId = "4242",
+                };
+                Assert(!Notifications.Notifier.WebhookReady(settings), "not ready before the token is stored");
+                store.Save(settings, null, null, $"  {token} ");
+                AssertEq(store.TelegramToken(), token);
+                AssertEq(store.WebhookToken(), "");
+                Assert(store.HasTelegramToken && !store.HasWebhookToken, "the bot token has its own slot, never the Bearer one");
+                Assert(!File.ReadAllText(Path.Combine(dir, "notifications.json")).Contains("ABC-DEF1234"), "bot token never plaintext on disk");
+                Assert(Notifications.Notifier.WebhookReady(store.Snapshot()), "ready once the token is stored");
+
+                Log.Tap = (_, msg) => logged.Enqueue(msg);
+                var notifier = new Notifications.Notifier(store, "selftest");
+                _ = Task.Run(() => notifier.RunAsync(stop.Token));
+
+                // The queued path: an event with its moving image arrives as sendAnimation.
+                var ev = new Notifications.EventInfo("Driveway", new[] { "person" }, DateTime.UtcNow.AddSeconds(-30), 30, Ongoing: false);
+                var alert = new Notifications.Alert("event:1", false, "Driveway: person", "Person: Driveway", "body text",
+                    Channels: Notifications.AlertChannels.Webhook, Event: ev, Brief: "Person on Driveway at 14:32",
+                    Animation: new Notifications.EmailAttachment("Driveway-event.gif", "image/gif", "GIF89a-moving"u8.ToArray()));
+                Assert(notifier.Send(alert), "a ready Telegram target takes the alert");
+                Assert(received.TryTake(out var sent, TimeSpan.FromSeconds(30)), "the Bot API call must arrive");
+                Assert(sent.Head.StartsWith($"POST /telegram/bot{token}/sendAnimation ", StringComparison.Ordinal), sent.Head.Split('\r')[0].Replace(token, "(token)"));
+                Assert(!sent.Head.Contains("Authorization:", StringComparison.OrdinalIgnoreCase), "no Bearer header on a Telegram call");
+                Assert(sent.Body.Contains("4242") && sent.Body.Contains("GIF89a-moving") && sent.Body.Contains("Person on Driveway at 14:32"),
+                    "chat, GIF and caption all in the one request");
+
+                // The test button with unsaved settings and the stored token: accepted is null.
+                AssertEq(notifier.SendTestWebhookAsync(settings, null, CancellationToken.None).GetAwaiter().GetResult(), null);
+                Assert(received.TryTake(out var test, TimeSpan.FromSeconds(30)) && test.Head.StartsWith($"POST /telegram/bot{token}/sendMessage ", StringComparison.Ordinal),
+                    "the test is a plain sendMessage");
+
+                // A refusal comes back as Telegram's own words plus a hint; a token echoed by a proxy is blanked.
+                answers.Enqueue((400, """{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"""));
+                var err = notifier.SendTestWebhookAsync(settings, null, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(err != null && err.Contains("chat not found") && err.Contains("check the chat ID"), err ?? "(accepted)");
+                answers.Enqueue((404, $"no route for /bot{token}/sendMessage"));
+                err = notifier.SendTestWebhookAsync(settings, null, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(err != null && !err.Contains(token) && err.Contains("(bot token)") && err.Contains("check the bot token"), (err ?? "(accepted)").Replace(token, "(LEAKED)"));
+                // A long error page that echoes the URL: the token is blanked before the text is shortened.
+                answers.Enqueue((404, "<html><head><title>404 Not Found</title></head><body><h1>Not Found</h1><p>The requested URL "
+                    + new string('x', 60) + $" /telegram/bot{token}/sendMessage was not found on this server.</p></body></html>"));
+                err = notifier.SendTestWebhookAsync(settings, null, CancellationToken.None).GetAwaiter().GetResult();
+                Assert(err != null && !err.Contains(token[..12]) && !err.Contains("ABC-DEF"), (err ?? "(accepted)").Replace("ABC-DEF", "(LEAKED)"));
+                Assert(notifier.SendTestWebhookAsync(settings, null, CancellationToken.None, "nonsense").GetAwaiter().GetResult()!.Contains("bot token"),
+                    "a malformed token is refused before anything is sent");
+                Assert(notifier.SendTestWebhookAsync(settings, "tk_other_target", CancellationToken.None, "").GetAwaiter().GetResult()!.Contains("bot token"),
+                    "an access token for another target is never tried as the bot token");
+                received.TryTake(out _, TimeSpan.FromSeconds(5)); received.TryTake(out _, TimeSpan.FromSeconds(5)); received.TryTake(out _, TimeSpan.FromSeconds(5));
+
+                // HTML Telegram cannot parse is sent again as plain text instead of being lost.
+                answers.Enqueue((400, """{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Unsupported start tag \"oops\" at byte offset 12"}"""));
+                AssertEq(notifier.SendTestWebhookAsync(settings, null, CancellationToken.None).GetAwaiter().GetResult(), null);
+                Assert(received.TryTake(out var asHtml, TimeSpan.FromSeconds(30)) && asHtml.Body.Contains("parse_mode=HTML"), "first as HTML");
+                Assert(received.TryTake(out var asPlain, TimeSpan.FromSeconds(30)) && !asPlain.Body.Contains("parse_mode"), "then as plain text");
+
+                // The queued path logs a failure and survives it, and no log line ever holds the token.
+                answers.Enqueue((403, $"{{\"ok\":false,\"error_code\":403,\"description\":\"Forbidden: bot was blocked by the user {token}\"}}"));
+                Assert(notifier.Send(alert with { Animation = null }), "queued");
+                Assert(received.TryTake(out _, TimeSpan.FromSeconds(30)), "the refused call was made");
+                Assert(notifier.Send(alert with { Animation = null }), "queued again");
+                Assert(received.TryTake(out _, TimeSpan.FromSeconds(30)), "the loop outlives a refusal");
+                var until = DateTime.UtcNow.AddSeconds(10);
+                while (DateTime.UtcNow < until && !logged.Any(l => l.Contains("Notification webhook failed"))) Thread.Sleep(50);
+                Assert(logged.Any(l => l.Contains("Notification webhook failed") && l.Contains("via http://127.0.0.1:") && l.Contains("Forbidden")),
+                    "the refusal is logged with its cause");
+                Assert(!logged.Any(l => l.Contains(token) || l.Contains("ABC-DEF1234")), "the bot token never reaches the log");
+            }
+            finally
+            {
+                Log.Tap = priorTap;
+                stop.Cancel();
+                try { server.Stop(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+        Test("telegram connect: a one-time code finds the chat, and the bot is read only while it waits", () =>
+        {
+            const string token = FakeTelegram.Token;
+            static System.Text.Json.JsonElement U(string json)
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                return doc.RootElement.Clone();
+            }
+            static string Msg(string text, string chat = """{"id":4242,"type":"private","first_name":"Ada"}""", string extra = "") =>
+                $"{{\"update_id\":1,\"message\":{{\"message_id\":1,\"chat\":{chat},\"text\":{System.Text.Json.JsonSerializer.Serialize(text)}{extra}}}}}";
+
+            // The code counts however it is typed: after /start, after /start@bot (a group), after "start", or alone, in any case.
+            Notifications.TelegramConnect.Chat? M(string update) => Notifications.TelegramConnect.Match(U(update), "K7Q2M9", "neo_test_bot");
+            AssertEq(M(Msg("/start K7Q2M9"))!.Id, "4242");
+            AssertEq(M(Msg("/start K7Q2M9"))!.Title, "Ada");
+            AssertEq(M(Msg("/start@Neo_Test_Bot K7Q2M9\n"))!.Id, "4242");
+            Assert(M(Msg("start k7q2m9")) != null && M(Msg("  k7q2M9 ")) != null && M(Msg("/START k7q2m9")) != null
+                   && M(Msg("Start\tK7Q2M9")) != null, "typed by hand");
+            Assert(M(Msg("/start@other_bot K7Q2M9")) == null, "a Start meant for another bot");
+            Assert(M(Msg("/start")) == null && M(Msg("/start K7Q2M8")) == null && M(Msg("/start K7Q2M9 extra")) == null
+                   && M(Msg("say /start K7Q2M9")) == null && M(Msg("/startK7Q2M9")) == null && M(Msg("/help K7Q2M9")) == null
+                   && M(Msg("K7Q2M9 please")) == null && M(Msg("K7Q2M")) == null, "no code, a wrong code, or more than the code");
+            Assert(M("""{"update_id":1,"message":{"message_id":1,"chat":{"id":1,"type":"private"},"photo":[]}}""") == null
+                   && M("""{"update_id":1,"edited_message":{"chat":{"id":1,"type":"private"},"text":"/start K7Q2M9"}}""") == null,
+                "a message without text, or an edited one");
+            var post = M("""{"update_id":1,"channel_post":{"message_id":1,"chat":{"id":-1009,"type":"channel","title":"Cams"},"text":"k7q2m9"}}""")!;
+            Assert(post.Id == "-1009" && post.Title == "Cams" && post.Type == "channel" && post.TopicId == 0, "a channel post connects the channel");
+            var inTopic = M(Msg("/start@neo_test_bot K7Q2M9", """{"id":-1001234,"type":"supergroup","title":"Home"}""",
+                ""","message_thread_id":9,"is_topic_message":true"""))!;
+            Assert(inTopic.Id == "-1001234" && inTopic.TopicId == 9, "a Start inside a forum topic picks the topic");
+            AssertEq(M(Msg("/start K7Q2M9", """{"id":-1001234,"type":"supergroup","title":"Home"}""", ""","message_thread_id":9"""))!.TopicId, 0);
+            AssertEq(M(Msg("/start K7Q2M9", """{"id":-5,"type":"group","title":" Ho\u202Eme\u0007 cams "}"""))!.Title, "Home cams");
+            Assert(Notifications.TelegramConnect.Plain("a\u200Db\u200Bc", 9) == "a\u200Dbc" && Notifications.TelegramConnect.Plain("ab\U0001F600", 3) == "ab"
+                   && Notifications.TelegramConnect.Plain("ab\U0001F600", 4) == "ab\U0001F600", "joiners stay, and a cut never splits a pair");
+
+            // What is heard of a message that has no code: who sent it and whether it was a /start, never its text.
+            Notifications.TelegramConnect.Heard? H(string update) => Notifications.TelegramConnect.Hear(U(update), "neo_test_bot");
+            Assert(H(Msg("/start")) is { Bare: true } && H(Msg("/start@neo_test_bot")) is { Bare: true } && H(Msg("/start K7Q 2M9")) is { Start: true, Bare: false, Said: "" }
+                   && H(Msg("/start K7Q2M8")) is { Bare: false } && H(Msg("start")) is { Bare: false }, "only a Start with nothing after it is the Start button");
+            Assert(H(Msg("hi there")) is { Said: "", Start: false } && H(Msg("/start")) is { Said: "", Start: true }
+                   && H(Msg("/start@neo_test_bot")) is { Start: true } && H(Msg("start")) is { Said: "START", Start: false }, "plain talk, a bare Start");
+            Assert(H(Msg("/start@other_bot")) == null && H(Msg("/help@other_bot K7Q2M9")) == null, "a command for another bot is not heard");
+            Assert(H("""{"update_id":1,"message":{"message_id":1,"chat":{"id":1,"type":"private"},"photo":[]}}""") is { Said: "" }
+                   && H("""{"update_id":1,"message":{"message_id":1,"chat":{"id":-5,"type":"group","title":"Home"},"new_chat_members":[]}}""") == null,
+                "a photo is a message without the code, a service message is none at all");
+            AssertEq(H(Msg("hi", extra: ""","from":{"id":7,"first_name":"Sam","last_name":"Lee","username":"samlee"}"""))!.From, "Sam Lee (@samlee)");
+            AssertEq(H(Msg("hi", extra: ""","from":{"id":7,"username":"samlee"}"""))!.From, "@samlee");
+            AssertEq(H(Msg("hi", extra: ""","from":{"id":7,"first_name":"Sam\u0007\nLee"}"""))!.From, "SamLee");
+            AssertEq(H(Msg("hi"))!.From, "Ada");
+            AssertEq(H("""{"update_id":1,"channel_post":{"message_id":1,"chat":{"id":-1009,"type":"channel","title":"Cams"},"text":"hello"}}""")!.From, "Cams");
+            AssertEq(H(Msg("hi", extra: ""","from":{"id":7,"first_name":"Sa\u202E\u200Bmm\u2028y"}"""))!.From, "Sammy");
+            Assert(H("""{"update_id":1,"message":{"message_id":1,"chat":{"id":1,"type":"private"},"poll":{}}}""") is { Said: "" }, "a poll is a message too");
+
+            // Only a mix of digits and letters is code-shaped, so no ordinary word or number counts as a guess.
+            static bool Shaped(string said) => Notifications.TelegramConnect.Shaped(said);
+            Assert(Shaped("K7Q2M9") && !Shaped("THANKS") && !Shaped("CAMERA") && !Shaped("234567") && !Shaped("K7Q2M") && !Shaped("K7Q2M9A")
+                   && !Shaped("K7Q2MO") && !Shaped("k7q2m9"), "what could be a code");
+
+            static bool Until(Func<bool> done, int seconds = 15)
+            {
+                var end = DateTime.UtcNow.AddSeconds(seconds);
+                while (DateTime.UtcNow < end) { if (done()) return true; Thread.Sleep(20); }
+                return done();
+            }
+            using var fake = new FakeTelegram();
+            using var http = new HttpClient();
+            var s = new Notifications.NotificationSettings { WebhookBodyMode = "telegram", TelegramApiUrl = fake.Url };
+            var connect = new Notifications.TelegramConnect("selftest") { PollSeconds = 1, RetryPause = TimeSpan.FromMilliseconds(100) };
+            var logged = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var priorTap = Log.Tap;
+            Log.Tap = (_, msg) => logged.Enqueue(msg);
+            try
+            {
+                Notifications.TelegramConnect.Started Start(string? with = null, Notifications.NotificationSettings? to = null) =>
+                    connect.StartAsync(to ?? s, with ?? token, http, CancellationToken.None).GetAwaiter().GetResult();
+                string Refused(string? with = null, Notifications.NotificationSettings? to = null)
+                {
+                    try { Start(with, to); return "(started)"; }
+                    catch (Notifications.TelegramConnectException ex)
+                    {
+                        Assert(!ex.Message.Contains("ABC-DEF"), "no refusal carries the token");
+                        return ex.Kind;
+                    }
+                }
+                static string CodeOf(Notifications.TelegramConnect.Started st) => st.Code;
+                void Quiet(string why)
+                {
+                    Thread.Sleep(200); // a call already on the wire lands first
+                    int polls = fake.Count("getUpdates");
+                    Thread.Sleep(1300);
+                    Assert(fake.Count("getUpdates") == polls, why);
+                }
+
+                // What the bot already held (a plain Start, a stranger's guess) is stepped over: no answer, no notice, not a guess.
+                fake.Say(7, "/start");
+                for (int i = 0; i < 240; i++) fake.Say(8, "/start AAAAA2");
+                var st = Start($"  {token} ");
+                Assert(fake.Count("getUpdates") >= 1 && fake.Calls.First(c => c.Method == "getUpdates").Body.Contains("offset=-1")
+                       && fake.Pending <= 1, "one call forgets the whole backlog");
+                Assert(st.BotName == "Neo Test" && st.BotUsername == "neo_test_bot" && st.Seconds == 300, "getMe names the bot");
+                var code = CodeOf(st);
+                Assert(System.Text.RegularExpressions.Regex.IsMatch(code, @"\A[2-9A-HJKMNP-Z]{6}\z") && Shaped(code),
+                    "six characters, none that reads as another, digits and letters both");
+                AssertEq(connect.Current(st.Id).State, "waiting");
+                Assert(connect.Current(st.Id).SecondsLeft is > 290 and <= 300, "the window counts down from five minutes");
+                AssertEq(connect.Current("someone-else").State, "none");
+                AssertEq(connect.Current(null).State, "none");
+                Assert(Until(() => fake.Pending == 0), "the backlog is read past");
+                Assert(connect.Current(st.Id) is { State: "waiting", Strays: 0 } && fake.Count("sendMessage") == 0, "what came before the code existed is not answered");
+
+                // No silent waiting: a message without the code is named on the screen (its sender, never its text)
+                // and answered once per chat; a group is answered only for a /start, a channel never.
+                bool Strays(int n) => Until(() => connect.Current(st.Id).Strays == n);
+                int Told(long chat) => fake.Calls.Count(c => c.Method == "sendMessage" && c.Body.Contains($"chat_id={chat}&"));
+                fake.Say(31, "s3cret chatter");
+                Assert(Strays(1) && Until(() => Told(31) == 1), "the sender is pointed at the code");
+                var stray = connect.Current(st.Id);
+                Assert(stray.State == "waiting" && stray.StrayFrom == "Ada Lovelace (@ada)" && stray.StrayType == "private" && !stray.StrayWrong,
+                    $"{stray.StrayFrom} {stray.StrayType}");
+                Assert(fake.Calls.Any(c => c.Method == "sendMessage" && c.Body.Contains("setup+code") && c.Body.Contains("Send+the+message+shown")
+                                    && !c.Body.Contains("selftest")), "without naming the server");
+                fake.Say(31, "/start");
+                Assert(Strays(2) && connect.Current(st.Id) is { StrayStart: true, StrayWrong: false }, "a bare Start (a new bot's Start button) is told apart");
+                fake.Say(31, "/start not the code");
+                Assert(Strays(3) && connect.Current(st.Id) is { StrayStart: false, StrayWrong: false }, "a Start with words after it is not the Start button");
+                fake.Say(32, "/start WRONG1");
+                Assert(Strays(4) && Until(() => Told(32) == 1) && Told(31) == 1 && !connect.Current(st.Id).StrayStart, "one answer per chat");
+                string InGroup(string text) => "\"message\":{\"message_id\":6,\"from\":{\"id\":9,\"first_name\":\"Sam\"},"
+                    + "\"chat\":{\"id\":-77,\"type\":\"group\",\"title\":\"Home\"},\"text\":\"" + text + "\"}";
+                fake.Push(InGroup("dinner at eight?"));
+                Assert(Strays(5) && connect.Current(st.Id) is { StrayFrom: "Sam", StrayType: "group" }, "a group's own talk shows on the screen");
+                fake.Push(InGroup("/start@other_bot"));
+                fake.Push("\"message\":{\"message_id\":7,\"chat\":{\"id\":-77,\"type\":\"group\",\"title\":\"Home\"},\"new_chat_members\":[]}");
+                fake.Push("\"channel_post\":{\"message_id\":8,\"chat\":{\"id\":-1009,\"type\":\"channel\",\"title\":\"Cams\"},\"text\":\"hello\"}");
+                Assert(Strays(6) && connect.Current(st.Id) is { StrayFrom: "Cams", StrayType: "channel" }, "another bot's command and a service message are not counted");
+                fake.Push(InGroup("/start"));
+                Assert(Strays(7) && connect.Current(st.Id) is { StrayStart: false, StrayType: "group" }, "a bare Start in a group is not the Start button");
+                fake.Push("\"message\":{\"message_id\":9,\"from\":{\"id\":33,\"first_name\":\"Cy\"},\"chat\":{\"id\":33,\"type\":\"private\"},\"sticker\":{}}");
+                Assert(Strays(8) && Until(() => Told(33) == 1) && Told(-77) == 1 && Told(-1009) == 0, "a group hears back for a Start, a channel never");
+                fake.Push("\"message\":{\"message_id\":10,\"message_thread_id\":4,\"is_topic_message\":true,\"from\":{\"id\":9,\"first_name\":\"Sam\"},"
+                    + "\"chat\":{\"id\":-1005555,\"type\":\"supergroup\",\"title\":\"Forum\"},\"text\":\"/start@neo_test_bot\"}");
+                Assert(Strays(9) && Until(() => fake.Calls.Any(c => c.Method == "sendMessage" && c.Body.Contains("chat_id=-1005555&") && c.Body.Contains("message_thread_id=4"))),
+                    "a Start without the code inside a topic is answered in that topic");
+                Thread.Sleep(200);
+                AssertEq(fake.Count("sendMessage"), 5);
+
+                // The Start with the code: chat found, the bot says so, and the message after it (same answer) is left unread.
+                fake.Together(() => { fake.Say(4242, $"/start {code}"); fake.Say(4242, "hello, anyone?"); });
+                Assert(Until(() => connect.Current(st.Id).State == "connected"), "the code connects its chat");
+                var done = connect.Current(st.Id);
+                Assert(done.ChatId == "4242" && done.ChatTitle == "Ada Lovelace" && done.ChatType == "private" && done.TopicId == 0 && done.SecondsLeft == 0,
+                    $"{done.ChatId} {done.ChatTitle} {done.ChatType}");
+                Assert(Until(() => fake.Calls.Any(c => c.Method == "sendMessage" && c.Body.Contains("chat_id=4242")
+                                                       && c.Body.Contains("Connected+to+Neolink") && c.Body.Contains("selftest"))), "the bot confirms in the chat");
+                Quiet("nothing reads the bot once the chat is found");
+                AssertEq(fake.Pending, 1);
+                Assert(!fake.Calls.Any(c => c.Body.Contains("allowed_updates")), "the bot's update filter is never rewritten");
+                Assert(fake.Calls.All(c => c.Method is "getMe" or "getWebhookInfo" or "getUpdates" or "sendMessage"), "no other method, deleteWebhook least of all");
+
+                // A new attempt has a new code; the old one, and the old attempt's id, are dead. A group's message names the bot.
+                var st2 = Start();
+                var code2 = CodeOf(st2);
+                Assert(code2 != code && st2.Id != st.Id && connect.Current(st.Id).State == "none", "one attempt at a time, each with its own code");
+                fake.Say(9, $"/start {code}");
+                fake.Push("\"message\":{\"message_id\":5,\"message_thread_id\":9,\"is_topic_message\":true,"
+                    + "\"chat\":{\"id\":-1001234,\"type\":\"supergroup\",\"title\":\"Home\"},\"text\":\"/start@neo_test_bot " + code2 + "\"}");
+                Assert(Until(() => connect.Current(st2.Id).State == "connected"), "a group Start connects the group");
+                var group = connect.Current(st2.Id);
+                Assert(group.ChatId == "-1001234" && group.ChatTitle == "Home" && group.TopicId == 9, $"{group.ChatId} {group.TopicId}");
+                Assert(fake.Calls.Any(c => c.Method == "sendMessage" && c.Body.Contains("chat_id=-1001234") && c.Body.Contains("message_thread_id=9")),
+                    "the reply goes to the topic");
+
+                // A Connect during a wait replaces it: the first code is dead, and only its own id can cancel a wait.
+                var stA = Start();
+                var stB = Start();
+                Assert(connect.Current(stA.Id).State == "none" && connect.Current(stB.Id).State == "waiting", "the newer attempt is the one waiting");
+                fake.Say(11, $"/start {CodeOf(stA)}");
+                connect.Cancel(stA.Id);
+                Assert(Until(() => fake.Pending == 0) && connect.Current(stB.Id).State == "waiting", "neither the dead code nor another attempt's cancel ends it");
+                connect.Cancel(stB.Id);
+                AssertEq(connect.Current(stB.Id).State, "cancelled");
+                Quiet("a replaced and then cancelled wait stops reading");
+
+                // Refusals before any waiting starts: a token that cannot be one is not even sent.
+                int calls = fake.Calls.Count;
+                AssertEq(Refused("nonsense"), "token");
+                AssertEq(Refused(""), "token");
+                AssertEq(fake.Calls.Count, calls);
+                AssertEq(Refused("123456:WRONG-DEF1234ghIkl-zyx57W2v1u123ew11"), "token");
+                AssertEq(Refused(to: new Notifications.NotificationSettings { TelegramApiUrl = "ftp://nope" }), "telegram");
+                AssertEq(Refused(to: new Notifications.NotificationSettings { TelegramApiUrl = "http://127.0.0.1:1/tg" }), "unreachable");
+                int polls = fake.Count("getUpdates");
+                fake.WebhookUrl = "https://ha.example/api/telegram_webhooks";
+                AssertEq(Refused(), "webhook");
+                fake.WebhookUrl = "";
+                fake.AllowedUpdates = """["callback_query","inline_query"]""";
+                AssertEq(Refused(), "filtered");
+                AssertEq(fake.Count("getUpdates"), polls);
+                fake.AllowedUpdates = """["message","callback_query"]""";
+                fake.UpdatesConflict = "Conflict: can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first";
+                AssertEq(Refused(), "webhook");
+                fake.UpdatesConflict = null;
+                fake.MeAnswer = (200, """{"ok":true,"result":{"id":123456,"is_bot":true,"first_name":"No Name"}}""");
+                AssertEq(Refused(), "telegram");
+                fake.MeAnswer = (502, "<html><body>Bad Gateway</body></html>");
+                AssertEq(Refused(), "unreachable");
+                fake.MeAnswer = null;
+
+                // Another reader of the same bot, or a webhook set mid-wait: Telegram's 409 ends the wait with its cause.
+                string Ended(string? conflict)
+                {
+                    var run = Start();
+                    fake.UpdatesConflict = conflict;
+                    Assert(Until(() => connect.Current(run.Id).State == "failed"), "the wait ends");
+                    fake.UpdatesConflict = null;
+                    Assert(!connect.Current(run.Id).Detail.Contains("ABC-DEF"), "no token in the detail");
+                    Quiet("a failed wait stops reading");
+                    return connect.Current(run.Id).Kind;
+                }
+                AssertEq(Ended("Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"), "conflict");
+                AssertEq(Ended("Conflict: can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first"), "webhook");
+                fake.AllowedUpdates = null;
+
+                // A flood limit is waited out, not treated as the end.
+                fake.UpdatesAnswers.Enqueue((429, """{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}"""));
+                var st3 = Start();
+                fake.Say(77, $"start {CodeOf(st3).ToLowerInvariant()}");
+                Assert(Until(() => connect.Current(st3.Id).State == "connected") && connect.Current(st3.Id).ChatId == "77", "connected after the pause");
+
+                // A gateway hiccup is retried; three in a row, an answer that is no list, or a pause longer than the window end the wait.
+                fake.UpdatesAnswers.Enqueue((502, "<html><body>Bad Gateway</body></html>"));
+                fake.UpdatesAnswers.Enqueue((502, "<html><body>Bad Gateway</body></html>"));
+                var st7 = Start();
+                fake.Say(78, $" {CodeOf(st7).ToLowerInvariant()}\n");
+                Assert(Until(() => connect.Current(st7.Id).State == "connected") && connect.Current(st7.Id).ChatId == "78", "connected after two hiccups");
+                string EndedOn(params (int Status, string Json)[] answers)
+                {
+                    foreach (var a in answers) fake.UpdatesAnswers.Enqueue(a);
+                    var run = Start();
+                    Assert(Until(() => connect.Current(run.Id).State == "failed"), "the wait ends");
+                    Assert(fake.UpdatesAnswers.IsEmpty, "every canned answer was used");
+                    return connect.Current(run.Id).Kind;
+                }
+                var bad = (502, "<html><body>Bad Gateway</body></html>");
+                AssertEq(EndedOn(bad, bad, bad), "unreachable");
+                AssertEq(EndedOn((200, """{"ok":true,"result":{}}""")), "telegram");
+                AssertEq(EndedOn((200, "<html>not json</html>")), "telegram");
+                AssertEq(EndedOn((429, """{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 900","parameters":{"retry_after":900}}""")), "telegram");
+                AssertEq(EndedOn((429, """{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":"soon"}}""")), "telegram");
+
+                // A chat the bot cannot write to is reported, with Telegram's words and never the token.
+                fake.SendAnswer = (403, $"{{\"ok\":false,\"error_code\":403,\"description\":\"Forbidden: bot is not a member of the channel chat /bot{token}/sendMessage\"}}");
+                var st4 = Start();
+                fake.Push("\"channel_post\":{\"message_id\":3,\"chat\":{\"id\":-1009,\"type\":\"channel\",\"title\":\"Cams\"},\"text\":\"/start " + CodeOf(st4) + "\"}");
+                Assert(Until(() => connect.Current(st4.Id).State == "failed"), "a refused reply fails the attempt");
+                var refused = connect.Current(st4.Id);
+                Assert(refused.Kind == "reply" && refused.Detail.Contains("Forbidden") && refused.Detail.Contains("(bot token)") && !refused.Detail.Contains("ABC-DEF"),
+                    refused.Detail.Replace("ABC-DEF", "(LEAKED)"));
+                fake.SendAnswer = null;
+
+                // Ten wrong codes end the attempt: a guesser cannot keep trying, and the right code dies with it.
+                var st9 = Start();
+                var right = CodeOf(st9);
+                int letter = right.IndexOf(right.First(char.IsAsciiLetter));
+                var wrongs = Notifications.TelegramConnect.CodeAlphabet.Where(c => char.IsAsciiLetter(c) && c != right[letter]).Take(10)
+                    .Select(c => right[..letter] + c + right[(letter + 1)..]).ToList();
+                for (int i = 0; i < 12; i++) fake.Say(40, i % 2 == 0 ? "THANKS" : "234567");
+                Assert(Until(() => connect.Current(st9.Id).Strays == 12) && connect.Current(st9.Id) is { State: "waiting", StrayWrong: false },
+                    "words and numbers are not guesses");
+                foreach (var wrong in wrongs.Take(9)) fake.Say(40, wrong);
+                Assert(Until(() => connect.Current(st9.Id).Strays == 21) && connect.Current(st9.Id) is { State: "waiting", StrayWrong: true },
+                    "nine wrong codes are still a wait");
+                fake.Together(() => { fake.Say(41, $"/start {wrongs[9]}"); fake.Say(41, right); });
+                Assert(Until(() => connect.Current(st9.Id).State == "failed") && connect.Current(st9.Id).Kind == "guesses", "the tenth ends it");
+                Quiet("an attempt ended by guessing stops reading");
+                Assert(Told(40) == 1 && Told(41) == 0, "and the guesser is not answered again");
+
+                // Only so many chats are answered in one attempt, and a refused answer does not end the wait.
+                connect.MaxHints = 2;
+                fake.SendAnswer = (403, """{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}""");
+                var st10 = Start();
+                int sent = fake.Count("sendMessage");
+                foreach (var stranger in new[] { 51, 52, 53 }) fake.Say(stranger, "hi");
+                Assert(Until(() => connect.Current(st10.Id).Strays == 3) && Until(() => fake.Count("sendMessage") == sent + 2), "two chats are answered");
+                Thread.Sleep(200);
+                Assert(fake.Count("sendMessage") == sent + 2 && connect.Current(st10.Id).State == "waiting", "the third is not, and the wait goes on");
+                fake.SendAnswer = null;
+                connect.MaxHints = 10;
+                fake.Say(53, CodeOf(st10));
+                Assert(Until(() => connect.Current(st10.Id).State == "connected") && connect.Current(st10.Id).ChatId == "53", "the code still connects");
+
+                // No code inside the window: timed out, and the reading stops with it.
+                connect.Window = TimeSpan.FromSeconds(1.5);
+                var st5 = Start();
+                Assert(Until(() => connect.Current(st5.Id).State == "failed") && connect.Current(st5.Id).Kind == "timeout", "a code nobody sends times out");
+                Quiet("an expired wait stops reading");
+                fake.Say(4242, $"/start {CodeOf(st5)}");
+                Thread.Sleep(300);
+                AssertEq(connect.Current(st5.Id).State, "failed");
+
+                // Cancelling ends it at once.
+                connect.Window = TimeSpan.FromMinutes(5);
+                var st6 = Start();
+                connect.Cancel();
+                AssertEq(connect.Current(st6.Id).State, "cancelled");
+                Quiet("a cancelled wait stops reading");
+
+                // A Disconnect or a Cancel while the token is still being checked: that Connect never starts to wait.
+                using (var hold = new ManualResetEventSlim(false))
+                {
+                    int asks = fake.Count("getMe");
+                    fake.MeHold = hold;
+                    var checking = Task.Run(() => Refused());
+                    Assert(Until(() => fake.Count("getMe") > asks), "the token check is on its way");
+                    connect.Cancel();
+                    fake.MeHold = null;
+                    hold.Set();
+                    AssertEq(checking.GetAwaiter().GetResult(), "cancelled");
+                    Quiet("a Connect ended while it checked its token never reads the bot");
+                    AssertEq(connect.Current(null).State, "none");
+                }
+
+                // Two Connects checking at once: the newer one waits, the older gives up.
+                using (var hold2 = new ManualResetEventSlim(false))
+                {
+                    int asks2 = fake.Count("getMe");
+                    fake.MeHold = hold2;
+                    var olderCheck = Task.Run(() => Refused());
+                    Assert(Until(() => fake.Count("getMe") == asks2 + 1), "the older check is on its way");
+                    var newerCheck = Task.Run(() => Start());
+                    Assert(Until(() => fake.Count("getMe") == asks2 + 2), "and the newer one");
+                    fake.MeHold = null;
+                    hold2.Set();
+                    AssertEq(olderCheck.GetAwaiter().GetResult(), "cancelled");
+                    var newerRun = newerCheck.GetAwaiter().GetResult();
+                    AssertEq(connect.Current(newerRun.Id).State, "waiting");
+                    connect.Cancel(newerRun.Id);
+                    AssertEq(connect.Current(newerRun.Id).State, "cancelled");
+                }
+
+                // A wait lives only while the settings screen keeps asking about it.
+                connect.Abandon = TimeSpan.FromSeconds(2);
+                var st8 = Start();
+                var asked = DateTime.UtcNow.AddSeconds(3);
+                while (DateTime.UtcNow < asked) { AssertEq(connect.Current(st8.Id).State, "waiting"); Thread.Sleep(100); }
+                Thread.Sleep(2800);
+                fake.Say(4242, $"/start {CodeOf(st8)}");
+                Quiet("a wait nobody asks about stops reading");
+                Assert(connect.Current(st8.Id).State == "cancelled" && fake.Pending == 1, "and the code that came too late stays unread");
+
+                Assert(logged.Any(l => l.Contains("Telegram connect")) && !logged.Any(l => l.Contains("ABC-DEF") || l.Contains(code) || l.Contains(code2)),
+                    "the log names the attempt, never the token or a code");
+                Assert(logged.Any(l => l.Contains("without the code")) && !logged.Any(l => l.Contains("s3cret") || l.Contains("Ada") || l.Contains("dinner")),
+                    "a stray message is logged by chat type, never by its text or sender");
+                AssertEq(Notifications.TelegramSender.Scrub($"no route for /bot123456%3A{token[7..]}/getMe", token), "no route for /bot123456%3A(bot token)/getMe");
+            }
+            finally { Log.Tap = priorTap; }
+        });
+
         Test("webhook: placeholders, headers and body modes build the right request", () =>
         {
             var ev = new Notifications.EventInfo("Driveway", new[] { "person" },
@@ -10362,6 +11246,17 @@ public static class SelfTest
                     "retention prune leaves only today's events in the listing");
             }
             finally { try { Directory.Delete(dir, true); } catch { } }
+        });
+
+        Test("ingress range cap keeps each reply inside the proxy's buffer", () =>
+        {
+            const long len = 10_000_000, max = 4_000_000;
+            AssertEq(Web.WebApi.CapRange("bytes=0-", len, max), "bytes=0-3999999");
+            AssertEq(Web.WebApi.CapRange("bytes=5999999-", len, max), "bytes=5999999-9999998");
+            // Left alone: the rest already fits, a range with an end, a suffix, several, unsatisfiable, absent, garbage.
+            foreach (var asIs in new[] { "bytes=6000000-", "bytes=100-9999999", "bytes=-9000000", "bytes=0-1,5-9",
+                         "bytes=10000000-", null, "nonsense" })
+                AssertEq(Web.WebApi.CapRange(asIs, len, max), null);
         });
 
         Test("virtual classic index serves old fragmented recordings untouched", () =>
@@ -12034,6 +12929,75 @@ public static class SelfTest
                     using var res = http.Send(req);
                     AssertEq((int)res.StatusCode, 404); // creds accepted, no clip staged
                 }
+
+                // Behind Home Assistant ingress a file too large for the proxy to buffer is
+                // answered in ranged slices that fit; a small one, and direct access, are as before.
+                {
+                    var bigPath = Path.Combine(evDir, "preview.mp4");
+                    HttpResponseMessage Preview(string? range, bool ingress)
+                    {
+                        var req = new HttpRequestMessage(HttpMethod.Get, $"/api/events/{Uri.EscapeDataString(evId)}/preview");
+                        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+                            "Basic", BasicHdr("rtspuser", "rtsp pass"));
+                        if (range != null) req.Headers.TryAddWithoutValidation("Range", range);
+                        if (ingress) req.Headers.TryAddWithoutValidation("X-Ingress-Path", "/api/hassio_ingress/selftest");
+                        return http.Send(req);
+                    }
+                    // A finalized recording's head (ftyp, then free) is served as the file itself;
+                    // bytes that are no MP4 at all take the raw fallback. Both must slice alike.
+                    foreach (bool mp4 in new[] { true, false })
+                    {
+                        var big = new byte[Web.WebApi.IngressBufferedMax + 1000];
+                        new Random(85).NextBytes(big);
+                        if (mp4)
+                        {
+                            big.AsSpan(0, 32).Clear();
+                            big[3] = 16;
+                            "ftyp"u8.CopyTo(big.AsSpan(4));
+                            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(big.AsSpan(16), (uint)big.Length - 16);
+                            "free"u8.CopyTo(big.AsSpan(20));
+                        }
+                        try
+                        {
+                            File.WriteAllBytes(bigPath, big);
+                            byte[] first;
+                            using (var res = Preview("bytes=0-", ingress: true))
+                            {
+                                AssertEq((int)res.StatusCode, 206);
+                                AssertEq(res.Content.Headers.ContentRange!.ToString(),
+                                    $"bytes 0-{Web.WebApi.IngressBufferedMax - 1}/{big.Length}");
+                                Assert(res.Headers.CacheControl!.NoStore, "a sliced file stays out of the browser cache");
+                                first = res.Content.ReadAsByteArrayAsync().Result;
+                                AssertEq((long)first.Length, Web.WebApi.IngressBufferedMax);
+                            }
+                            using (var res = Preview($"bytes={first.Length}-", ingress: true))
+                            {
+                                AssertEq((int)res.StatusCode, 206);
+                                Assert(first.Concat(res.Content.ReadAsByteArrayAsync().Result).SequenceEqual(big),
+                                    "the slices join into the file");
+                            }
+                            using (var res = Preview($"bytes=0-{big.Length - 1}", ingress: true))
+                                AssertEq(res.Content.Headers.ContentLength, (long?)big.Length); // a range with an end: as asked
+                            using (var res = Preview(null, ingress: true))
+                                AssertEq(res.Content.ReadAsByteArrayAsync().Result.Length, big.Length); // no Range: the whole file
+                            using (var res = Preview("bytes=0-", ingress: false))
+                            {
+                                AssertEq((int)res.StatusCode, 206);
+                                AssertEq(res.Content.Headers.ContentLength, (long?)big.Length); // direct access is not sliced
+                                Assert(!res.Headers.CacheControl!.NoStore, "direct access keeps its caching");
+                            }
+
+                            File.WriteAllBytes(bigPath, big.AsSpan(0, 1000).ToArray());
+                            using (var res = Preview("bytes=0-", ingress: true))
+                            {
+                                AssertEq((int)res.StatusCode, 200); // fits the proxy's buffer: one plain response
+                                AssertEq(res.Headers.AcceptRanges.Single(), "none");
+                                AssertEq(res.Content.Headers.ContentLength, (long?)1000);
+                            }
+                        }
+                        finally { File.Delete(bigPath); }
+                    }
+                }
                 using (var req = new HttpRequestMessage(HttpMethod.Get, $"/api/events/{Uri.EscapeDataString(evId)}/thumb"))
                 {
                     req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
@@ -12341,6 +13305,26 @@ public static class SelfTest
                 }
                 Assert(viewerCams("""{"cameras":null}""").StartsWith("200"), "the limit is lifted");
                 AssertEq(GetJson(http, $"/api/cameras{viewerQ}").GetArrayLength(), 2);
+                // A live stream ends within seconds of its session being signed out.
+                var leaving = PostJson(http, "/api/auth/login", """{"username":"viewer","password":"viewer pass"}""").GetProperty("token").GetString()!;
+                using (var live = new System.Net.WebSockets.ClientWebSocket())
+                {
+                    live.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/api/stream?path=/apicam/mainStream&token={Uri.EscapeDataString(leaving)}"),
+                        CancellationToken.None).Wait(TimeSpan.FromSeconds(10));
+                    Assert(live.State == System.Net.WebSockets.WebSocketState.Open, "the stream opens");
+                    using (var req = new HttpRequestMessage(HttpMethod.Post, "/api/auth/logout"))
+                    {
+                        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", leaving);
+                        using var res = http.Send(req);
+                        AssertEq((int)res.StatusCode, 200);
+                    }
+                    var took = System.Diagnostics.Stopwatch.StartNew();
+                    try { live.ReceiveAsync(new byte[4096], CancellationToken.None).Wait(TimeSpan.FromSeconds(14)); }
+                    catch (AggregateException) { /* aborted by the server: ended */ }
+                    Assert(took.Elapsed < TimeSpan.FromSeconds(11) && live.State != System.Net.WebSockets.WebSocketState.Open,
+                        $"the signed-out stream ends ({took.Elapsed.TotalSeconds:0.0}s, {live.State})");
+                }
+                AssertEq(GetJson(http, $"/api/cameras{viewerQ}").GetArrayLength(), 2); // the account's other session carries on
 
                 // Per-camera recording switches round-trip through the API.
                 using (var req = new HttpRequestMessage(HttpMethod.Post, $"/api/cameras/apicam/recording{tokenQ}")
@@ -12431,6 +13415,164 @@ public static class SelfTest
                        && rec2.GetProperty("webhookEvents").GetBoolean(),
                     "stored opt-in survives the channel going away");
                 using (var res = RecPost("""{"webhookEvents":false}""")) AssertEq((int)res.StatusCode, 200);
+
+                // Telegram mode: chat and topic round-trip sanitized, the gate wants
+                // token + chat instead of a URL, and the bot token is as write-only as any.
+                using (var res = NotifPut(
+                    """{"webhookEnabled":true,"webhookUrl":"","webhookBodyMode":"Telegram","telegramChatId":"  -1001234567890 ","telegramTopicId":-5}"""))
+                    AssertEq((int)res.StatusCode, 200);
+                var tg0 = GetJson(http, $"/api/admin/notifications{tokenQ}");
+                AssertEq(tg0.GetProperty("webhookBodyMode").GetString()!, "telegram");
+                AssertEq(tg0.GetProperty("telegramChatId").GetString()!, "-1001234567890");
+                AssertEq(tg0.GetProperty("telegramTopicId").GetInt32(), 0);
+                Assert(!GetJson(http, $"/api/cameras/apicam/recording{tokenQ}").GetProperty("webhookAvailable").GetBoolean(),
+                    "a Telegram target without its bot token is not available");
+                using (var req = new HttpRequestMessage(HttpMethod.Post, $"/api/admin/notifications/webhook-test{tokenQ}")
+                    { Content = new StringContent("{}", Encoding.UTF8, "application/json") })
+                using (var res = http.Send(req))
+                {
+                    AssertEq((int)res.StatusCode, 502);
+                    Assert(res.Content.ReadAsStringAsync().Result.Contains("bot token"), "a Telegram test without a token says so");
+                }
+                using (var res = NotifPut("""{"telegramToken":"123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11","telegramTopicId":7}"""))
+                {
+                    AssertEq((int)res.StatusCode, 200);
+                    Assert(!res.Content.ReadAsStringAsync().Result.Contains("ABC-DEF1234"), "bot token never echoed back");
+                }
+                var tg1 = GetJson(http, $"/api/admin/notifications{tokenQ}");
+                AssertEq(tg1.GetProperty("telegramTopicId").GetInt32(), 7);
+                Assert(tg1.GetProperty("hasTelegramToken").GetBoolean() && !tg1.GetProperty("hasWebhookToken").GetBoolean(),
+                    "the bot token is stored apart from the access token");
+                Assert(!tg1.TryGetProperty("telegramToken", out _) && !tg1.TryGetProperty("telegramTokenEnc", out _), "neither form of it is returned");
+                Assert(GetJson(http, $"/api/cameras/apicam/recording{tokenQ}").GetProperty("webhookAvailable").GetBoolean(),
+                    "bot token + chat ID opens the gate with no URL");
+                Assert(!File.ReadAllText(Path.Combine(dir, "notifications.json")).Contains("ABC-DEF1234"),
+                    "bot token never plaintext on disk");
+                using (var res = NotifPut(
+                    """{"webhookEnabled":false,"webhookBodyMode":"json","telegramToken":"","telegramChatId":"","telegramTopicId":0}"""))
+                    AssertEq((int)res.StatusCode, 200);
+                Assert(!GetJson(http, $"/api/admin/notifications{tokenQ}").GetProperty("hasTelegramToken").GetBoolean(), "empty field clears the bot token");
+
+                // Telegram connect: admin only; the typed token is used but neither stored nor echoed, and the chat is not saved by itself.
+                foreach (var verb in new[] { HttpMethod.Post, HttpMethod.Get, HttpMethod.Delete })
+                {
+                    using var req = new HttpRequestMessage(verb, $"/api/admin/notifications/telegram-connect{viewerQ}");
+                    if (verb == HttpMethod.Post) req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+                    using var res = http.Send(req);
+                    AssertEq((int)res.StatusCode, 403);
+                }
+                using (var fakeTg = new FakeTelegram())
+                {
+                    (int Status, System.Text.Json.JsonElement Json, string Raw) Connect(string body)
+                    {
+                        using var req = new HttpRequestMessage(HttpMethod.Post, $"/api/admin/notifications/telegram-connect{tokenQ}")
+                        { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+                        using var res = http.Send(req);
+                        var raw = res.Content.ReadAsStringAsync().Result;
+                        using var doc = System.Text.Json.JsonDocument.Parse(raw);
+                        return ((int)res.StatusCode, doc.RootElement.Clone(), raw);
+                    }
+                    using (var res = NotifPut($$"""{"telegramApiUrl":"{{fakeTg.Url}}"}""")) AssertEq((int)res.StatusCode, 200);
+                    var noToken = Connect("{}");
+                    Assert(noToken.Status == 502 && noToken.Json.GetProperty("kind").GetString() == "token", "no token, no connect");
+                    var began = Connect($$"""{"telegramToken":"{{FakeTelegram.Token}}"}""");
+                    AssertEq(began.Status, 200);
+                    Assert(!began.Raw.Contains("ABC-DEF"), "the answer never carries the token");
+                    var typed = began.Json.GetProperty("code").GetString()!;
+                    Assert(typed.Length == 6 && began.Json.GetProperty("botName").GetString() == "Neo Test"
+                           && began.Json.GetProperty("botUsername").GetString() == "neo_test_bot", began.Raw);
+                    Assert(string.Join(",", began.Json.EnumerateObject().Select(p => p.Name)) == "id,botName,botUsername,code,secondsLeft",
+                        "the bot, the code and the time: no link, no picture");
+                    var connectQ = $"/api/admin/notifications/telegram-connect{tokenQ}&id={began.Json.GetProperty("id").GetString()}";
+                    AssertEq(GetJson(http, connectQ).GetProperty("state").GetString()!, "waiting");
+                    AssertEq(GetJson(http, $"/api/admin/notifications/telegram-connect{tokenQ}").GetProperty("state").GetString()!, "none");
+                    fakeTg.Say(554, "is this thing on?");
+                    var strayEnd = DateTime.UtcNow.AddSeconds(20);
+                    while (DateTime.UtcNow < strayEnd && GetJson(http, connectQ).GetProperty("strays").GetInt32() == 0) Thread.Sleep(50);
+                    var strayed = GetJson(http, connectQ);
+                    Assert(strayed.GetProperty("strays").GetInt32() == 1 && strayed.GetProperty("strayFrom").GetString() == "Ada Lovelace (@ada)"
+                           && strayed.GetProperty("strayType").GetString() == "private" && !strayed.GetRawText().Contains("thing on"), strayed.GetRawText());
+                    fakeTg.Say(555, typed.ToLowerInvariant());
+                    var end = DateTime.UtcNow.AddSeconds(20);
+                    while (DateTime.UtcNow < end && GetJson(http, connectQ).GetProperty("state").GetString() == "waiting") Thread.Sleep(50);
+                    var found = GetJson(http, connectQ);
+                    Assert(found.GetProperty("state").GetString() == "connected" && found.GetProperty("chatId").GetString() == "555"
+                           && found.GetProperty("chatTitle").GetString() == "Ada Lovelace" && !found.GetRawText().Contains("ABC-DEF"), found.GetRawText());
+                    var kept = GetJson(http, $"/api/admin/notifications{tokenQ}");
+                    Assert(kept.GetProperty("telegramChatId").GetString() == "" && !kept.GetProperty("hasTelegramToken").GetBoolean(),
+                        "connecting saves nothing: the form's Save does");
+                    var again = Connect($$"""{"telegramToken":"{{FakeTelegram.Token}}"}""");
+                    var againQ = $"/api/admin/notifications/telegram-connect{tokenQ}&id={again.Json.GetProperty("id").GetString()}";
+                    using (var req = new HttpRequestMessage(HttpMethod.Delete, connectQ))
+                    using (var res = http.Send(req)) AssertEq((int)res.StatusCode, 200);
+                    AssertEq(GetJson(http, againQ).GetProperty("state").GetString()!, "waiting");
+                    using (var req = new HttpRequestMessage(HttpMethod.Delete, againQ))
+                    using (var res = http.Send(req)) AssertEq((int)res.StatusCode, 200);
+                    AssertEq(GetJson(http, againQ).GetProperty("state").GetString()!, "cancelled");
+
+                    // Disconnect: admin only. The stored token, chat and topic go and a waiting Connect ends; nothing else changes.
+                    using (var req = new HttpRequestMessage(HttpMethod.Delete, $"/api/admin/notifications/telegram{viewerQ}"))
+                    using (var res = http.Send(req)) AssertEq((int)res.StatusCode, 403);
+                    var priorPreset = GetJson(http, $"/api/admin/notifications{tokenQ}").GetProperty("webhookPreset").GetString()!;
+                    using (var res = NotifPut($$"""{"webhookEnabled":true,"webhookBodyMode":"telegram","webhookPreset":"telegram","webhookToken":"tk_keep","password":"pw_keep","telegramToken":"{{FakeTelegram.Token}}","telegramChatId":"555","telegramTopicId":7,"telegramChatName":" Ho\u202Eme cams\u0007 "}"""))
+                        AssertEq((int)res.StatusCode, 200);
+                    // The chat's name is for display: cleaned, kept with its chat, dropped when another chat ID comes without one.
+                    string ChatName() => GetJson(http, $"/api/admin/notifications{tokenQ}").GetProperty("telegramChatName").GetString()!;
+                    AssertEq(ChatName(), "Home cams");
+                    using (var res = NotifPut("""{"telegramTopicId":7,"telegramChatId":" 555 "}""")) AssertEq((int)res.StatusCode, 200);
+                    AssertEq(ChatName(), "Home cams");
+                    using (var res = NotifPut("""{"telegramChatId":"556"}""")) AssertEq((int)res.StatusCode, 200);
+                    AssertEq(ChatName(), "");
+                    using (var res = NotifPut("""{"telegramChatId":"555","telegramChatName":"Home cams"}""")) AssertEq((int)res.StatusCode, 200);
+                    int TestSend()
+                    {
+                        using var req = new HttpRequestMessage(HttpMethod.Post, $"/api/admin/notifications/webhook-test{tokenQ}")
+                        { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+                        using var res = http.Send(req);
+                        return (int)res.StatusCode;
+                    }
+                    static string Rest(System.Text.Json.JsonElement e) => string.Join(",", e.EnumerateObject()
+                        .Where(p => p.Name is not ("hasTelegramToken" or "telegramChatId" or "telegramTopicId" or "telegramChatName")).Select(p => $"{p.Name}={p.Value.GetRawText()}"));
+                    AssertEq(TestSend(), 200);
+                    Assert(fakeTg.Calls.Any(c => c.Method == "sendMessage" && c.Body.Contains("chat_id=555&") && c.Body.Contains("message_thread_id=7")),
+                        "connected: the test reaches the chat");
+                    var tgStored = GetJson(http, $"/api/admin/notifications{tokenQ}");
+                    var waiting = Connect("{}");
+                    AssertEq(waiting.Status, 200);
+                    var waitingQ = $"/api/admin/notifications/telegram-connect{tokenQ}&id={waiting.Json.GetProperty("id").GetString()}";
+                    System.Text.Json.JsonElement tgOff;
+                    using (var req = new HttpRequestMessage(HttpMethod.Delete, $"/api/admin/notifications/telegram{tokenQ}"))
+                    using (var res = http.Send(req))
+                    {
+                        AssertEq((int)res.StatusCode, 200);
+                        using var doc = System.Text.Json.JsonDocument.Parse(res.Content.ReadAsStringAsync().Result);
+                        tgOff = doc.RootElement.Clone();
+                    }
+                    Assert(!tgOff.GetProperty("hasTelegramToken").GetBoolean() && tgOff.GetProperty("telegramChatId").GetString() == ""
+                           && tgOff.GetProperty("telegramTopicId").GetInt32() == 0 && tgOff.GetProperty("telegramChatName").GetString() == "", tgOff.GetRawText());
+                    var tgGone = GetJson(http, $"/api/admin/notifications{tokenQ}");
+                    AssertEq(tgGone.GetRawText(), tgOff.GetRawText());
+                    AssertEq(Rest(tgGone), Rest(tgStored));
+                    Assert(tgGone.GetProperty("webhookEnabled").GetBoolean() && tgGone.GetProperty("webhookBodyMode").GetString() == "telegram"
+                           && tgGone.GetProperty("telegramApiUrl").GetString() == fakeTg.Url && tgGone.GetProperty("hasWebhookToken").GetBoolean()
+                           && tgGone.GetProperty("hasPassword").GetBoolean(), "the other webhook settings and the other two secrets are untouched");
+                    using (var disk = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "notifications.json"))))
+                        Assert(disk.RootElement.GetProperty("telegramTokenEnc").GetString() == "" && disk.RootElement.GetProperty("telegramChatId").GetString() == ""
+                               && disk.RootElement.GetProperty("telegramTopicId").GetInt32() == 0 && disk.RootElement.GetProperty("telegramChatName").GetString() == ""
+                               && disk.RootElement.GetProperty("webhookTokenEnc").GetString()!.Length > 0 && disk.RootElement.GetProperty("passwordEnc").GetString()!.Length > 0,
+                            "gone from the saved settings, and nothing else with them");
+                    AssertEq(GetJson(http, waitingQ).GetProperty("state").GetString()!, "cancelled");
+                    Assert(!GetJson(http, $"/api/cameras/apicam/recording{tokenQ}").GetProperty("webhookAvailable").GetBoolean(),
+                        "no Telegram alert is queued after Disconnect");
+                    int sends = fakeTg.Count("sendMessage");
+                    AssertEq(TestSend(), 502);
+                    AssertEq(fakeTg.Count("sendMessage"), sends);
+                    Assert(Connect("{}") is { Status: 502 } refusedOff && refusedOff.Json.GetProperty("kind").GetString() == "token", "no stored token to connect with");
+                    using (var req = new HttpRequestMessage(HttpMethod.Delete, $"/api/admin/notifications/telegram{tokenQ}"))
+                    using (var res = http.Send(req)) AssertEq((int)res.StatusCode, 200);
+                    using (var res = NotifPut($$"""{"webhookEnabled":false,"webhookBodyMode":"json","webhookPreset":"{{priorPreset}}","webhookToken":"","password":""}""")) AssertEq((int)res.StatusCode, 200);
+                    using (var res = NotifPut("""{"telegramApiUrl":""}""")) AssertEq((int)res.StatusCode, 200);
+                }
 
                 // The webhook test endpoint reports failure as a body, 502: the
                 // UI shows the reason, nothing throws.
@@ -12551,8 +13693,12 @@ public static class SelfTest
                 try { new Web.OidcClient().DiscoverAsync(Make(at, okRedirect), default).GetAwaiter().GetResult(); return null; }
                 catch (Web.OidcException ex) { return ex.Message; }
             }
-            doc = $$"""{"issuer":"{{at}}","authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token"}""";
+            doc = $$"""{"issuer":"{{at}}","authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token","jwks_uri":"{{at}}/jwks"}""";
             AssertEq(Refusal(), null);
+            doc = $$"""{"issuer":"{{at}}","authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token"}""";
+            Assert(Refusal()?.Contains("jwks_uri") == true, "a document without signing keys is refused");
+            doc = $$"""{"issuer":"{{at}}","authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token","jwks_uri":"http://idp.example.com/jwks"}""";
+            Assert(Refusal()?.Contains("jwks_uri") == true, "and one whose keys come over plain http");
             doc = $$"""{"issuer":"https://login.microsoftonline.com/{tenantid}/v2.0","authorization_endpoint":"{{at}}/authorize","token_endpoint":"{{at}}/token"}""";
             Assert(Refusal()?.Contains("tenant") == true, "a multi-tenant Microsoft address is refused with the fix");
             doc = $$"""{"issuer":"{{at}}","authorization_endpoint":"{{at}}/authorize","token_endpoint":"http://idp.example.com/token"}""";
@@ -12573,10 +13719,18 @@ public static class SelfTest
             string issuer = "", tokenIss = "", aud = "", sub = "", nonce = "", tokenRequest = "";
             string? idName = null, infoName = null, infoSub = null;
             long life = 0;
+            string alg = "RS256";
+            bool forge = false;
+            using var signer = System.Security.Cryptography.RSA.Create(2048);
+            using var forger = System.Security.Cryptography.RSA.Create(2048);
+            var pub = signer.ExportParameters(false);
+            var jwks = System.Text.Json.JsonSerializer.Serialize(new { keys = new[] { new { kty = "RSA", kid = "k1", use = "sig", n = B64(pub.Modulus!), e = B64(pub.Exponent!) } } });
             using var idp = new FakeOnvif((_, raw) =>
             {
                 if (raw.StartsWith("GET /.well-known/openid-configuration ", StringComparison.Ordinal))
-                    return (200, $$"""{"issuer":"{{issuer}}","authorization_endpoint":"{{issuer}}/authorize","token_endpoint":"{{issuer}}/token","userinfo_endpoint":"{{issuer}}/userinfo"}""", null);
+                    return (200, $$"""{"issuer":"{{issuer}}","authorization_endpoint":"{{issuer}}/authorize","token_endpoint":"{{issuer}}/token","userinfo_endpoint":"{{issuer}}/userinfo","jwks_uri":"{{issuer}}/jwks"}""", null);
+                if (raw.StartsWith("GET /jwks ", StringComparison.Ordinal))
+                    return (200, jwks, null);
                 if (raw.StartsWith("POST /token ", StringComparison.Ordinal))
                 {
                     tokenRequest = raw;
@@ -12586,7 +13740,10 @@ public static class SelfTest
                         ["exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + life,
                     };
                     if (idName != null) claims["preferred_username"] = idName;
-                    var idToken = B64("{\"alg\":\"none\"}"u8.ToArray()) + "." + B64(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(claims)) + ".";
+                    var input = B64(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { alg, kid = "k1", typ = "JWT" }))
+                        + "." + B64(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(claims));
+                    var idToken = input + "." + (alg == "none" ? "" : B64((forge ? forger : signer).SignData(Encoding.ASCII.GetBytes(input),
+                        System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1)));
                     return (200, $$"""{"access_token":"at","token_type":"Bearer","id_token":"{{idToken}}"}""", null);
                 }
                 if (raw.StartsWith("GET /userinfo ", StringComparison.Ordinal))
@@ -12598,6 +13755,7 @@ public static class SelfTest
             {
                 tokenIss = issuer; aud = "neolink-test"; sub = "s-1"; life = 3600;
                 idName = "alice@example.com"; infoName = null; infoSub = null;
+                alg = "RS256"; forge = false;
             }
             Reset();
 
@@ -12605,7 +13763,7 @@ public static class SelfTest
             Task? server = null;
             try
             {
-                var store = new Web.UserStore(dir);
+                var store = new Web.UserStore(dir, protector: new Notifications.SecretProtector(dir));
                 store.Add("admin", "correct horse battery", admin: true);
                 store.Add("alice", "correct horse battery", admin: false);
                 store.Add("carol", "correct horse battery", admin: false);
@@ -12672,7 +13830,9 @@ public static class SelfTest
                 var offered = GetJson(http, "/api/auth/status").GetProperty("sso");
                 AssertEq(offered.GetProperty("name").GetString(), "Stub IdP");
                 AssertEq(offered.GetProperty("home").GetString(), $"http://127.0.0.1:{port}/");
-                Assert(new Web.UserStore(dir).GetSso() is { Enabled: true, ClientSecret: "s3cret/+ value" }, "the settings are on disk");
+                Assert(new Web.UserStore(dir, protector: new Notifications.SecretProtector(dir)).GetSso() is { Enabled: true, ClientSecret: "s3cret/+ value" },
+                    "the settings are on disk");
+                Assert(!File.ReadAllText(Path.Combine(dir, "users.json")).Contains("s3cret", StringComparison.Ordinal), "with the client secret encrypted");
 
                 AssertEq((int)Call(HttpMethod.Put, "/api/users/alice/sso", """{"login":"alice@example.com"}""", Login("alice")).StatusCode, 403);
                 AssertEq((int)Call(HttpMethod.Put, "/api/users/nobody/sso", """{"login":"x"}""", admin).StatusCode, 404);
@@ -12753,6 +13913,8 @@ public static class SelfTest
                 Refused(Flow(lie: () => tokenIss = "https://evil.example.com"), "failed", "a token from another issuer");
                 Refused(Flow(lie: () => life = -3600), "failed", "an expired token");
                 Refused(Flow(lie: () => sub = ""), "failed", "a token without a subject");
+                Refused(Flow(lie: () => alg = "none"), "failed", "an unsigned token");
+                Refused(Flow(lie: () => forge = true), "failed", "a token signed with someone else's key");
                 Reset();
                 Refused(Call(HttpMethod.Get, "/oidc/callback?error=access_denied&state=x", cookie: "neolink_oidc=x"), "failed", "the provider's own refusal");
                 Refused(Flow(lie: () => { sub = "s-9"; idName = "bob@example.com"; }), "unknown", "an identity no account expects");
@@ -12773,6 +13935,13 @@ public static class SelfTest
                     && tokenRequest.Contains("client_secret=" + Uri.EscapeDataString("s3cret/+ value"), StringComparison.Ordinal),
                     "post sends the secret in the body and no header");
 
+                // Sign-out ends that session on the server; the account's other sessions carry on.
+                string first = Login("carol"), second = Login("carol");
+                AssertEq((int)Call(HttpMethod.Post, "/api/auth/logout", token: first).StatusCode, 200);
+                AssertEq((int)Call(HttpMethod.Get, "/api/cameras", token: first).StatusCode, 401);
+                AssertEq((int)Call(HttpMethod.Get, "/api/cameras", token: second).StatusCode, 200);
+                AssertEq((int)Call(HttpMethod.Post, "/api/auth/logout").StatusCode, 200);
+
                 AssertEq((int)Call(HttpMethod.Get, "/api/cameras").StatusCode, 401);
                 AssertEq((int)Call(HttpMethod.Put, "/api/users/alice/sso", """{"login":"alice@example.com"}""", admin).StatusCode, 200);
                 AssertEq((int)Call(HttpMethod.Get, "/api/cameras", token: token).StatusCode, 401);
@@ -12788,6 +13957,245 @@ public static class SelfTest
                 try { server?.Wait(TimeSpan.FromSeconds(15)); } catch { }
                 try { Directory.Delete(dir, recursive: true); } catch { }
             }
+        });
+
+        Test("sso id token: signature, algorithm and key checks", () =>
+        {
+            static string B64(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            static string Json(object o) => B64(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(o));
+            string issuer = "", jwks = "", idToken = "";
+            int jwksHits = 0;
+            using var idp = new FakeOnvif((_, raw) =>
+            {
+                if (raw.StartsWith("GET /.well-known/openid-configuration ", StringComparison.Ordinal))
+                    return (200, $$"""{"issuer":"{{issuer}}","authorization_endpoint":"{{issuer}}/authorize","token_endpoint":"{{issuer}}/token","jwks_uri":"{{issuer}}/jwks"}""", null);
+                if (raw.StartsWith("GET /jwks ", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref jwksHits);
+                    return (200, jwks, null);
+                }
+                if (raw.StartsWith("POST /token ", StringComparison.Ordinal))
+                    return (200, $$"""{"id_token":"{{idToken}}"}""", null);
+                return (404, "{}", null);
+            });
+            issuer = $"http://127.0.0.1:{idp.Port}";
+            var s = new Web.SsoSettings { Enabled = true, Authority = issuer, ClientId = "c1", ClientSecret = "shared secret value",
+                RedirectUrl = "http://localhost:8655/oidc/callback" };
+            string seed = Web.OidcClient.NewSecret(), state = Web.OidcClient.NewSecret();
+            var d = new Web.OidcClient().DiscoverAsync(s, default).GetAwaiter().GetResult();
+            var nonce = System.Web.HttpUtility.ParseQueryString(new Uri(Web.OidcClient.AuthorizeUrl(d, s, seed, state)).Query)["nonce"]!;
+
+            using var r1 = System.Security.Cryptography.RSA.Create(2048);
+            using var r2 = System.Security.Cryptography.RSA.Create(2048);
+            using var weak = System.Security.Cryptography.RSA.Create(1024);
+            using var e1 = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+            object Rsa(System.Security.Cryptography.RSA k, string kid, string? alg = null)
+            {
+                var p = k.ExportParameters(false);
+                return alg == null ? new { kty = "RSA", kid, n = B64(p.Modulus!), e = B64(p.Exponent!) }
+                    : new { kty = "RSA", kid, alg, n = B64(p.Modulus!), e = B64(p.Exponent!) };
+            }
+            object Ec(System.Security.Cryptography.ECDsa k, string kid)
+            {
+                var p = k.ExportParameters(false);
+                return new { kty = "EC", kid, crv = "P-256", x = B64(p.Q.X!), y = B64(p.Q.Y!) };
+            }
+            string Keys(params object[] keys) => System.Text.Json.JsonSerializer.Serialize(new { keys });
+
+            var sha = System.Security.Cryptography.HashAlgorithmName.SHA256;
+            var pkcs1 = System.Security.Cryptography.RSASignaturePadding.Pkcs1;
+            Func<byte[], byte[]> RsaSig(System.Security.Cryptography.RSA k, System.Security.Cryptography.RSASignaturePadding? pad = null) =>
+                b => k.SignData(b, sha, pad ?? pkcs1);
+            Func<byte[], byte[]> Hmac(byte[] key) => b => System.Security.Cryptography.HMACSHA256.HashData(key, b);
+            string Token(object header, Func<byte[], byte[]>? sign, Action<Dictionary<string, object>>? lie = null)
+            {
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var claims = new Dictionary<string, object> { ["iss"] = issuer, ["aud"] = "c1", ["sub"] = "s-1", ["nonce"] = nonce, ["exp"] = now + 300 };
+                lie?.Invoke(claims);
+                var input = Json(header) + "." + Json(claims);
+                return input + "." + (sign == null ? "" : B64(sign(Encoding.ASCII.GetBytes(input))));
+            }
+            string? Outcome(string token, Web.OidcClient? client = null, Web.SsoSettings? with = null)
+            {
+                idToken = token;
+                try { (client ?? new Web.OidcClient()).RedeemAsync(with ?? s, seed, state, "code", default).GetAwaiter().GetResult(); return null; }
+                catch (Web.OidcException ex) { return ex.Message; }
+            }
+
+            jwks = Keys(Rsa(r1, "r1"), Ec(e1, "e1"), Rsa(weak, "weak"));
+            AssertEq(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1))), null);
+            AssertEq(Outcome(Token(new { alg = "PS256", kid = "r1" }, RsaSig(r1, System.Security.Cryptography.RSASignaturePadding.Pss))), null);
+            AssertEq(Outcome(Token(new { alg = "ES256", kid = "e1" }, b => e1.SignData(b, sha))), null);
+            AssertEq(Outcome(Token(new { alg = "HS256" }, Hmac(Encoding.UTF8.GetBytes("shared secret value")))), null); // Authentik without a signing key
+
+            Assert(Outcome(Token(new { alg = "none" }, null))?.Contains("unsupported") == true, "alg none is refused");
+            Assert(Outcome(Token(new { alg = "None", kid = "r1" }, RsaSig(r1))) != null, "in any spelling");
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r2)))?.Contains("does not verify") == true, "a forged signature is refused");
+            var good = Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1)).Split('.');
+            Assert(Outcome($"{good[0]}.{Json(new { iss = issuer, aud = "c1", sub = "admin", nonce, exp = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 300 })}.{good[2]}") != null,
+                "claims swapped under a real signature are refused");
+            Assert(Outcome($"{good[0]}.{good[1]}.") != null, "a stripped signature is refused");
+            Assert(Outcome(Token(new { alg = "HS256", kid = "r1" }, Hmac(r1.ExportSubjectPublicKeyInfo()))) != null, "HS256 keyed with the public key is refused");
+            Assert(Outcome(Token(new { alg = "HS256", kid = "r1" }, Hmac(r1.ExportParameters(false).Modulus!))) != null, "or with its modulus");
+            Assert(Outcome(Token(new { alg = "HS256" }, Hmac(Encoding.UTF8.GetBytes("shared secret value"))), with: new Web.SsoSettings
+                { Enabled = true, Authority = issuer, ClientId = "c1", RedirectUrl = s.RedirectUrl })?.Contains("none is set") == true,
+                "a public client never accepts a shared-secret signature");
+            Assert(Outcome(Token(new { alg = "ES256", kid = "r1" }, b => e1.SignData(b, sha))) != null, "an EC algorithm never uses an RSA key");
+            Assert(Outcome(Token(new { alg = "RS256", kid = "e1" }, RsaSig(r1))) != null, "nor an RSA algorithm an EC key");
+            Assert(Outcome(Token(new { alg = "RS256", kid = "weak" }, RsaSig(weak))) != null, "a key under 2048 bits is refused");
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r1", crit = new[] { "exp" } }, RsaSig(r1)))?.Contains("header") == true,
+                "a critical header extension is refused");
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1), c => c["iss"] = "https://evil.example.com"))?.Contains("issuer") == true,
+                "a signed token from another issuer is refused");
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1), c => c["aud"] = "other"))?.Contains("client") == true,
+                "a signed token for another client is refused");
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1), c => c["exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 120))
+                ?.Contains("expired") == true, "an expired one");
+            AssertEq(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1), c => c["exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 30)), null);
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1), c => c["nbf"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 600))
+                ?.Contains("not valid yet") == true, "one not valid yet");
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1), c => c["nonce"] = "x"))?.Contains("browser") == true, "another sign-in's nonce");
+            Assert(Outcome(good[0] + "." + good[1] + "." + good[2] + ".x.y") != null, "an encrypted (five-part) token is refused");
+
+            jwks = Keys(Rsa(r1, "r1", alg: "RS256"));
+            Assert(Outcome(Token(new { alg = "PS256", kid = "r1" }, RsaSig(r1, System.Security.Cryptography.RSASignaturePadding.Pss))) != null,
+                "a key pinned to RS256 is not used for PS256");
+            jwks = Keys(Rsa(r1, "only"));
+            AssertEq(Outcome(Token(new { alg = "RS256" }, RsaSig(r1))), null); // no kid: any key of the right type
+            var req = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=idp", r1, sha, pkcs1);
+            using (var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1)))
+                jwks = System.Text.Json.JsonSerializer.Serialize(new { keys = new[] { new { kty = "RSA", kid = "x", x5c = new[] { Convert.ToBase64String(cert.RawData) } } } });
+            AssertEq(Outcome(Token(new { alg = "RS256", kid = "x" }, RsaSig(r1))), null); // certificate-only keys (ADFS style)
+
+            // Key rotation: one cached client follows a new kid, at most one refetch a minute.
+            jwks = Keys(Rsa(r1, "r1"));
+            var client = new Web.OidcClient();
+            AssertEq(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1)), client), null);
+            int hits = jwksHits;
+            AssertEq(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1)), client), null);
+            AssertEq(jwksHits, hits); // cached
+            jwks = Keys(Rsa(r2, "r2"));
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r2" }, RsaSig(r2)), client) != null, "a new kid within the minute waits");
+            AssertEq(jwksHits, hits);
+            var eager = new Web.OidcClient { JwksRefetchGap = TimeSpan.Zero };
+            jwks = Keys(Rsa(r1, "r1"));
+            AssertEq(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1)), eager), null);
+            jwks = Keys(Rsa(r2, "r2"));
+            AssertEq(Outcome(Token(new { alg = "RS256", kid = "r2" }, RsaSig(r2)), eager), null);
+            Assert(Outcome(Token(new { alg = "RS256", kid = "r1" }, RsaSig(r1)), eager) != null, "a retired key is gone after the refetch");
+        });
+
+        Test("sessions: sign-out revokes on the server, across a restart, and stays bounded", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                const string pw = "correct horse battery";
+                var key = new Notifications.SecretProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                var store = new Web.UserStore(dir, protector: key);
+                var admin = store.Add("admin", pw, admin: true);
+                var bob = store.Add("bob", pw, admin: false);
+                string t1 = store.IssueToken(bob), t2 = store.IssueToken(bob);
+                Assert(t1 != t2, "two sign-ins in the same second are still two sessions");
+                Assert(store.RevokeToken(t1), "sign-out takes a live session");
+                Assert(store.ValidateToken(t1) == null, "the signed-out session is refused");
+                AssertEq(store.ValidateToken(t2)?.Name, "bob");
+                Assert(!store.RevokeToken(t1) && !store.RevokeToken("garbage") && !store.RevokeToken(t2 + "x"), "only a live session can be signed out");
+
+                var restarted = new Web.UserStore(dir, protector: key);
+                Assert(restarted.ValidateToken(t1) == null, "still refused after a restart");
+                AssertEq(restarted.ValidateToken(t2)?.Name, "bob");
+
+                var t3 = restarted.IssueToken(bob);
+                restarted.SetPassword("bob", "another password");
+                Assert(restarted.ValidateToken(t3) == null && restarted.ValidateToken(t2) == null, "a password change ends the account's sessions");
+                var t5 = restarted.IssueToken(restarted.Verify("bob", "another password")!);
+                Assert(restarted.RevokeToken(t5), "bob signs out");
+                restarted.SetSsoLogin("bob", "bob@example.com");
+                Assert(restarted.ValidateToken(t5) == null, "naming a provider login does not bring a signed-out session back");
+                var pre = restarted.IssueToken(restarted.Verify("bob", "another password")!);
+                restarted.ResolveSso("https://idp.example.com", "s-b", "bob@example.com");
+                Assert(restarted.ValidateToken(pre) == null, "the first provider sign-in ends password sessions");
+                Thread.Sleep(1100); // the cut-off counts whole seconds
+                restarted.SetSsoLogin("bob", null);
+                Assert(restarted.ValidateToken(pre) == null, "and unlinking does not bring them back");
+                Assert(restarted.ValidateToken(restarted.IssueToken(restarted.Verify("bob", "another password")!)) != null, "a fresh sign-in works");
+                var t4 = restarted.IssueToken(restarted.Verify("bob", "another password")!);
+                Assert(restarted.Delete("bob"), "bob is deleted");
+                Assert(restarted.ValidateToken(t4) == null, "so are his sessions");
+                restarted.Add("bob", "another password", admin: false);
+                Assert(restarted.ValidateToken(t4) == null, "and a new bob does not inherit them");
+
+                // Past the per-account bound, one cut-off replaces the list.
+                var before = restarted.IssueToken(admin);
+                var many = Enumerable.Range(0, 257).Select(_ => restarted.IssueToken(admin)).ToList();
+                foreach (var t in many) Assert(restarted.RevokeToken(t), "each sign-out is taken");
+                Assert(many.All(t => restarted.ValidateToken(t) == null), "every signed-out session stays refused");
+                Assert(restarted.ValidateToken(before) == null, "and the account's older sessions end with them");
+                using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "users.json"))))
+                {
+                    var listed = doc.RootElement.TryGetProperty("revokedSessions", out var r) && r.ValueKind == System.Text.Json.JsonValueKind.Array
+                        ? r.GetArrayLength() : 0;
+                    Assert(listed <= 256, $"the sign-out list is bounded ({listed})");
+                }
+                Thread.Sleep(1100);
+                var fresh = restarted.IssueToken(admin);
+                var again = new Web.UserStore(dir, protector: key);
+                Assert(again.ValidateToken(many[0]) == null && again.ValidateToken(before) == null, "the cut-off survives a restart");
+                AssertEq(again.ValidateToken(fresh)?.Name, "admin");
+            }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        });
+
+        Test("users.json: plaintext secrets from 1.2.7 are encrypted on first load and keep working", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                static string B64(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+                const string pw = "correct horse battery";
+                var path = Path.Combine(dir, "users.json");
+                var secret = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+                var hash = Web.UserStore.HashPassword(pw);
+                File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    secret = Convert.ToBase64String(secret),
+                    sso = new { enabled = true, authority = "https://idp.example.com", clientId = "c", clientSecret = "legacy client secret",
+                        redirectUrl = "https://cams.example.com/oidc/callback" },
+                    users = new[] { new { name = "admin", hash, admin = true } },
+                }));
+                // A session as 1.2.7 issued it: three fields, signed with the plaintext secret.
+                var tag = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(hash)))[..12];
+                var payload = Encoding.UTF8.GetBytes($"admin|{DateTimeOffset.UtcNow.AddDays(29).ToUnixTimeSeconds()}|{tag}");
+                var legacy = B64(payload) + "." + B64(System.Security.Cryptography.HMACSHA256.HashData(secret, payload));
+
+                var store = new Web.UserStore(dir, protector: new Notifications.SecretProtector(dir));
+                AssertEq(store.ValidateToken(legacy)?.Name, "admin");
+                AssertEq(store.GetSso().ClientSecret, "legacy client secret");
+                var text = File.ReadAllText(path);
+                Assert(!text.Contains(Convert.ToBase64String(secret), StringComparison.Ordinal) && !text.Contains("legacy client secret", StringComparison.Ordinal),
+                    "neither secret is left in plain text");
+                Assert(text.Contains("\"protectedSecret\"", StringComparison.Ordinal) && text.Contains("\"protectedClientSecret\"", StringComparison.Ordinal),
+                    "both are stored encrypted");
+                Assert(!File.Exists(path + ".tmp"), "the rewrite went through a temp file and a rename");
+
+                var restarted = new Web.UserStore(dir, protector: new Notifications.SecretProtector(dir));
+                AssertEq(restarted.ValidateToken(legacy)?.Name, "admin");
+                AssertEq(restarted.GetSso().ClientSecret, "legacy client secret");
+                Assert(restarted.RevokeToken(legacy), "a session from before the upgrade can be signed out");
+                Assert(new Web.UserStore(dir, protector: new Notifications.SecretProtector(dir)).ValidateToken(legacy) == null, "and stays signed out");
+
+                // Another key (NEOLINK_SECRET_KEY or secret.key changed): accounts work, sessions end, the client secret waits.
+                var other = new Web.UserStore(dir, protector: new Notifications.SecretProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+                Assert(other.Enabled && other.Verify("admin", pw) != null, "accounts still sign in with another key");
+                AssertEq(other.GetSso().ClientSecret, "");
+                var back = new Web.UserStore(dir, protector: new Notifications.SecretProtector(dir));
+                AssertEq(back.GetSso().ClientSecret, "legacy client secret");
+                Assert(back.ValidateToken(back.IssueToken(back.AdminUser()!)) != null, "a fresh secret signs new sessions");
+            }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
         });
 
         if (rustRepoPath != null)
@@ -13742,6 +15150,159 @@ public static class SelfTest
 
     // ------------------------------------------------------------- helpers
 
+    /// <summary>A Bot API on loopback for the Connect flow: an update queue with Telegram's offset rules (none reads
+    /// without confirming, a positive one forgets everything before it, a negative one all but that many).</summary>
+    private sealed class FakeTelegram : IDisposable
+    {
+        public const string Token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11";
+        private readonly System.Net.Sockets.TcpListener _server = new(System.Net.IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+        private readonly object _gate = new();
+        private readonly List<(long Id, string Json)> _pending = new();
+        private long _nextId = 1000;
+        /// <summary>Every call as (method, form body); the token is in neither.</summary>
+        public readonly System.Collections.Concurrent.ConcurrentQueue<(string Method, string Body)> Calls = new();
+        public volatile string WebhookUrl = "";
+        /// <summary>getWebhookInfo's allowed_updates as JSON array text; null = the default set.</summary>
+        public volatile string? AllowedUpdates;
+        /// <summary>While set, getUpdates answers 409 with this description.</summary>
+        public volatile string? UpdatesConflict;
+        /// <summary>One-shot answers to a long poll, taken before the queue is looked at.</summary>
+        public readonly System.Collections.Concurrent.ConcurrentQueue<(int Status, string Json)> UpdatesAnswers = new();
+        /// <summary>While set, what sendMessage answers.</summary>
+        public (int Status, string Json)? SendAnswer;
+        /// <summary>While set, what getMe answers.</summary>
+        public (int Status, string Json)? MeAnswer;
+        /// <summary>While set and not signalled, getMe does not answer.</summary>
+        public volatile ManualResetEventSlim? MeHold;
+        public string Url { get; }
+
+        public FakeTelegram()
+        {
+            _server.Start();
+            Url = $"http://127.0.0.1:{((System.Net.IPEndPoint)_server.LocalEndpoint).Port}/tg";
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var client = await _server.AcceptTcpClientAsync(_stop.Token);
+                        _ = Task.Run(() => ServeAsync(client));
+                    }
+                }
+                catch { /* stopped */ }
+            });
+        }
+
+        public int Pending { get { lock (_gate) return _pending.Count; } }
+        public int Count(string method) => Calls.Count(c => c.Method == method);
+
+        /// <summary>Queues several updates so that one getUpdates answer carries them all.</summary>
+        public void Together(Action queue)
+        {
+            lock (_gate) queue();
+        }
+
+        /// <summary>Queues an update; <paramref name="body"/> is its JSON after update_id.</summary>
+        public long Push(string body)
+        {
+            lock (_gate)
+            {
+                long id = _nextId++;
+                _pending.Add((id, $"{{\"update_id\":{id},{body}}}"));
+                return id;
+            }
+        }
+
+        /// <summary>A text message in a private chat with "Ada Lovelace", @ada.</summary>
+        public long Say(long chatId, string text) => Push(
+            $"\"message\":{{\"message_id\":1,\"from\":{{\"id\":{chatId},\"first_name\":\"Ada\",\"last_name\":\"Lovelace\",\"username\":\"ada\"}},"
+            + $"\"chat\":{{\"id\":{chatId},\"type\":\"private\",\"first_name\":\"Ada\",\"last_name\":\"Lovelace\"}},"
+            + $"\"text\":{System.Text.Json.JsonSerializer.Serialize(text)}}}");
+
+        private async Task ServeAsync(System.Net.Sockets.TcpClient client)
+        {
+            try
+            {
+                using var _ = client;
+                var stream = client.GetStream();
+                var all = new List<byte>();
+                var chunk = new byte[16384];
+                int headEnd = -1, length = 0;
+                while (headEnd < 0 || all.Count < headEnd + 4 + length)
+                {
+                    int n = await stream.ReadAsync(chunk, _stop.Token);
+                    if (n <= 0) return;
+                    all.AddRange(chunk.AsSpan(0, n).ToArray());
+                    if (headEnd >= 0) continue;
+                    headEnd = Encoding.ASCII.GetString(all.ToArray()).IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (headEnd < 0) continue;
+                    var cl = System.Text.RegularExpressions.Regex.Match(Encoding.ASCII.GetString(all.ToArray(), 0, headEnd),
+                        @"Content-Length:\s*(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    length = cl.Success ? int.Parse(cl.Groups[1].Value) : 0;
+                }
+                var bytes = all.ToArray();
+                var head = Encoding.ASCII.GetString(bytes, 0, headEnd);
+                var body = Encoding.UTF8.GetString(bytes, headEnd + 4, bytes.Length - headEnd - 4);
+                var path = System.Text.RegularExpressions.Regex.Match(head, @"\APOST /tg/bot([^/ ]+)/(\w+) ");
+                var (status, json) = !path.Success ? (404, """{"ok":false,"error_code":404,"description":"Not Found"}""")
+                    : path.Groups[1].Value != Token ? (401, """{"ok":false,"error_code":401,"description":"Unauthorized"}""")
+                    : await AnswerAsync(path.Groups[2].Value, body);
+                var payload = Encoding.UTF8.GetBytes(json);
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                    $"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {payload.Length}\r\nConnection: close\r\n\r\n"), _stop.Token);
+                await stream.WriteAsync(payload, _stop.Token);
+            }
+            catch { /* the caller hung up, or the fake stopped */ }
+        }
+
+        private async Task<(int Status, string Json)> AnswerAsync(string method, string body)
+        {
+            Calls.Enqueue((method, body));
+            var form = body.Split('&', StringSplitOptions.RemoveEmptyEntries).Select(kv => kv.Split('=', 2))
+                .ToDictionary(kv => Uri.UnescapeDataString(kv[0]), kv => Uri.UnescapeDataString(kv.Length > 1 ? kv[1].Replace('+', ' ') : ""));
+            switch (method)
+            {
+                case "getMe":
+                    if (MeHold is { } hold) await Task.Run(() => hold.Wait(_stop.Token));
+                    return MeAnswer ?? (200, """{"ok":true,"result":{"id":123456,"is_bot":true,"first_name":"Neo Test","username":"neo_test_bot","can_join_groups":true}}""");
+                case "getWebhookInfo":
+                    return (200, $"{{\"ok\":true,\"result\":{{\"url\":\"{WebhookUrl}\",\"has_custom_certificate\":false,\"pending_update_count\":{Pending}"
+                        + (AllowedUpdates is { } allowed ? $",\"allowed_updates\":{allowed}" : "") + "}}");
+                case "sendMessage":
+                    return SendAnswer ?? (200, """{"ok":true,"result":{"message_id":2}}""");
+                case "getUpdates":
+                    int wait = form.TryGetValue("timeout", out var w) ? int.Parse(w) : 0;
+                    if (wait > 0 && UpdatesAnswers.TryDequeue(out var canned)) return canned;
+                    long offset = form.TryGetValue("offset", out var o) ? long.Parse(o) : 0;
+                    int limit = form.TryGetValue("limit", out var l) ? int.Parse(l) : 100;
+                    var until = DateTime.UtcNow.AddSeconds(wait);
+                    while (true)
+                    {
+                        if (UpdatesConflict is { } conflict)
+                            return (409, $"{{\"ok\":false,\"error_code\":409,\"description\":{System.Text.Json.JsonSerializer.Serialize(conflict)}}}");
+                        lock (_gate)
+                        {
+                            if (offset < 0) _pending.RemoveRange(0, Math.Max(0, _pending.Count + (int)offset));
+                            if (offset > 0) _pending.RemoveAll(u => u.Id < offset);
+                            if (_pending.Count > 0 || DateTime.UtcNow >= until)
+                                return (200, $"{{\"ok\":true,\"result\":[{string.Join(",", _pending.Take(limit).Select(u => u.Json))}]}}");
+                        }
+                        await Task.Delay(20, _stop.Token);
+                    }
+                default:
+                    return (404, """{"ok":false,"error_code":404,"description":"Not Found: method not found"}""");
+            }
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            try { _server.Stop(); } catch { }
+        }
+    }
+
     /// <summary>An ONVIF camera on loopback for the client tests: every request is recorded
     /// (operation, and the raw headers and body) and answered by the given function.</summary>
     private sealed class FakeOnvif : IDisposable
@@ -14486,6 +16047,49 @@ public static class SelfTest
         {
             return frames;
         }
+    }
+
+    private static List<MediaFrame> ReadMediaPackets(params byte[][] packets) => ReadMediaPackets(null, packets);
+
+    private static List<MediaFrame> ReadMediaPackets(string? tag, params byte[][] packets)
+    {
+        var channel = Channel.CreateUnbounded<byte[]>();
+        foreach (var p in packets)
+            channel.Writer.TryWrite(p);
+        channel.Writer.Complete();
+
+        var reader = new MediaFrameReader(channel.Reader, tag);
+        var frames = new List<MediaFrame>();
+        try
+        {
+            while (true)
+                frames.Add(reader.ReadFrameAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult());
+        }
+        catch (EndOfStreamException)
+        {
+            return frames;
+        }
+    }
+
+    /// <summary>A BcMedia H.264 packet with no additional header and an 8-byte payload of <paramref name="fill"/>.</summary>
+    private static byte[] VideoPacket(bool keyframe, byte fill)
+    {
+        var p = new byte[24 + 8];
+        Encoding.ASCII.GetBytes(keyframe ? "00dcH264" : "01dcH264", p);
+        p[8] = 8;
+        p.AsSpan(24).Fill(fill);
+        return p;
+    }
+
+    /// <summary>A BcMedia "NNwb" packet: magic, u16 size twice, payload, padding to 8 bytes.</summary>
+    private static byte[] AudioPacket(string magic, byte[] payload)
+    {
+        var p = new byte[8 + (payload.Length + 7) / 8 * 8];
+        Encoding.ASCII.GetBytes(magic, p);
+        BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(4), (ushort)payload.Length);
+        BinaryPrimitives.WriteUInt16LittleEndian(p.AsSpan(6), (ushort)payload.Length);
+        payload.CopyTo(p, 8);
+        return p;
     }
 
     /// <summary>Wraps the client's connection stream so the test can stall a write:

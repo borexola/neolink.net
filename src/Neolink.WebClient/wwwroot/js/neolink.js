@@ -922,11 +922,15 @@
             // new source attaches.
             const errorBox = () => v.closest('.event-player-media') || v.parentElement;
             v.onerror = () => {
-                // The SD preview can be unplayable (a sub stream that never
-                // delivered a frame) while the HD clip is fine: swap once,
-                // silently, before surfacing an error.
+                // One copy can be unplayable here while the other is fine: swap once,
+                // and tell the page so its buttons show what is really playing.
                 if (fallback && v.dataset.evUrl !== fallback) {
                     const resume = autoplay !== false || !v.paused;
+                    // A still-recording clip fails transiently, so only a finished one is given up on.
+                    if (!ongoing) {
+                        v.dataset.evFailed = url;
+                        try { playerHost?.invokeMethodAsync('OnEventCopyFailed', url)?.catch(() => { }); } catch { }
+                    }
                     v.dataset.evUrl = fallback;
                     v.src = fallback;
                     try { v.load(); } catch { }
@@ -988,10 +992,11 @@
                 else if (!v.dataset.evErrTimer)
                     v.dataset.evErrTimer = String(setTimeout(show, 7000));
             };
-            // A repaired SD copy stands in for its url: a re-render must not undo the swap.
-            if (v.dataset.evUrl !== url && v.dataset.evUrl !== url + '&repair=1') {
+            // A repaired or fallen-back copy stands in for its url: a re-render must not undo the swap.
+            if (v.dataset.evUrl !== url && v.dataset.evUrl !== url + '&repair=1' && v.dataset.evFailed !== url) {
                 errorBox()?.querySelector('.video-error')?.remove();
                 clearErrTimer();
+                delete v.dataset.evFailed;
                 const at = (v.currentTime && isFinite(v.currentTime)) ? v.currentTime : 0;
                 const wasPlaying = !v.paused;
                 v.dataset.evUrl = url;

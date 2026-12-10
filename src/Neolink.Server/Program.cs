@@ -1154,7 +1154,7 @@ if (config.WebPort > 0)
 {
     // Web-UI accounts (users.json in the state dir). Auth is off until the
     // first account (the admin) is created from the UI itself.
-    var userStore = new UserStore(stateDir, legacyDir: configDir);
+    var userStore = new UserStore(stateDir, legacyDir: configDir, protector: secretProtector);
     if (!userStore.Enabled)
         Log.Info("Web UI authentication is off: create the admin account from the UI to enable it");
     if (config.EffectiveResetAdminPassword)

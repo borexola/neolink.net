@@ -546,25 +546,40 @@
                             </span>
                             @if (sel.HasCameraClip || sel.HasPreview)
                             {
+                                // What was asked for, then what is on screen: a copy this browser could not
+                                // play stays greyed out and leaves another one showing.
+                                bool camDead = CopyDead(sel, "camera"), hdDead = CopyDead(sel, "clip"), sdDead = CopyDead(sel, "preview");
+                                bool camSel = sel.HasCameraClip && _cameraCopy, sdSel = !camSel && _sd && sel.HasPreview;
+                                bool camOn = camSel && !camDead;
+                                bool sdOn = sdSel ? !sdDead : !camSel && hdDead;
                                 <span class="player-div" aria-hidden="true">|</span>
                                 <span class="player-group" title="@T["Recording quality"]">
                                     @if (sel.HasCameraClip)
                                     {
-                                        <button class="chip @(_cameraCopy ? "chip-active" : "")"
+                                        <button class="chip @(camOn ? "chip-active" : "")" disabled="@camDead"
                                                 title="@T["The camera's own recording, fetched from its SD card; it starts at the camera's trigger"]"
                                                 @onclick="() => SetCameraCopyAsync(true)">@T["Camera"]</button>
                                     }
-                                    <button class="chip @(!_cameraCopy && !_sd ? "chip-active" : "")" title="@T["Full-quality main-stream recording"]"
+                                    <button class="chip @(!camOn && !sdOn ? "chip-active" : "")" title="@T["Full-quality main-stream recording"]"
+                                            disabled="@hdDead"
                                             @onclick="async () => { _cameraCopy = false; await SetStreamAsync(sd: false); }">HD</button>
                                     @if (sel.HasPreview)
                                     {
-                                        <button class="chip @(!_cameraCopy && _sd ? "chip-active" : "")"
+                                        <button class="chip @(sdOn ? "chip-active" : "")" disabled="@sdDead"
                                                 title="@T["Low-res sub-stream recording: smoother fast-forward on slow storage"]"
                                                 @onclick="async () => { _cameraCopy = false; await SetStreamAsync(sd: true); }">SD</button>
                                     }
                                 </span>
                             }
                         </div>
+                        @if (CopyDead(sel, "camera") || CopyDead(sel, "preview") || CopyDead(sel, "clip"))
+                        {
+                            <div class="player-note">@(CopyDead(sel, "camera")
+                                ? T["This browser could not play the camera's copy, so HD is showing"]
+                                : CopyDead(sel, "preview")
+                                    ? T["This browser could not play the SD copy, so HD is showing"]
+                                    : T["This browser could not play the HD copy, so SD is showing"])</div>
+                        }
                         @if (sel.HasCameraClip && _cameraCopy && sel.CameraClipStart is { } camStart)
                         {
                             var lead = (sel.Start - camStart).TotalSeconds;
@@ -933,6 +948,7 @@
 
         // (Re)attach the load-more sentinel: the element moves on each page grow.
         _selfRef ??= DotNetObjectReference.Create(this);
+        try { await JS.InvokeVoidAsync("neolink.playerHostInit", _selfRef); } catch { }
         try
         {
             if (_hasMore && !_sdMode)
@@ -1864,7 +1880,7 @@
     private string Artifact(ApiEvent ev, string kind)
     {
         var url = $"{Base}/api/events/{Uri.EscapeDataString(ev.Id)}/{kind}{TokenQuery('?')}";
-        return $"{url}{(url.Contains('?') ? '&' : '?')}v={ev.ArtifactVersion}";
+        return $"{url}{(url.Contains('?') ? '&' : '?')}v={(kind == "thumb" ? ev.ArtifactVersion : ev.VideoVersion)}";
     }
 
     /// <summary>The camera's own copy (from its SD card) plays first when the event has one;
@@ -1882,6 +1898,17 @@
     private string? PlayerFallback(ApiEvent ev) =>
         ev.HasCameraClip && _cameraCopy ? (ev.HasClip ? Artifact(ev, "clip") : null)
         : ev.HasPreview && ev.HasClip ? Artifact(ev, _sd ? "clip" : "preview") : null;
+
+    /// <summary>The event copy this browser could not play; the player fell back to the other one.</summary>
+    private string? _failedUrl;
+    private bool CopyDead(ApiEvent ev, string kind) => _failedUrl == Artifact(ev, kind);
+
+    [JSInvokable]
+    public Task OnEventCopyFailed(string url) => InvokeAsync(() =>
+    {
+        _failedUrl = url;
+        StateHasChanged();
+    });
 
     private async Task SetCameraCopyAsync(bool on)
     {

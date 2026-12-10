@@ -201,7 +201,7 @@ public sealed class WebApiOptions
 ///   POST /api/cameras/{name}/wake-hint: external "the camera is up for an event" signal (battery cams)
 ///   GET /api/recordings/{camera}[/{date}[/{file}]], browse/play continuous footage
 ///   GET .../{date}/export?from=&to=[&format=mp4][&estimate=1], a range (≤ one day) as one MP4 or a zip
-///   /api/auth/* (status/setup/login/reset-admin), /api/users (admin CRUD),
+///   /api/auth/* (status/setup/login/logout/reset-admin), /api/users (admin CRUD),
 ///   GET/PUT /api/me/settings[/{page}]: web-UI accounts; once any account exists, every
 ///   other /api route requires a Bearer session token (or ?token= where headers
 ///   can't go: media elements and the stream WebSocket)
@@ -303,6 +303,8 @@ public static class WebApi
         List<string>? WebhookHeaders = null, string? WebhookPreset = null,
         bool? WebhookServerAlerts = null, string? PublicUrl = null,
         bool? WebhookEventAnimation = null,
+        string? TelegramChatId = null, int? TelegramTopicId = null,
+        string? TelegramToken = null, string? TelegramApiUrl = null, string? TelegramChatName = null,
         string? EventSnapshotMode = null,
         bool? OfflineAttachSnapshots = null, int? OfflineSnapshotCount = null,
         int? OfflineSnapshotLookbackMinutes = null);
@@ -367,23 +369,46 @@ public static class WebApi
             : "no-store";
     }
 
+    /// <summary>The largest response sent whole through Home Assistant's ingress proxy, which
+    /// buffers up to 4,194,000 bytes and streams anything larger without its Content-Length.</summary>
+    internal const long IngressBufferedMax = 4_000_000;
+
+    /// <summary>For an open-ended range ("bytes=N-") with more than <paramref name="max"/> bytes left, the Range
+    /// header to answer instead; null otherwise: a range with an end is answered exactly as asked.</summary>
+    internal static string? CapRange(string? range, long length, long max)
+    {
+        if (!System.Net.Http.Headers.RangeHeaderValue.TryParse(range, out var parsed)
+            || !string.Equals(parsed.Unit, "bytes", StringComparison.OrdinalIgnoreCase) || parsed.Ranges.Count != 1)
+            return null;
+        return parsed.Ranges.First() is { From: { } from, To: null } && length - from > max
+            ? $"bytes={from}-{from + max - 1}"
+            : null;
+    }
+
     private static IResult ServeMp4(HttpContext ctx, string path, string? downloadName = null)
     {
-        // Home Assistant's ingress proxy mishandles ranged media (field report:
-        // finished clips decode-fail mid-play through ingress while the same
-        // bytes download and play everywhere), so behind ingress a clip is one
-        // plain 200 stream the proxy cannot mis-stitch. Direct port, Docker and
-        // reverse-proxy access keep full range support.
+        // Behind Home Assistant ingress a file the proxy buffers is one plain 200. A larger one loses its
+        // Content-Length there and browsers fail to load it, so it is answered in ranged slices that fit.
         bool ingress = ctx.Request.Headers.ContainsKey("X-Ingress-Path");
+        bool Ranged(long length, bool growing)
+        {
+            if (growing || ingress && length <= IngressBufferedMax) return false;
+            if (!ingress || downloadName != null) return true;
+            if (CapRange(ctx.Request.Headers.Range, length, IngressBufferedMax) is { } slice)
+                ctx.Request.Headers.Range = slice;
+            // A browser cache holding parts of the file asks for ranges with an end, which cannot be capped.
+            ctx.Response.Headers.CacheControl = "no-store";
+            return true;
+        }
         try
         {
             var stream = VirtualMp4.Open(path, out var snapLen, out var snapTime, out var growing);
-            // A still-growing file gets the same one-plain-200 treatment as
-            // ingress: Chrome resumes a ranged stream with If-Range long after
+            // A still-growing file is one plain 200 whatever its size:
+            // Chrome resumes a ranged stream with If-Range long after
             // any snapshot of a growing file has rolled, and a mismatched
             // resume is a FATAL media error, not a clean restart. One
             // connection, one representation, nothing to mismatch.
-            bool ranges = !ingress && !growing;
+            bool ranges = Ranged(stream.Length, growing);
             if (!ranges)
                 ctx.Response.Headers.AcceptRanges = "none";
             return Results.Stream(stream, "video/mp4",
@@ -405,13 +430,15 @@ public static class WebApi
                 mtime = info.LastWriteTimeUtc;
             }
             catch { }
-            if (ingress)
-                ctx.Response.Headers.AcceptRanges = "none";
             // Still through the vault: an encrypted file must decrypt on this
             // fallback path too (a plaintext file comes back as a raw FileStream).
-            return Results.Stream(FootageVault.OpenRead(path), "video/mp4",
+            var raw = FootageVault.OpenRead(path);
+            bool ranges = Ranged(raw.Length, growing: false);
+            if (!ranges)
+                ctx.Response.Headers.AcceptRanges = "none";
+            return Results.Stream(raw, "video/mp4",
                 fileDownloadName: downloadName, lastModified: mtime, entityTag: etag,
-                enableRangeProcessing: !ingress);
+                enableRangeProcessing: ranges);
         }
     }
     private sealed record PasswordRequest(string? Password);
@@ -522,15 +549,18 @@ public static class WebApi
 
         // The session token travels as a Bearer header, or as ?token= for the
         // places headers can't go (video/img elements, the stream WebSocket).
-        UserRecord? SessionUser(HttpContext ctx)
+        string? SessionToken(HttpContext ctx)
         {
             string? token = null;
             var header = ctx.Request.Headers.Authorization.ToString();
             if (header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
                 token = header["Bearer ".Length..].Trim();
             token ??= ctx.Request.Query["token"];
-            return string.IsNullOrEmpty(token) ? null : userStore.ValidateToken(token);
+            return string.IsNullOrEmpty(token) ? null : token;
         }
+
+        UserRecord? SessionUser(HttpContext ctx) =>
+            SessionToken(ctx) is { } token ? userStore.ValidateToken(token) : null;
 
         // Once any account exists, every /api call (except the auth handshake
         // itself) requires a valid session. The Blazor UI shell stays public so
@@ -586,14 +616,14 @@ public static class WebApi
         HashSet<string>? CameraLimit(HttpContext ctx) => LimitOf(ctx.Items["authUser"] as UserRecord);
         bool CanSee(HttpContext ctx, string? camera) => Sees(ctx.Items["authUser"] as UserRecord, camera);
 
-        // Cancels a long-lived socket within seconds of its camera leaving the account's limit.
-        static async Task WhileVisibleAsync(UserRecord? user, string camera, CancellationTokenSource session)
+        // Cancels a long-lived socket within seconds of its camera leaving the account's limit, or its session ending.
+        static async Task WhileVisibleAsync(UserRecord? user, string camera, CancellationTokenSource session, Func<bool>? signedIn = null)
         {
             using var tick = new PeriodicTimer(TimeSpan.FromSeconds(5));
             try
             {
                 while (await tick.WaitForNextTickAsync(session.Token))
-                    if (!Sees(user, camera)) session.Cancel();
+                    if (!Sees(user, camera) || signedIn?.Invoke() == false) session.Cancel();
             }
             catch (OperationCanceledException) { }
         }
@@ -742,6 +772,15 @@ public static class WebApi
             }
             loginGuard.RecordSuccess(user.Name);
             return Results.Json(new { token = userStore.IssueToken(user), user = user.Name, admin = user.Admin });
+        });
+
+        // Sign-out ends the session on the server too, so a copied token stops working.
+        app.MapPost("/api/auth/logout", (HttpContext ctx) =>
+        {
+            var user = SessionUser(ctx);
+            if (user != null && SessionToken(ctx) is { } token && userStore.RevokeToken(token))
+                Log.Info($"Web sign-out: '{user.Name}'");
+            return Results.Json(new { ok = true });
         });
 
         // ---- identity-provider sign-in (OIDC): browser doors, outside /api -----
@@ -2061,6 +2100,11 @@ public static class WebApi
                     webhookPreset = s.WebhookPreset,
                     webhookServerAlerts = s.WebhookServerAlerts,
                     webhookEventAnimation = s.WebhookEventAnimation,
+                    telegramChatId = s.TelegramChatId,
+                    telegramTopicId = s.TelegramTopicId,
+                    telegramChatName = s.TelegramChatName,
+                    hasTelegramToken = notifier.Store.HasTelegramToken,
+                    telegramApiUrl = s.TelegramApiUrl,
                     publicUrl = s.PublicUrl,
                     cameras = cameras.Select(c => c.Name).ToList(),
                 };
@@ -2122,6 +2166,7 @@ public static class WebApi
                         "text" => "text",
                         "snapshot" => "snapshot",
                         "multipart" => "multipart",
+                        "telegram" => "telegram",
                         _ => "json",
                     },
                     WebhookBodyTemplate = req.WebhookBodyTemplate == null ? cur.WebhookBodyTemplate
@@ -2131,6 +2176,12 @@ public static class WebApi
                     WebhookPreset = Cap(req.WebhookPreset ?? cur.WebhookPreset, 40),
                     WebhookServerAlerts = req.WebhookServerAlerts ?? cur.WebhookServerAlerts,
                     WebhookEventAnimation = req.WebhookEventAnimation ?? cur.WebhookEventAnimation,
+                    TelegramChatId = Cap((req.TelegramChatId ?? cur.TelegramChatId).Trim(), 80),
+                    TelegramTopicId = Math.Max(0, req.TelegramTopicId ?? cur.TelegramTopicId),
+                    // The name belongs to one chat: another chat ID without a name of its own drops it.
+                    TelegramChatName = Neolink.Notifications.TelegramConnect.Plain(req.TelegramChatName
+                        ?? (req.TelegramChatId == null || req.TelegramChatId.Trim() == cur.TelegramChatId ? cur.TelegramChatName : ""), 100),
+                    TelegramApiUrl = Cap((req.TelegramApiUrl ?? cur.TelegramApiUrl).Trim(), 2000),
                     PublicUrl = Cap((req.PublicUrl ?? cur.PublicUrl).Trim(), 2000),
                 };
             }
@@ -2141,7 +2192,7 @@ public static class WebApi
             app.MapPut("/api/admin/notifications", (NotificationRequest req, HttpContext ctx) =>
             {
                 if (AdminOnly(ctx) is { } denied) return denied;
-                notifier.Store.Save(MergedFrom(req), req.Password, req.WebhookToken); // secrets write-only
+                notifier.Store.Save(MergedFrom(req), req.Password, req.WebhookToken, req.TelegramToken); // secrets write-only
                 return Results.Json(ShapeNotifications());
             });
 
@@ -2159,10 +2210,65 @@ public static class WebApi
             app.MapPost("/api/admin/notifications/webhook-test", async (NotificationRequest req, HttpContext ctx) =>
             {
                 if (AdminOnly(ctx) is { } denied) return denied;
-                var error = await notifier.SendTestWebhookAsync(MergedFrom(req), req.WebhookToken, ctx.RequestAborted);
+                var error = await notifier.SendTestWebhookAsync(MergedFrom(req), req.WebhookToken, ctx.RequestAborted,
+                    req.TelegramToken);
                 return error == null
                     ? Results.Json(new { ok = true })
                     : Results.Json(new { error }, statusCode: 502);
+            });
+
+            // Telegram chat finder: a one-time code, read from the bot's updates for a few minutes at most.
+            app.MapPost("/api/admin/notifications/telegram-connect", async (NotificationRequest req, HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                var s = MergedFrom(req);
+                s.WebhookBodyMode = Neolink.Notifications.TelegramSender.Mode;
+                try
+                {
+                    var st = await notifier.TelegramConnect.StartAsync(s, req.TelegramToken ?? notifier.Store.TelegramToken(),
+                        Neolink.Notifications.WebhookSender.Client(s), ctx.RequestAborted);
+                    return Results.Json(new
+                    {
+                        id = st.Id, botName = st.BotName, botUsername = st.BotUsername, code = st.Code, secondsLeft = st.Seconds,
+                    });
+                }
+                catch (Neolink.Notifications.TelegramConnectException ex)
+                {
+                    return Results.Json(new { kind = ex.Kind, error = ex.Message }, statusCode: 502);
+                }
+            });
+
+            app.MapGet("/api/admin/notifications/telegram-connect", (string? id, HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                var st = notifier.TelegramConnect.Current(id);
+                return Results.Json(new
+                {
+                    state = st.State, kind = st.Kind, error = st.Detail, chatId = st.ChatId, chatTitle = st.ChatTitle,
+                    chatType = st.ChatType, topicId = st.TopicId, secondsLeft = st.SecondsLeft,
+                    strayFrom = st.StrayFrom, strayType = st.StrayType, strayWrong = st.StrayWrong, strayStart = st.StrayStart, strays = st.Strays,
+                });
+            });
+
+            app.MapDelete("/api/admin/notifications/telegram-connect", (string? id, HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                notifier.TelegramConnect.Cancel(id);
+                return Results.Json(new { ok = true });
+            });
+
+            // Disconnect: forgets the bot token, chat and topic and ends a waiting Connect; the other settings stay.
+            app.MapDelete("/api/admin/notifications/telegram", (HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                var s = notifier.Store.Snapshot();
+                s.TelegramChatId = "";
+                s.TelegramTopicId = 0;
+                s.TelegramChatName = "";
+                notifier.Store.Save(s, null, null, ""); // "" clears a write-only secret
+                notifier.TelegramConnect.Cancel();
+                Log.Info("Telegram disconnected: the bot token and chat were forgotten");
+                return Results.Json(ShapeNotifications());
             });
         }
 
@@ -5116,7 +5222,9 @@ public static class WebApi
             var user = SessionName(ctx);
             using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
             using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var access = WhileVisibleAsync(ctx.Items["authUser"] as UserRecord, camName, session);
+            var token = ctx.Items["authUser"] is UserRecord ? SessionToken(ctx) : null;
+            var access = WhileVisibleAsync(ctx.Items["authUser"] as UserRecord, camName, session,
+                token == null ? null : () => userStore.ValidateToken(token) != null);
             try
             {
                 await StreamToWebSocketAsync(ws, hub, session.Token, o.Viewers, from, user).ConfigureAwait(false);

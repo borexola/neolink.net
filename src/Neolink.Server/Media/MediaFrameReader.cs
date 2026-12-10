@@ -22,8 +22,8 @@ namespace Neolink.Media;
 ///   0x32303031 "1002"  InfoV2     (header_size=32)
 ///   0x63643030-39      IFrame     ("00dc".."90dc"; low digit = channel)
 ///   0x63643130-39      PFrame     ("01dc".."91dc")
-///   0x62773530         AAC        ("05wb")
-///   0x62773130         ADPCM      ("01wb")
+///   0x62773530-39      AAC        ("05wb".."95wb"; only "05wb" is a confirmed layout)
+///   0x62773130-39      ADPCM      ("01wb".."91wb"; only "01wb" is a confirmed layout)
 /// Payloads are padded to 8-byte boundaries.
 /// </summary>
 public sealed class MediaFrameReader
@@ -34,15 +34,28 @@ public sealed class MediaFrameReader
     private const uint MagicIframeLast = 0x63643039;
     private const uint MagicPframeFirst = 0x63643130;
     private const uint MagicPframeLast = 0x63643139;
-    private const uint MagicAac = 0x62773530;
-    private const uint MagicAdpcm = 0x62773130;
+    private const uint MagicAacFirst = 0x62773530;
+    private const uint MagicAacLast = 0x62773539;
+    private const uint MagicAdpcmFirst = 0x62773130;
+    private const uint MagicAdpcmLast = 0x62773139;
     private const int PadSize = 8;
+    private const int MaxWarnedMagics = 16;
+    private const long DesyncWarnEveryMs = 60_000;
 
     private readonly ChunkStream _stream;
+    private readonly string _prefix;
+    private readonly HashSet<uint> _warned = new();
+    private long? _desyncWarnedAt;
+    private int _desyncs;
 
-    public MediaFrameReader(ChannelReader<byte[]> chunks)
+    /// <summary>Millisecond clock behind the desync warning limit; replaced in tests.</summary>
+    internal Func<long> Clock = () => Environment.TickCount64;
+
+    /// <param name="tag">Names the camera and stream in this reader's warnings.</param>
+    public MediaFrameReader(ChannelReader<byte[]> chunks, string? tag = null)
     {
         _stream = new ChunkStream(chunks);
+        _prefix = tag == null ? "" : tag + ": ";
     }
 
     /// <summary>Reads the next media frame. Throws EndOfStreamException when the source completes.</summary>
@@ -54,17 +67,33 @@ public sealed class MediaFrameReader
             var peek = await _stream.PeekAsync(4, ct).ConfigureAwait(false);
             uint magic = BinaryPrimitives.ReadUInt32LittleEndian(peek.Span);
 
-            bool known = magic is MagicInfoV1 or MagicInfoV2 or MagicAac or MagicAdpcm
+            bool known = magic is MagicInfoV1 or MagicInfoV2
                 or (>= MagicIframeFirst and <= MagicIframeLast)
-                or (>= MagicPframeFirst and <= MagicPframeLast);
+                or (>= MagicPframeFirst and <= MagicPframeLast)
+                or (>= MagicAacFirst and <= MagicAacLast)
+                or (>= MagicAdpcmFirst and <= MagicAdpcmLast);
 
+            if (IsDigitsWb(magic) && magic is not (MagicAacFirst or MagicAdpcmFirst))
+            {
+                // Unconfirmed layout: trusted only when it repeats its u16 size, as "05wb" and "01wb" do.
+                var head = await _stream.PeekAsync(8, ct).ConfigureAwait(false);
+                ushort size = BinaryPrimitives.ReadUInt16LittleEndian(head.Span[4..]);
+                if (size != BinaryPrimitives.ReadUInt16LittleEndian(head.Span[6..]))
+                    known = false;
+                else if (!known)
+                {
+                    WarnOnce(magic, "of an unknown type; skipping them");
+                    await SkipAsync(8 + size + Padding(size), ct).ConfigureAwait(false);
+                    continue;
+                }
+            }
             if (!known)
             {
                 // Desynchronized: slide one byte forward and hunt for the next magic.
                 // (More robust than the original, which tears down the whole connection.)
                 if (wasSynced)
                 {
-                    Log.Warn($"Media stream desynchronized (magic 0x{magic:x8}); resynchronizing");
+                    WarnDesync(magic);
                     wasSynced = false;
                 }
                 _stream.Consume(1);
@@ -72,6 +101,7 @@ public sealed class MediaFrameReader
             }
             _stream.Consume(4);
 
+            MediaFrame? audio;
             switch (magic)
             {
                 case MagicInfoV1:
@@ -81,12 +111,41 @@ public sealed class MediaFrameReader
                     return await ReadVideoAsync(keyframe: true, ct).ConfigureAwait(false);
                 case >= MagicPframeFirst and <= MagicPframeLast:
                     return await ReadVideoAsync(keyframe: false, ct).ConfigureAwait(false);
-                case MagicAac:
-                    return await ReadAacAsync(ct).ConfigureAwait(false);
+                case >= MagicAacFirst and <= MagicAacLast:
+                    audio = await ReadAacAsync(magic != MagicAacFirst, ct).ConfigureAwait(false);
+                    break;
                 default:
-                    return await ReadAdpcmAsync(ct).ConfigureAwait(false);
+                    audio = await ReadAdpcmAsync(magic != MagicAdpcmFirst, ct).ConfigureAwait(false);
+                    break;
             }
+            if (audio != null) return audio;
+            WarnOnce(magic, "that do not hold the expected audio; dropping them");
         }
+    }
+
+    private static bool IsDigitsWb(uint magic) =>
+        magic >> 16 == 0x6277 && (byte)magic is >= 0x30 and <= 0x39 && (byte)(magic >> 8) is >= 0x30 and <= 0x39;
+
+    private static string MagicText(uint magic) =>
+        string.Create(4, magic, static (s, m) => { for (int i = 0; i < 4; i++) s[i] = (char)(byte)(m >> (8 * i)); });
+
+    /// <summary>One warning per distinct "NNwb" magic for the life of this reader, up to a small cap.</summary>
+    private void WarnOnce(uint magic, string what)
+    {
+        if (_warned.Count >= MaxWarnedMagics || !_warned.Add(magic)) return;
+        Log.Warn($"{_prefix}media stream has \"{MagicText(magic)}\" packets {what} (magic 0x{magic:x8})");
+    }
+
+    /// <summary>Warns on the first desync, then at most once a minute with the count since.</summary>
+    private void WarnDesync(uint magic)
+    {
+        _desyncs++;
+        long now = Clock();
+        if (_desyncWarnedAt is { } at && now - at < DesyncWarnEveryMs) return;
+        Log.Warn($"{_prefix}Media stream desynchronized (magic 0x{magic:x8}); resynchronizing" +
+                 (_desyncs > 1 ? $" ({_desyncs} times since the last warning)" : ""));
+        _desyncWarnedAt = now;
+        _desyncs = 0;
     }
 
     // Headers are parsed IN PLACE from the peek buffer (parse, then consume):
@@ -146,21 +205,42 @@ public sealed class MediaFrameReader
         return new VideoFrame(codec, keyframe, microseconds, unixTime, data);
     }
 
-    private async ValueTask<AacFrame> ReadAacAsync(CancellationToken ct)
+    /// <summary>Null when a packet of an unconfirmed layout does not start with an ADTS header.</summary>
+    private async ValueTask<AacFrame?> ReadAacAsync(bool unconfirmed, CancellationToken ct)
     {
         var head = await _stream.PeekAsync(4, ct).ConfigureAwait(false);
         ushort payloadSize = BinaryPrimitives.ReadUInt16LittleEndian(head.Span);
         _stream.Consume(4);
+        if (unconfirmed)
+        {
+            // ADTS: 12-bit sync word 0xFFF, then layer 0.
+            var body = await _stream.PeekAsync(payloadSize + Padding(payloadSize), ct).ConfigureAwait(false);
+            if (payloadSize < 2 || body.Span[0] != 0xFF || (body.Span[1] & 0xF6) != 0xF0)
+            {
+                _stream.Consume(body.Length);
+                return null;
+            }
+        }
         var data = await ReadBytesAsync(payloadSize, ct).ConfigureAwait(false);
         await SkipAsync(Padding(payloadSize), ct).ConfigureAwait(false);
         return new AacFrame(data);
     }
 
-    private async ValueTask<AdpcmFrame> ReadAdpcmAsync(CancellationToken ct)
+    /// <summary>Null when a packet of an unconfirmed layout lacks the ADPCM sub-header.</summary>
+    private async ValueTask<AdpcmFrame?> ReadAdpcmAsync(bool unconfirmed, CancellationToken ct)
     {
         var head = await _stream.PeekAsync(4, ct).ConfigureAwait(false);
         ushort payloadSize = BinaryPrimitives.ReadUInt16LittleEndian(head.Span);
         _stream.Consume(4);
+        if (unconfirmed)
+        {
+            var body = await _stream.PeekAsync(payloadSize + Padding(payloadSize), ct).ConfigureAwait(false);
+            if (payloadSize < 4 || BinaryPrimitives.ReadUInt16LittleEndian(body.Span) != 0x0100)
+            {
+                _stream.Consume(body.Length);
+                return null;
+            }
+        }
         // Sub-header: u16 magic 0x0100, u16 half block size
         var sub = await _stream.PeekAsync(4, ct).ConfigureAwait(false);
         ushort subMagic = BinaryPrimitives.ReadUInt16LittleEndian(sub.Span);

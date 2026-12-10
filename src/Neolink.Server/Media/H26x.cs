@@ -83,9 +83,52 @@ public static class H26x
         }
     }
 
-    private static bool ParseH264Sps(ReadOnlySpan<byte> sps, out uint width, out uint height)
+    /// <summary>level_idc with its MaxMBPS, MaxFS and MaxDpbMbs (H.264 table A-1).</summary>
+    private static readonly (byte Level, uint MaxMbps, uint MaxFs, uint MaxDpbMbs)[] H264Levels =
     {
-        width = height = 0;
+        (30, 40500, 1620, 8100), (31, 108000, 3600, 18000), (32, 216000, 5120, 20480),
+        (40, 245760, 8192, 32768), (42, 522240, 8704, 34816), (50, 589824, 22080, 110400),
+        (51, 983040, 36864, 184320), (52, 2073600, 36864, 184320),
+    };
+
+    /// <summary>The lowest H.264 level this SPS's picture size fits (30 fps assumed), or its own
+    /// level when that is already as low. Decoders size their frame buffers from the level.</summary>
+    public static byte RealisticH264Level(ReadOnlySpan<byte> sps)
+    {
+        if (sps.Length < 4) return 0;
+        byte declared = sps[3];
+        try
+        {
+            if (!ParseH264Sps(sps, out _, out _, out uint refs, out uint mbs)) return declared;
+            uint needFrames = Math.Min(16, 2 * Math.Max(refs, 1) + 1); // references plus reorder room
+            foreach (var l in H264Levels)
+            {
+                if (l.Level >= declared) break;
+                if (mbs <= l.MaxFs && mbs * 30 <= l.MaxMbps && l.MaxDpbMbs / mbs >= needFrames)
+                    return l.Level;
+            }
+        }
+        catch { } // an SPS we cannot follow keeps its own level
+        return declared;
+    }
+
+    /// <summary>The SPS with an overstated level lowered (a copy), or the same array when it is fine.</summary>
+    public static byte[] WithRealisticH264Level(byte[] sps)
+    {
+        byte level = RealisticH264Level(sps);
+        if (sps.Length < 4 || level == sps[3]) return sps;
+        var copy = (byte[])sps.Clone();
+        copy[3] = level;
+        return copy;
+    }
+
+    private static bool ParseH264Sps(ReadOnlySpan<byte> sps, out uint width, out uint height) =>
+        ParseH264Sps(sps, out width, out height, out _, out _);
+
+    private static bool ParseH264Sps(ReadOnlySpan<byte> sps, out uint width, out uint height,
+        out uint maxRefFrames, out uint frameMbs)
+    {
+        width = height = maxRefFrames = frameMbs = 0;
         var r = new BitReader(sps, skipBytes: 1); // NAL header
         uint profile = r.Bits(8);
         r.Bits(8);  // constraint flags + reserved
@@ -131,7 +174,7 @@ public static class H26x
             uint cycles = r.Ue();
             for (uint i = 0; i < cycles; i++) r.Se();
         }
-        r.Ue();    // max_num_ref_frames
+        maxRefFrames = r.Ue();
         r.Bits(1); // gaps_in_frame_num_value_allowed_flag
 
         uint widthMbs = r.Ue() + 1;
@@ -142,6 +185,7 @@ public static class H26x
 
         width = widthMbs * 16;
         height = (2 - frameMbsOnly) * heightMapUnits * 16;
+        frameMbs = widthMbs * (2 - frameMbsOnly) * heightMapUnits;
 
         if (r.Bits(1) == 1) // frame_cropping_flag
         {

@@ -56,15 +56,21 @@ public sealed class Notifier
     {
         _store = store;
         _serverName = string.IsNullOrWhiteSpace(serverName) ? "Neolink.NET server" : serverName;
+        TelegramConnect = new TelegramConnect(_serverName);
     }
 
     public NotificationStore Store => _store;
 
+    internal TelegramConnect TelegramConnect { get; }
+
     internal static bool EmailReady(NotificationSettings s) =>
         s.Enabled && !string.IsNullOrWhiteSpace(s.Recipient) && !string.IsNullOrWhiteSpace(s.SmtpHost);
 
+    // Telegram has no URL to paste: its bot token and chat ID are what make it deliverable.
     internal static bool WebhookReady(NotificationSettings s) =>
-        s.WebhookEnabled && !string.IsNullOrWhiteSpace(s.WebhookUrl);
+        s.WebhookEnabled && (TelegramSender.Is(s)
+            ? s.TelegramTokenEnc.Length > 0 && !string.IsNullOrWhiteSpace(s.TelegramChatId)
+            : !string.IsNullOrWhiteSpace(s.WebhookUrl));
 
     private static AlertChannels ReadyChannels(NotificationSettings s) =>
         (EmailReady(s) ? AlertChannels.Email : AlertChannels.None)
@@ -169,20 +175,23 @@ public sealed class Notifier
     }
 
     /// <summary>Sends a test webhook with the given (possibly unsaved) settings;
-    /// <paramref name="token"/> null = use the stored one. Returns null on
+    /// a null token = use the stored one. Returns null on
     /// success, else a short error to show the user. Never throws.</summary>
     public async Task<string?> SendTestWebhookAsync(NotificationSettings settings, string? token,
-        CancellationToken ct)
+        CancellationToken ct, string? telegramToken = null)
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(settings.WebhookUrl)) return "Set the webhook URL first.";
+            if (!TelegramSender.Is(settings) && string.IsNullOrWhiteSpace(settings.WebhookUrl))
+                return "Set the webhook URL first.";
             var alert = new Alert("test", false, $"{_serverName}: test notification",
                 "Test notification",
                 "This is a test from Neolink.NET. If it reached you, the webhook is configured correctly.",
                 Channels: AlertChannels.Webhook);
-            await WebhookSender.SendAsync(settings, token ?? _store.WebhookToken(), alert, _serverName, ct)
-                .ConfigureAwait(false);
+            var secret = TelegramSender.Is(settings)
+                ? telegramToken ?? _store.TelegramToken()
+                : token ?? _store.WebhookToken();
+            await WebhookSender.SendAsync(settings, secret, alert, _serverName, ct).ConfigureAwait(false);
             return null;
         }
         catch (Exception ex)
@@ -219,8 +228,8 @@ public sealed class Notifier
         {
             try
             {
-                await WebhookSender.SendAsync(s, _store.WebhookToken(), alert, _serverName, ct)
-                    .ConfigureAwait(false);
+                var secret = TelegramSender.Is(s) ? _store.TelegramToken() : _store.WebhookToken();
+                await WebhookSender.SendAsync(s, secret, alert, _serverName, ct).ConfigureAwait(false);
                 Log.Info($"Notification webhooked: {alert.Subject}");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -228,11 +237,15 @@ public sealed class Notifier
             {
                 // Scheme and host only: a Discord or Slack webhook URL carries its
                 // own token in the path, and logs get pasted into bug reports.
-                Log.Warn($"Notification webhook failed ({alert.Subject}) via {WebhookHost(s.WebhookUrl)}: " +
+                Log.Warn($"Notification webhook failed ({alert.Subject}) via {WebhookHost(s)}: " +
                          $"{Log.Flatten(ex)}: check Server settings → Notifications; nothing else is affected");
             }
         }
     }
+
+    internal static string WebhookHost(NotificationSettings s) =>
+        !TelegramSender.Is(s) ? WebhookHost(s.WebhookUrl)
+        : string.IsNullOrWhiteSpace(s.TelegramApiUrl) ? "Telegram" : WebhookHost(s.TelegramApiUrl);
 
     internal static string WebhookHost(string? url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var u) ? $"{u.Scheme}://{u.Host}" : "(webhook)";
