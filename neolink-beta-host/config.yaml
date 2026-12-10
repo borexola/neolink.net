@@ -1,0 +1,52 @@
+# Beta channel on host networking, for UDP-only battery cameras: the rolling :beta image with host_network on.
+# Binds 8654/8655 on the host, so it runs instead of the other add-ons. Must live on the default branch.
+name: Neolink.NET (beta, host network)
+version: "beta"
+slug: neolink_beta_host
+description: >-
+  Try new features on host networking, for UDP-only battery cameras. Runs instead of your current add-on.
+url: https://github.com/borexola/neolink.net
+arch:
+  - amd64
+  - aarch64
+image: ghcr.io/borexola/neolink.net-addon-{arch}
+startup: services
+boot: manual
+hassio_api: true
+services:
+  - mqtt:want
+map:
+  # Its own /config, so the beta never touches your production settings.
+  - addon_config:rw
+  - media:rw
+  - share:rw
+host_network: true
+# A fresh install records here, not in the shared /media/neolink; copied settings keep their own folder.
+environment:
+  NEOLINK_FRESH_RECORDING_PATH: /media/neolink-beta
+ingress: true
+ingress_port: 8655
+panel_icon: mdi:cctv
+panel_title: Neolink beta (host)
+webui: http://[HOST]:[PORT:8655]
+options:
+  cameras: []
+  auto_mqtt: true
+  log_verbose: false
+schema:
+  cameras:
+    - name: str
+      address: str
+      username: str
+      password: password?
+      always_on: bool?
+      channel_id: int(0,255)?
+      stream: list(mainStream|subStream|externStream|both|all)?
+      uid: str?
+      udp: bool?
+      wake_capture: bool?
+      keep_alive_hours: float?
+      http_address: str?
+      onvif_address: str?
+  auto_mqtt: bool
+  log_verbose: bool

@@ -11,6 +11,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **Telegram notifications.** A new *Telegram* webhook preset sends alerts to a chat through your own bot: paste the bot token, press Connect and send the bot the short code shown to pick the chat, and events arrive with their snapshots or, with the animated preview on, as a GIF that plays in the chat (#87).
 - **Notification types per camera.** Under **Notify for** in a camera's settings, pick which detection types send its email, webhook and Telegram notifications; every recorded type notifies until you change it (#89).
 - **Animated preview as a link.** The webhook's animated preview can be saved with the event and sent as a signed 24-hour link (`animationUrl` in the JSON body, `{animationUrl}` in templates), instead of or beside the copy in the message; in the message stays the default (#90).
+- **Beta add-on on host networking.** A new *Neolink.NET (beta, host network)* Home Assistant add-on runs beta builds for UDP-only battery cameras; it runs instead of your current add-on.
 
 ### Fixed
 

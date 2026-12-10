@@ -50,6 +50,11 @@ build_config() {
   else
     log "first start: creating $CONFIG"
     base=$(template)
+    # A manifest may give a fresh install its own recordings folder, so it never prunes shared footage.
+    if [ -n "${NEOLINK_FRESH_RECORDING_PATH:-}" ]; then
+      base=$(jq --arg p "$NEOLINK_FRESH_RECORDING_PATH" '.recording.path = $p' <<<"$base")
+      log "fresh install: recording to $NEOLINK_FRESH_RECORDING_PATH"
+    fi
   fi
 
   # Cameras: the options BOOTSTRAP the list, they do not own it. Each options
@@ -150,7 +155,7 @@ refuse_busy_ports() {
   done
 }
 
-mkdir -p /media/neolink 2>/dev/null || true
+[ -n "${NEOLINK_FRESH_RECORDING_PATH:-}" ] || mkdir -p /media/neolink 2>/dev/null || true
 
 build_config
 refuse_busy_ports

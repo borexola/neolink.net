@@ -270,6 +270,24 @@ else
   echo "skip: busy-port test (no python3)"
 fi
 
+# --- 11. A manifest's fresh-install recordings folder applies on first start only
+cat > "$work/options.json" <<'JSON'
+{"cameras": [], "auto_mqtt": false, "log_verbose": false}
+JSON
+rm -f "$work/config.json"
+launch "$work/options.json"
+jq -e '.recording.path == "/media/neolink"' "$work/config.json" > /dev/null \
+  || fail "first start without the override must record to /media/neolink"
+rm -f "$work/config.json"
+NEOLINK_FRESH_RECORDING_PATH=/media/neolink-beta launch "$work/options.json"
+jq -e '.recording.path == "/media/neolink-beta" and .web_port == 8655' "$work/config.json" > /dev/null \
+  || fail "first start with the override must record to the override folder"
+printf '{"bind": "0.0.0.0", "web_port": 8655, "recording": {"path": "/media/neolink", "retention_days": 30}, "cameras": []}\n' > "$work/config.json"
+NEOLINK_FRESH_RECORDING_PATH=/media/neolink-beta launch "$work/options.json"
+jq -e '.recording.path == "/media/neolink" and .recording.retention_days == 30' "$work/config.json" > /dev/null \
+  || fail "the override must never touch an existing config.json (copied settings keep their folder)"
+echo "ok: fresh-install recordings folder applies on first start only"
+
 # --- Changelog: Home Assistant reads CHANGELOG.md from THIS folder (not the
 # repo root) and slices the notes it shows by an exact "## <version>" heading.
 # A version bump without a matching section ships an empty update dialog, and
@@ -289,5 +307,18 @@ hver=$(sed -n 's/^version: *"\?\([^"]*\)"\? *$/\1/p' "$host/config.yaml" | head 
 grep -qE "^#* ${ver//./\\.}$" "$host/CHANGELOG.md" \
   || fail "neolink-host/CHANGELOG.md has no '## $ver' section"
 echo "ok: host-network add-on matches $ver"
+
+# --- Beta add-ons: manifest-only pointers at the rolling :beta image ---------
+for b in ../../neolink-beta ../../neolink-beta-host; do
+  bver=$(sed -n 's/^version: *"\?\([^"]*\)"\? *$/\1/p' "$b/config.yaml" | head -1)
+  [ "$bver" = beta ] || fail "$b/config.yaml is at '$bver', expected beta (it tracks the rolling :beta image)"
+done
+grep -q '^host_network: true$' ../../neolink-beta-host/config.yaml \
+  || fail "neolink-beta-host/config.yaml must keep host_network: true"
+grep -q '^  NEOLINK_FRESH_RECORDING_PATH: /media/neolink-beta$' ../../neolink-beta-host/config.yaml \
+  || fail "neolink-beta-host/config.yaml must keep its own fresh-install recordings folder"
+! grep -q NEOLINK_FRESH_RECORDING_PATH ../config.yaml ../../neolink-host/config.yaml ../../neolink-beta/config.yaml \
+  || fail "only neolink-beta-host may set NEOLINK_FRESH_RECORDING_PATH (the others keep /media/neolink)"
+echo "ok: beta add-ons point at :beta"
 
 echo "all launcher checks passed"

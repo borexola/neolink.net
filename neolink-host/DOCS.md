@@ -43,4 +43,9 @@ Both bind the same ports, so they cannot run at the same time.
 4. If the log says a port is **already in use**, the stable add-on is still
    running: stop it and start this one again.
 
+## Trying a beta
+
+The **Neolink.NET (beta, host network)** add-on in the same store runs the
+`beta` branch on host networking. Its Documentation tab has the steps.
+
 Project docs, issues and source: https://github.com/borexola/neolink.net

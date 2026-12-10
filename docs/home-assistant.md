@@ -295,7 +295,9 @@ no further setup. Recordings land in `/media/neolink`, so clips show up in HA's
 media browser. Full details in the add-on's Documentation tab
 ([neolink-addon/DOCS.md](../neolink-addon/DOCS.md)). UDP-only battery cameras
 need the **Neolink.NET (host network)** add-on from the same store instead
-([neolink-host/DOCS.md](../neolink-host/DOCS.md)).
+([neolink-host/DOCS.md](../neolink-host/DOCS.md)). To try a beta build, install
+**Neolink.NET (beta)**, or **Neolink.NET (beta, host network)** for UDP-only
+cameras.
 
 **Prefer to write the config yourself?** Empty the add-on's camera list
 (`cameras: []`) and it stops touching `cameras`; then edit `config.json` in
