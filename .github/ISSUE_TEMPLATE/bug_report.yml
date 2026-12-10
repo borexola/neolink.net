@@ -1,0 +1,54 @@
+name: Bug report
+description: Something is not working as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Before you paste logs or screenshots, remove passwords, camera UIDs and public addresses.
+  - type: input
+    id: version
+    attributes:
+      label: Neolink.NET version
+      placeholder: "1.2.7, or beta"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run it?
+      options:
+        - Docker
+        - Home Assistant add-on
+        - Home Assistant add-on (host network)
+        - Home Assistant add-on (beta)
+        - Unraid
+        - Windows desktop app
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: camera
+    attributes:
+      label: Camera model and firmware
+      description: If the problem involves a camera. Say if it is a battery camera or sits behind an NVR or Home Hub.
+      placeholder: "E1 Zoom, v3.1.0.2647"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The lines around the problem. Verbose logging (`--verbose`, `NEOLINK_LOG=debug`, or the add-on's Verbose logging option) shows more.
+      render: text

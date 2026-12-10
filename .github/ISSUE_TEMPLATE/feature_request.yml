@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest something new or a change to how something works
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What problem does it solve?
+      description: How you would use it, and what you do today instead.
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Cameras or setups it applies to, screenshots, other apps that do it well.
+  - type: markdown
+    attributes:
+      value: |
+        Want to build it yourself? Say so here before you start. Pull requests go to the `beta` branch.
