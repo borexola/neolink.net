@@ -10,7 +10,11 @@ A hosted moving preview for phone notifications: with a public URL set, JSON web
 
 ### Added
 
-- **A hosted moving preview for phone notifications.** With a public URL set, the JSON webhook payload gains an `animationUrl` pointing at `GET /media/events/{id}/animation.gif`: generated on first fetch from the same sources as the embedded animated preview, cached next to the clip (and rebuilt once when the event ends, so it covers the whole thing); the render starts in parallel with the notification send, so a phone's image fetch lands on work already running or done instead of waiting out a cold build. The endpoint sits outside the session-gated `/api` prefix because a notification image cannot carry a session — and once web accounts exist it answers only for urls carrying a short-lived signed ticket (`?t=...`, bound to that event, 24 h) minted when the notification goes out; with no accounts configured the route stays open.
+- **A hosted moving preview for phone notifications.** With a public URL set, the JSON webhook payload gains an `animationUrl` pointing at `GET /media/events/{id}/animation.gif`: generated on first fetch from the same sources as the embedded animated preview, cached next to the clip (and rebuilt once when the event ends, so it covers the whole thing); the render starts in parallel with the notification send, so a phone's image fetch lands on work already running or done instead of waiting out a cold build. The endpoint sits outside the session-gated `/api` prefix because a notification image cannot carry a session — and once web accounts exist it answers only for urls carrying a short-lived signed ticket (`?t=...`, bound to that event, 24 h) minted when the notification goes out; with no accounts configured the route stays open. The url follows its own *Hosted animation url* switch under ⚙ → Notifications, independent of the payload-embedded GIF.
+
+### Changed
+
+- **The event's animated preview now has two independent switches.** *Animated preview in the payload (GIF)* embeds the base64 GIF in the webhook body as before; the new *Hosted animation url* switch adds the `animationUrl` for targets that use it as the notification image. The hosted url previously went out whenever a public URL was set, even with the toggle off — now it follows its own switch, and an install that had the pre-split toggle on lands with both on.
 
 ## 1.2.7
 

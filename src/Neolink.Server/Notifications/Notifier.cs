@@ -262,8 +262,9 @@ public sealed class Notifier
     }
 
     /// <summary>Whether a delivered webhook should prewarm its event's hosted GIF:
-    /// only when the payload actually advertises one (a public URL is set) and there
-    /// is an event id to point at — with no url, nothing can be fetched anyway.</summary>
+    /// only when the payload actually advertises one (the hosted-url switch is on and
+    /// a public URL is set) and there is an event id to point at — with no url,
+    /// nothing can be fetched anyway.</summary>
     internal static bool ShouldPrewarm(NotificationSettings s, Alert alert) =>
         WebhookSender.AnimationUrl(s, alert) != "" && alert.Event is { Id.Length: > 0 };
 

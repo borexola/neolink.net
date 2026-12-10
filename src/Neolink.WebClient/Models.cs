@@ -316,7 +316,8 @@ public sealed class ApiNotifications
     public List<string> WebhookHeaders { get; set; } = new();
     public string WebhookPreset { get; set; } = "json";
     public bool WebhookServerAlerts { get; set; } = true;
-    public bool WebhookEventAnimation { get; set; }
+    public bool WebhookEventAnimationInline { get; set; }
+    public bool WebhookEventAnimationUrl { get; set; }
     public string PublicUrl { get; set; } = "";
     public bool OfflineAttachSnapshots { get; set; }
     public int OfflineSnapshotCount { get; set; } = 3;

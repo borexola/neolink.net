@@ -2583,13 +2583,22 @@
                                             @onclick="() => _notif.WebhookServerAlerts = !_notif.WebhookServerAlerts">@(_notif.WebhookServerAlerts ? T["on"] : T["off"])</button>
                                 </div>
                                 <div class="control-row">
-                                    <span>@T["Animated preview of the event (GIF)"] <span class="new-tag">@T["NEW"]</span></span>
-                                    <button class="chip @(_notif.WebhookEventAnimation ? "" : "chip-off")"
-                                            @onclick="() => _notif.WebhookEventAnimation = !_notif.WebhookEventAnimation">@(_notif.WebhookEventAnimation ? T["on"] : T["off"])</button>
+                                    <span>@T["Animated preview in the payload (GIF)"]</span>
+                                    <button class="chip @(_notif.WebhookEventAnimationInline ? "" : "chip-off")"
+                                            @onclick="() => _notif.WebhookEventAnimationInline = !_notif.WebhookEventAnimationInline">@(_notif.WebhookEventAnimationInline ? T["on"] : T["off"])</button>
                                 </div>
-                                @if (_notif.WebhookEventAnimation)
+                                @if (_notif.WebhookEventAnimationInline)
                                 {
                                     <div class="notice small">@T["Sends the event as a short moving image, with the seconds before the detection included, so you see what happened and not only one moment of it. ntfy, Discord and the JSON preset carry it. With Send after at 0 it covers the whole event and, on cameras that fetch their own copy of each event, shows that copy; the notification then waits up to 90 seconds for it."]</div>
+                                }
+                                <div class="control-row">
+                                    <span>@T["Hosted animation url (for phone notifications)"] <span class="new-tag">@T["NEW"]</span></span>
+                                    <button class="chip @(_notif.WebhookEventAnimationUrl ? "" : "chip-off")"
+                                            @onclick="() => _notif.WebhookEventAnimationUrl = !_notif.WebhookEventAnimationUrl">@(_notif.WebhookEventAnimationUrl ? T["on"] : T["off"])</button>
+                                </div>
+                                @if (_notif.WebhookEventAnimationUrl)
+                                {
+                                    <div class="notice small">@T["Adds an animationUrl to each event's payload that the notification's image can point at — how phones show the moving preview. Needs the server address below, so the phone can reach it."]</div>
                                 }
                                 <div class="control-row"><span>@T["Server address for links (optional)"]</span>
                                     <input class="notif-input" placeholder="https://cams.example.com"
@@ -3703,7 +3712,8 @@
         webhookHeaders = _notif.WebhookHeaders,
         webhookPreset = _notif.WebhookPreset,
         webhookServerAlerts = _notif.WebhookServerAlerts,
-        webhookEventAnimation = _notif.WebhookEventAnimation,
+        webhookEventAnimationInline = _notif.WebhookEventAnimationInline,
+        webhookEventAnimationUrl = _notif.WebhookEventAnimationUrl,
         publicUrl = _notif.PublicUrl,
     };
 

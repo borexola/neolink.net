@@ -149,13 +149,15 @@ internal static class WebhookSender
 
     /// <summary>The hosted URL of this event's animated GIF — a notification
     /// "image:" can point at it where a base64 body cannot be (phones) — or ""
-    /// when the server has no PublicUrl configured or the alert is not an event.
+    /// when the hosted-url switch is off, the server has no PublicUrl configured
+    /// or the alert is not an event.
     /// Lives outside /api on purpose: image clients carry no session (see the
     /// route). The endpoint generates the GIF on first fetch; see EventGif.
     /// JsonPayload appends the server's short-lived ticket as ?t= when one was
     /// minted for this event (servers with web accounts).</summary>
     internal static string AnimationUrl(NotificationSettings s, Alert alert)
     {
+        if (!s.WebhookEventAnimationUrl) return "";
         var baseUrl = s.PublicUrl.Trim().TrimEnd('/');
         return baseUrl.Length == 0 || alert.Event is not { Id.Length: > 0 } e
             ? ""

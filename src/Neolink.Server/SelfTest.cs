@@ -9450,10 +9450,13 @@ public static class SelfTest
                 Channels: Notifications.AlertChannels.Webhook, Event: ev);
 
             Assert(Notifications.Notifier.ShouldPrewarm(
-                new Notifications.NotificationSettings { PublicUrl = "https://neolink.example.com" }, alert),
+                new Notifications.NotificationSettings { PublicUrl = "https://neolink.example.com", WebhookEventAnimationUrl = true }, alert),
                 "an event webhook with a public url prewarms its GIF");
             Assert(!Notifications.Notifier.ShouldPrewarm(new Notifications.NotificationSettings(), alert),
                 "no public url: the payload advertises nothing to fetch, so no prewarm");
+            Assert(!Notifications.Notifier.ShouldPrewarm(
+                new Notifications.NotificationSettings { PublicUrl = "https://neolink.example.com" }, alert),
+                "hosted-url switch off: the payload advertises nothing, so no prewarm");
             Assert(!Notifications.Notifier.ShouldPrewarm(
                 new Notifications.NotificationSettings { PublicUrl = "https://neolink.example.com" },
                 new Notifications.Alert("storage", false, "s", "h", "b")),
@@ -9645,6 +9648,7 @@ public static class SelfTest
             {
                 WebhookUrl = "http://127.0.0.1:1/hook",
                 PublicUrl = "https://neolink.example.com/",  // trailing slash must not double up
+                WebhookEventAnimationUrl = true,
             };
             using (var r = Notifications.WebhookSender.BuildRequest(s, "", alert, "selftest"))
             {
@@ -9669,11 +9673,47 @@ public static class SelfTest
             using (var r = Notifications.WebhookSender.BuildRequest(s, "", alert, "selftest"))
                 Assert(!Body(r).Contains("animationUrl"), "without a PublicUrl there is no hosted url");
 
+            // The url follows its own switch: off means no hosted url, even with a PublicUrl.
+            var sOff = new Notifications.NotificationSettings
+            {
+                WebhookUrl = "http://127.0.0.1:1/hook",
+                PublicUrl = "https://neolink.example.com",
+            };
+            using (var r4 = Notifications.WebhookSender.BuildRequest(sOff, "", alert, "selftest"))
+                Assert(!Body(r4).Contains("animationUrl"), "the hosted url follows its own switch");
+
             // Server alerts carry no event: no url either.
             s.PublicUrl = "https://neolink.example.com";
             using var r3 = Notifications.WebhookSender.BuildRequest(s, "",
                 new Notifications.Alert("storage", false, "s", "h", "b", Channels: Notifications.AlertChannels.Webhook), "selftest");
             Assert(!Body(r3).Contains("animationUrl"), "server alerts have no event to point at");
+        });
+
+        Test("notification settings: the pre-split animation switch migrates to both deliveries", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                File.WriteAllText(Path.Combine(dir, "notifications.json"),
+                    """{"webhookEventAnimation": true, "webhookUrl": "http://127.0.0.1:1/hook"}""");
+                var on = new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir));
+                var sOn = on.Snapshot();
+                Assert(sOn.WebhookEventAnimationInline && sOn.WebhookEventAnimationUrl,
+                    "a saved \"on\" meant both before the split, and keeps both");
+
+                File.WriteAllText(Path.Combine(dir, "notifications.json"), """{"webhookEventAnimation": false}""");
+                var sOff = new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir)).Snapshot();
+                Assert(!sOff.WebhookEventAnimationInline && !sOff.WebhookEventAnimationUrl,
+                    "a saved \"off\" stays off in both");
+
+                File.WriteAllText(Path.Combine(dir, "notifications.json"),
+                    """{"webhookEventAnimationInline": false, "webhookEventAnimationUrl": true}""");
+                var fresh = new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir));
+                Assert(fresh.Snapshot().WebhookEventAnimationUrl && !fresh.Snapshot().WebhookEventAnimationInline,
+                    "new-style files load as written");
+            }
+            finally { Directory.Delete(dir, true); }
         });
 
         Test("event gif: generated once from the best source, then served from the cache", () =>
@@ -9895,7 +9935,7 @@ public static class SelfTest
                     WebhookUrl = $"http://127.0.0.1:{port}/hook",
                     WebhookBodyMode = "snapshot",
                     WebhookHeaders = new() { "X-Title: {title}", "X-Filename: snapshot.jpg" },
-                    WebhookEventAnimation = true,
+                    WebhookEventAnimationInline = true,
                     EventEmailDelaySeconds = 0,
                     EventCooldownMinutes = 0,
                 }, null);

@@ -41,7 +41,7 @@ self-hosted app that sends its own authenticated email.
 Detection events can go to a webhook as well as to email (ntfy, Discord, Gotify,
 Slack or your own endpoint), set up on the same page. A snapshot shows one
 moment, and for a person who walked past before the camera reported them, that
-moment is an empty scene. Switch on **Animated preview of the event (GIF)** in
+moment is an empty scene. Switch on **Animated preview in the payload (GIF)** in
 the webhook settings and the webhook carries the event as a short moving image
 instead: up to 40 frames, 480 pixels wide, with the seconds before the detection
 included. Off by default.
@@ -62,8 +62,10 @@ included. Off by default.
 
 A base64 GIF in a webhook payload is what ntfy and Discord want; a phone
 notification's image field wants an address it can fetch on its own. When the
-**public URL** is set on the same page (the one the link in the payload uses),
-the JSON payload also carries an **`animationUrl`**:
+**public URL** is set on the same page (the one the link in the payload uses)
+and **Hosted animation url (for phone notifications)** is switched on — off by
+default, like the inline switch; both on is "both" — the JSON payload also
+carries an **`animationUrl`**:
 
 ```
 https://your-server/media/events/<event id>/animation.gif?t=<ticket>

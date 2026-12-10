@@ -213,7 +213,7 @@ public sealed class EventEmailer
         DateTime? trigger, AlertChannels channels)
     {
         int want = Math.Clamp(s.EventSnapshots, 1, 50);
-        bool animate = s.WebhookEventAnimation && channels.HasFlag(AlertChannels.Webhook);
+        bool animate = s.WebhookEventAnimationInline && channels.HasFlag(AlertChannels.Webhook);
         // A finished event can show the camera's own recording, which starts before Neolink's did.
         if (animate && !rec.Ongoing && CameraCopy is { } copy)
             await copy(rec, CameraCopyPatience).ConfigureAwait(false);

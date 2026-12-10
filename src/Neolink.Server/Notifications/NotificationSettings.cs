@@ -107,8 +107,12 @@ public sealed class NotificationSettings
     public string WebhookPreset { get; set; } = "json";
     /// <summary>Send server alerts (storage, offline…) to the webhook too.</summary>
     public bool WebhookServerAlerts { get; set; } = true;
-    /// <summary>Event webhooks carry an animated GIF of the event's footage.</summary>
-    public bool WebhookEventAnimation { get; set; }
+    /// <summary>The webhook body itself carries the event's animated GIF (base64),
+    /// for targets that embed it.</summary>
+    public bool WebhookEventAnimationInline { get; set; }
+    /// <summary>The payload carries the hosted animation url (animationUrl) so a
+    /// target can use it as the notification image (phones cannot embed base64).</summary>
+    public bool WebhookEventAnimationUrl { get; set; }
     /// <summary>The server's address as the USER reaches it (proxy, Docker and
     /// NAT hide it from the server itself). Optional; when set, webhook
     /// notifications carry a link that opens the event. "" = no links.</summary>
@@ -160,7 +164,8 @@ public sealed class NotificationSettings
         WebhookHeaders = new(WebhookHeaders),
         WebhookPreset = WebhookPreset,
         WebhookServerAlerts = WebhookServerAlerts,
-        WebhookEventAnimation = WebhookEventAnimation,
+        WebhookEventAnimationInline = WebhookEventAnimationInline,
+        WebhookEventAnimationUrl = WebhookEventAnimationUrl,
         PublicUrl = PublicUrl,
     };
 }
@@ -190,8 +195,20 @@ public sealed class NotificationStore
         try
         {
             if (File.Exists(_file))
-                _settings = JsonSerializer.Deserialize<NotificationSettings>(File.ReadAllText(_file), JsonOpts)
-                            ?? new();
+            {
+                var json = File.ReadAllText(_file);
+                _settings = JsonSerializer.Deserialize<NotificationSettings>(json, JsonOpts) ?? new();
+                // Before the split, one switch covered the inline GIF while the hosted
+                // url went out regardless of it — so a saved "on" meant both.
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("webhookEventAnimation", out var legacy)
+                    && legacy.ValueKind == JsonValueKind.True
+                    && !_settings.WebhookEventAnimationInline && !_settings.WebhookEventAnimationUrl)
+                {
+                    _settings.WebhookEventAnimationInline = true;
+                    _settings.WebhookEventAnimationUrl = true;
+                }
+            }
         }
         catch (Exception ex)
         {
