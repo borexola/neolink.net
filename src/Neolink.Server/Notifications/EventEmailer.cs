@@ -34,6 +34,8 @@ public sealed class EventEmailer
     // Events whose start hook saw a nonzero delay: the send decision was made
     // there, and the close hook must not re-read the (possibly changed) setting.
     private readonly HashSet<string> _deferred = new();
+    // Events the camera's notification types turned away at their start; a label added later may send them, once.
+    private readonly HashSet<string> _filtered = new();
     // Detection time per event: the record's StartUtc reaches back into
     // pre-roll, and snapshots must not come from there.
     private readonly Dictionary<string, DateTime> _trigger = new();
@@ -87,7 +89,12 @@ public sealed class EventEmailer
             int delay = Math.Clamp(s.EventEmailDelaySeconds, 0, 300);
             if (delay <= 0) return;
             lock (_gate) _deferred.Add(rec.Id);
-            if (!Claim(rec, s, out var stamp, out var prev, out var channels)) { StopTap(rec.Id); return; }
+            if (!Claim(rec, s, out var stamp, out var prev, out var channels, out bool filtered))
+            {
+                if (filtered) lock (_gate) _filtered.Add(rec.Id);
+                StopTap(rec.Id);
+                return;
+            }
 
             _ = Task.Run(async () =>
             {
@@ -99,6 +106,19 @@ public sealed class EventEmailer
         {
             Log.Warn($"{rec.Camera}: event email skipped after an unexpected error: {Log.Flatten(ex)}");
         }
+    }
+
+    /// <summary>The recorder's label-added hook: an event the notification types turned away at its
+    /// start takes the start path again when a label they include arrives. Nothing else acts here.</summary>
+    public void OnEventLabelsAdded(EventRecord rec)
+    {
+        lock (_gate)
+        {
+            if (!_filtered.Contains(rec.Id) || !_settings.Get(rec.Camera).NotifiesFor(rec.Labels)) return;
+            _filtered.Remove(rec.Id);
+            _deferred.Remove(rec.Id);
+        }
+        OnEventStarted(rec);
     }
 
     /// <summary>The recorder's event-closed hook: sends when the start hook
@@ -114,6 +134,7 @@ public sealed class EventEmailer
                 if (_trigger.Remove(rec.Id, out var t)) trigger = t;
                 bool startOwned = _deferred.Remove(rec.Id);
                 _claimed.Remove(rec.Id);
+                _filtered.Remove(rec.Id);
                 if (startOwned) return;
             }
             var s = _store.Snapshot();
@@ -152,12 +173,26 @@ public sealed class EventEmailer
     /// is claimed up front so a burst cannot double-send; a failed hand-off to
     /// the queue gives it back (see <see cref="GuardedComposeAsync"/>).</summary>
     internal bool Claim(EventRecord rec, NotificationSettings s,
-        out DateTime stamp, out DateTime? prev, out AlertChannels channels)
+        out DateTime stamp, out DateTime? prev, out AlertChannels channels) =>
+        Claim(rec, s, out stamp, out prev, out channels, out _);
+
+    /// <summary>The same decision; <paramref name="filtered"/> says the camera's notification types refused it.</summary>
+    private bool Claim(EventRecord rec, NotificationSettings s,
+        out DateTime stamp, out DateTime? prev, out AlertChannels channels, out bool filtered)
     {
         stamp = default;
         prev = null;
+        filtered = false;
         channels = ChannelsFor(rec.Camera, s, out bool forced);
         if (channels == AlertChannels.None) return false;
+        // Emergency mode sends whatever the type.
+        if (!forced && !_settings.Get(rec.Camera).NotifiesFor(rec.Labels))
+        {
+            filtered = true;
+            Log.Debug($"{rec.Camera}: event notification skipped (none of its types are picked for " +
+                      "this camera's notifications): the event is still recorded");
+            return false;
+        }
 
         lock (_gate)
         {
@@ -228,6 +263,7 @@ public sealed class EventEmailer
             ? await AnimationAsync(rec, ongoing, Math.Max(1, (end - rec.StartUtc).TotalSeconds),
                 s.EventSnapshotMode, tapFrames).ConfigureAwait(false)
             : null;
+        var animationUrl = animation == null ? null : await HostAnimationAsync(rec, s, animation.Data).ConfigureAwait(false);
 
         var labels = rec.Labels.Count > 0 ? string.Join(" + ", rec.Labels) : "detection";
         var local = rec.StartUtc.ToLocalTime();
@@ -261,7 +297,25 @@ public sealed class EventEmailer
             Channels: channels,
             Event: new EventInfo(rec.Camera, rec.Labels.ToArray(), rec.StartUtc, seconds, ongoing, rec.Id),
             Brief: $"{Cap(labels)} on {rec.Camera} at {local:HH:mm}",
-            Animation: animation));
+            Animation: animation, AnimationUrl: animationUrl));
+    }
+
+    /// <summary>Link or both delivery: saves the GIF just built with the event and returns its signed
+    /// address. Null in the default inline delivery, where nothing is written.</summary>
+    internal async Task<string?> HostAnimationAsync(EventRecord rec, NotificationSettings s, byte[] gif)
+    {
+        if (!WebhookSender.LinksAnimation(s)) return null;
+        try
+        {
+            await FootageVault.WriteAllBytesAsync(Path.Combine(_events.EventDir(rec), WebhookSender.AnimationFile),
+                gif, CancellationToken.None).ConfigureAwait(false);
+            return WebhookSender.AnimationUrl(s, rec.Id, _store.Tickets.Mint(rec.Id, DateTime.UtcNow));
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"{rec.Camera}: could not save the animated preview for its link ({Log.Flatten(ex)}): it stays in the notification itself");
+            return null;
+        }
     }
 
     /// <summary>The event as a GIF from the best footage there is: the camera's own copy, else Neolink's

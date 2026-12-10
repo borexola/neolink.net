@@ -58,6 +58,32 @@ included. Off by default.
 - **Size:** a preview over 8 MB is rebuilt smaller, and left out if it is still
   too large; the webhook then goes out with its snapshots as before. It needs
   ffmpeg, which the Docker image includes.
+- **As a link:** **Deliver the animated preview** picks *In the message* (the
+  default), *As a link*, or *Message and link*. With a link, the GIF is saved
+  with the event (encrypted when footage encryption is on, deleted with the
+  event) and the JSON body gains `animationUrl`; as a link alone it leaves
+  `animation` and `animationType` out. In a custom template or header, write
+  `{animationUrl}`. The link needs **Server address for links** and is signed:
+  it opens without signing in for 24 hours, for that one event. Without a
+  server address the preview stays in the message. In the ntfy shape the body
+  is the picture, so the link goes in a header. On a server without web
+  accounts the link opens with no ticket, like the event's other media; a
+  reverse proxy with its own sign-in still stands in front of it. Links
+  already sent keep working after link delivery is switched off, until they
+  expire or the event is deleted.
+
+## Notification types per camera
+
+A camera with **Email events** or **Webhook events** on notifies for every event
+it records. To narrow that, open the camera's settings and switch types off
+under **Notify for**; **All** goes back to everything. The choice applies to
+email, webhook and Telegram alike, and changes nothing about what is recorded.
+
+- An event that starts as a type you switched off (motion, say) and then gains
+  one you kept (person) is sent then, once, after the usual *Send after* delay.
+- A recording you start by hand carries no detection type, so it notifies only
+  with **All**.
+- Emergency mode sends every event regardless.
 
 ## Telegram
 

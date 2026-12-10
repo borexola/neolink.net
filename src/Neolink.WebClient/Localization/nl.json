@@ -1666,5 +1666,19 @@
  "your identity provider": "uw identiteitsprovider",
  "Saved.": "Opgeslagen.",
  "Saved, but the provider could not be reached: {0}": "Opgeslagen, maar de provider was niet bereikbaar: {0}",
- "cannot change the provider login": "kan de aanmeldnaam bij de provider niet wijzigen"
+ "cannot change the provider login": "kan de aanmeldnaam bij de provider niet wijzigen",
+ "Deliver the animated preview": "Geanimeerde voorvertoning afleveren",
+ "In the message (default)": "In het bericht (standaard)",
+ "Notify for": "Melden bij",
+ "Notify for every type this camera records": "Melden bij elk type dat deze camera opneemt",
+ "The GIF is saved with the event, and the JSON body gains animationUrl: a link to it that opens without signing in, for 24 hours. As a link alone, the body leaves the embedded copy out.": "De GIF wordt bij de gebeurtenis opgeslagen, en de JSON-inhoud krijgt animationUrl: een link ernaar die 24 uur lang zonder aanmelden opent. Alleen als link laat de inhoud de ingesloten kopie weg.",
+ "In this format the link appears only where you write {animationUrl} in the body template or a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "In dit formaat verschijnt de link alleen waar u {animationUrl} in het inhoudssjabloon of een header schrijft (onder Geavanceerd tonen). De GIF wordt dan bij de gebeurtenis opgeslagen, en de link opent 24 uur lang zonder aanmelden.",
+ "Fill in the server address below first: the link is built on it. Until then the preview stays in the message.": "Vul eerst hieronder het serveradres in: daarop wordt de link gebouwd. Tot die tijd blijft de voorvertoning in het bericht.",
+ "Email and webhook notifications (Telegram included) go out only for events with a type lit here. <b>All</b> follows whatever this camera records. Emergency mode sends every event regardless.": "E-mail- en webhookmeldingen (ook Telegram) gaan alleen uit voor gebeurtenissen met een type dat hier aan staat. <b>Alles</b> volgt wat deze camera opneemt. De noodmodus verstuurt elke gebeurtenis toch.",
+ "The last type stays on. To stop notifications, switch off Email events and Webhook events above.": "Het laatste type blijft aan. Schakel hierboven 'Gebeurtenissen e-mailen' en 'Webhook bij gebeurtenissen' uit om meldingen te stoppen.",
+ "None of the types picked here is recorded by this camera any more, so it sends no notifications. Light a type, or choose All.": "Geen van de hier gekozen typen wordt nog door deze camera opgenomen, dus ze verstuurt geen meldingen. Zet een type aan of kies Alles.",
+ "The GIF file itself still goes along as before.": "Het GIF-bestand zelf gaat nog steeds mee zoals voorheen.",
+ "As a link": "Als link",
+ "Message and link": "Bericht en link",
+ "In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "In dit formaat verschijnt de link alleen waar u {animationUrl} in een header schrijft (onder Geavanceerd tonen). De GIF wordt dan bij de gebeurtenis opgeslagen, en de link opent 24 uur lang zonder aanmelden."
 }

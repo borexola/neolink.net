@@ -742,6 +742,7 @@ foreach (var cam in config.Cameras)
                 var emailer = eventEmailer;
                 var filler = sdFill;
                 emailer.CameraCopy ??= filler.WaitAsync;
+                recorder.OnLabelsAdded = emailer.OnEventLabelsAdded;
                 recorder.OnEventClosed = rec =>
                 {
                     // The fill registers first: the notification may wait for the camera's copy.

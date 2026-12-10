@@ -153,6 +153,9 @@ public sealed class EventRecorder
     /// Must not block: heavy work belongs on the handler's own task.</summary>
     public Action<EventRecord>? OnEventClosed { get; set; }
 
+    /// <summary>Fires when a running event gains a label. Must not block.</summary>
+    public Action<EventRecord>? OnLabelsAdded { get; set; }
+
     public sealed record OnDemandSession(DateTime StartedUtc, DateTime EndsUtc)
     {
         public double RemainingSeconds => Math.Max(0, (EndsUtc - DateTime.UtcNow).TotalSeconds);
@@ -797,6 +800,7 @@ public sealed class EventRecorder
                 else if (fresh.Count > 0)
                 {
                     Log.Info($"{_camera}: event escalated (+{string.Join("+", fresh)})");
+                    try { OnLabelsAdded?.Invoke(rec); } catch (Exception ex) { Log.Warn($"{_camera}: label-added hook failed: {Log.Flatten(ex)}"); }
                 }
             }
             else if (active)

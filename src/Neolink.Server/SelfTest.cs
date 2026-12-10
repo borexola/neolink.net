@@ -9678,6 +9678,7 @@ public static class SelfTest
                             ? Notifications.SmtpSecurity.Ssl : Notifications.SmtpSecurity.None,
                     List<string> => new List<string> { "zz" },
                     Dictionary<string, int> => new Dictionary<string, int> { ["zz"] = 1 },
+                    null when p.PropertyType == typeof(string) => "zz", // a string whose default is null
                     var other => throw new InvalidOperationException(
                         $"extend this sweep for {p.Name} ({other?.GetType().Name ?? "null"})"),
                 };
@@ -15016,6 +15017,494 @@ public static class SelfTest
                 AssertEq(emailer.LastDetectionImagesAsync("NoSuchCam", offline).GetAwaiter().GetResult().Count, 0);
             }
             finally { try { Directory.Delete(dir, true); } catch { } }
+        });
+
+        Test("event tickets open one event until they expire and reject tampering", () =>
+        {
+            var key = new byte[32];
+            for (int i = 0; i < 32; i++) key[i] = (byte)(i + 1);
+            var tickets = new Notifications.EventTicket(key);
+            var now = new DateTime(2026, 12, 10, 12, 0, 0, DateTimeKind.Utc);
+            const string id = "Cam~2026-12-10~120000-ab12";
+            var t = tickets.Mint(id, now);
+
+            AssertEq(tickets.SecondsLeft(id, t, now), 24 * 3600);
+            AssertEq(tickets.SecondsLeft(id, t, now.AddHours(23)), 3600);
+            AssertEq(tickets.SecondsLeft(id, t, now.AddHours(24)), 0);
+            AssertEq(tickets.SecondsLeft(id, t, now.AddDays(30)), 0);
+            AssertEq(tickets.SecondsLeft("Cam~2026-12-10~120000-ab13", t, now), 0);
+
+            // A later expiry under the old signature, and a signature with one character changed.
+            int dot = t.IndexOf('.');
+            long expiry = long.Parse(t[..dot]);
+            AssertEq(tickets.SecondsLeft(id, $"{expiry + 3600}{t[dot..]}", now), 0);
+            var flipped = t[..^1] + (t[^1] == 'A' ? 'B' : 'A');
+            AssertEq(tickets.SecondsLeft(id, flipped, now), 0);
+            foreach (var junk in new[] { null, "", ".", "1.", ".abc", "abc", "-5.abc", t + t + t + t, " " + t })
+                AssertEq(tickets.SecondsLeft(id, junk, now), 0);
+
+            // An id that contains the separator cannot borrow another event's ticket.
+            AssertEq(tickets.SecondsLeft("1|x", tickets.Mint("x", now), now), 0);
+            // Another key (another server, or the session key) signs nothing valid here.
+            AssertEq(new Notifications.EventTicket(new byte[32]).SecondsLeft(id, t, now), 0);
+        });
+
+        Test("webhook: the animated preview is saved and linked only when link delivery is picked", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            var key = new byte[32];
+            for (int i = 0; i < 32; i++) key[i] = (byte)(0x40 + i);
+            try
+            {
+                var store = new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir));
+                var notifier = new Notifications.Notifier(store, "selftest");
+                var events = new Recording.EventStore(Path.Combine(dir, "rec"));
+                var emailer = new Notifications.EventEmailer(store, notifier, new Recording.RecordingSettings(dir), events);
+                var gif = "GIF89a-moving-picture"u8.ToArray();
+                var rec = events.Create("Cam", DateTime.UtcNow, new[] { "person" });
+                string File_() => Path.Combine(events.EventDir(rec), "animation.gif");
+                string? Host(Notifications.NotificationSettings s) =>
+                    emailer.HostAnimationAsync(rec, s, gif).GetAwaiter().GetResult();
+                Notifications.NotificationSettings S(string? delivery, string publicUrl = "https://cams.example.com/") => new()
+                {
+                    WebhookEnabled = true, WebhookUrl = "http://127.0.0.1:1/hook", WebhookEventAnimation = true,
+                    WebhookAnimationDelivery = delivery, PublicUrl = publicUrl,
+                };
+
+                // The default: nothing is written, whatever else is set.
+                AssertEq(Host(S(null)), null);
+                Assert(!File.Exists(File_()), "inline delivery writes no animation.gif");
+                // A link needs an address to be built on, and a body that can carry it.
+                AssertEq(Host(S("link", publicUrl: "")), null);
+                var telegram = S("both");
+                telegram.WebhookBodyMode = "telegram";
+                AssertEq(Host(telegram), null);
+                var ntfy = S("link");
+                ntfy.WebhookBodyMode = "snapshot";
+                AssertEq(Host(ntfy), null);
+                // The ntfy body is the picture: a placeholder in its template never leaves, so it carries nothing.
+                ntfy.WebhookBodyTemplate = "{animationUrl}";
+                AssertEq(Host(ntfy), null);
+                Assert(!File.Exists(File_()), "no link to carry, no animation.gif");
+                ntfy.WebhookHeaders = new() { "X-Attach: {animationUrl}" };
+                Assert(Host(ntfy) != null, "a header that names the link gets it");
+                File.Delete(File_());
+
+                // Link delivery: the same bytes, saved once, behind a ticket for this event only.
+                var url = Host(S("link"))!;
+                Assert(url.StartsWith($"https://cams.example.com/api/events/{Uri.EscapeDataString(rec.Id)}/animation?t="),
+                    "the link points at this event's animation route");
+                AssertSeq(File.ReadAllBytes(File_()), gif);
+                Assert(store.Tickets.SecondsLeft(rec.Id, url[(url.IndexOf("?t=") + 3)..], DateTime.UtcNow) > 23 * 3600,
+                    "the link's ticket opens this event for a day");
+
+                // Retention removes it with the event.
+                rec.Ongoing = false;
+                var folder = events.EventDir(rec);
+                Assert(events.DeleteEvent(rec.Id) && !Directory.Exists(folder), "the saved GIF goes with its event");
+
+                // Footage encryption covers it like the thumbnail.
+                Recording.FootageVault.Configure(key, encryptNew: true);
+                rec = events.Create("Cam", DateTime.UtcNow, new[] { "person" });
+                Assert(Host(S("both")) != null, "both delivery saves too");
+                var raw = File.ReadAllBytes(File_());
+                Assert(Recording.EncryptedFootageStream.IsMagic(raw.AsSpan(0, 8)), "the saved GIF is encrypted on disk");
+                Assert(raw.AsSpan().IndexOf("GIF89a"u8) < 0, "no plaintext GIF on disk");
+                using (var plain = Recording.FootageVault.OpenRead(File_()))
+                using (var ms = new MemoryStream())
+                {
+                    plain.CopyTo(ms);
+                    AssertSeq(ms.ToArray(), gif);
+                }
+
+                // The payload. Untouched options: exactly the body sent before the option existed.
+                var ev = new Notifications.EventInfo("Driveway", new[] { "person" },
+                    new DateTime(2026, 12, 10, 18, 0, 0, DateTimeKind.Utc), 30, Ongoing: false, Id: "ev1");
+                var alert = new Notifications.Alert("event:ev1", false, "subj", "Person: Driveway", "body text",
+                    Attachments: new[] { new Notifications.EmailAttachment("Driveway-1.jpg", "image/jpeg", new byte[] { 1, 2, 3 }) },
+                    Channels: Notifications.AlertChannels.Webhook, Event: ev,
+                    Animation: new Notifications.EmailAttachment("Driveway-event.gif", "image/gif", new byte[] { 4, 5, 6 }));
+                static string Body(HttpRequestMessage r) => r.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                var time = ev.StartUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+                var before = "{\"type\":\"event\",\"server\":\"selftest\",\"title\":\"Person: Driveway\",\"message\":\"body text\"," +
+                             "\"link\":\"https://cams.example.com/events?event=ev1\",\"camera\":\"Driveway\",\"labels\":[\"person\"]," +
+                             $"\"time\":\"{time}\",\"durationSeconds\":30,\"ongoing\":false,\"snapshots\":[\"AQID\"]," +
+                             "\"animation\":\"BAUG\",\"animationType\":\"image/gif\"}";
+                using (var r = Notifications.WebhookSender.BuildRequest(S(null), "", alert, "selftest"))
+                    AssertEq(Body(r), before);
+                var linked = alert with { AnimationUrl = "https://cams.example.com/api/events/ev1/animation?t=1.x" };
+                using (var r = Notifications.WebhookSender.BuildRequest(S("both"), "", linked, "selftest"))
+                    AssertEq(Body(r), before[..^1] + ",\"animationUrl\":\"https://cams.example.com/api/events/ev1/animation?t=1.x\"}");
+                using (var r = Notifications.WebhookSender.BuildRequest(S("link"), "", linked, "selftest"))
+                {
+                    var root = System.Text.Json.JsonDocument.Parse(Body(r)).RootElement;
+                    Assert(!root.TryGetProperty("animation", out _) && !root.TryGetProperty("animationType", out _),
+                        "link delivery leaves the base64 copy out");
+                    AssertEq(root.GetProperty("animationUrl").GetString(), linked.AnimationUrl);
+                    AssertEq(root.GetProperty("snapshots").GetArrayLength(), 1);
+                }
+                // Link delivery whose save failed (no URL) keeps the picture in the payload.
+                using (var r = Notifications.WebhookSender.BuildRequest(S("link"), "", alert, "selftest"))
+                    AssertEq(Body(r), before);
+
+                // {animationUrl} in a template: the link when there is one, empty otherwise.
+                var text = S("both");
+                text.WebhookBodyMode = "text";
+                text.WebhookBodyTemplate = "{title}|{animationUrl}|";
+                using (var r = Notifications.WebhookSender.BuildRequest(text, "", linked, "selftest"))
+                    AssertEq(Body(r), $"Person: Driveway|{linked.AnimationUrl}|");
+                using (var r = Notifications.WebhookSender.BuildRequest(text, "", alert, "selftest"))
+                    AssertEq(Body(r), "Person: Driveway||");
+
+                // The setting leaves notifications.json alone until it is picked.
+                store.Save(S(null), null);
+                Assert(!File.ReadAllText(Path.Combine(dir, "notifications.json")).Contains("webhookAnimationDelivery"),
+                    "the default delivery adds nothing to notifications.json");
+                store.Save(S("link"), null);
+                AssertEq(new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir))
+                    .Snapshot().WebhookAnimationDelivery, "link");
+            }
+            finally
+            {
+                Recording.FootageVault.Configure(null, encryptNew: false);
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+        // The emailer driven through the recorder's hooks, with a local HTTP sink as the webhook.
+        void WithEventWebhook(Action<Notifications.EventEmailer, Notifications.NotificationStore, Recording.RecordingSettings,
+            Recording.EventStore, Func<int, List<string>>, string, string> body)
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var cts = new CancellationTokenSource();
+            using var sink = new System.Net.HttpListener();
+            int port = FreeTcpPort();
+            sink.Prefixes.Add($"http://127.0.0.1:{port}/");
+            sink.Start();
+            var got = new List<string>();
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var ctx = await sink.GetContextAsync();
+                        using var reader = new StreamReader(ctx.Request.InputStream);
+                        var text = await reader.ReadToEndAsync();
+                        lock (got) got.Add(text);
+                        ctx.Response.StatusCode = 200;
+                        ctx.Response.Close();
+                    }
+                }
+                catch { }
+            });
+            try
+            {
+                var store = new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir));
+                var notifier = new Notifications.Notifier(store, "selftest");
+                _ = Task.Run(() => notifier.RunAsync(cts.Token));
+                var recSettings = new Recording.RecordingSettings(dir);
+                var events = new Recording.EventStore(Path.Combine(dir, "rec"));
+                var emailer = new Notifications.EventEmailer(store, notifier, recSettings, events);
+                // Waits for the expected count, then long enough for any stray send to show up.
+                List<string> Settled(int expected)
+                {
+                    var deadline = DateTime.UtcNow.AddSeconds(8);
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        lock (got) if (got.Count >= expected) break;
+                        Thread.Sleep(25);
+                    }
+                    Thread.Sleep(1500);
+                    lock (got)
+                    {
+                        AssertEq(got.Count, expected);
+                        return got.ToList();
+                    }
+                }
+                body(emailer, store, recSettings, events, Settled, $"http://127.0.0.1:{port}/hook", dir);
+            }
+            finally
+            {
+                cts.Cancel();
+                try { sink.Stop(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        Test("event notifications: with the new options untouched, start, close, cooldown and emergency send as before", () =>
+            WithEventWebhook((emailer, store, recSettings, events, Settled, hook, dir) =>
+            {
+                Notifications.NotificationSettings S(int delay, int cooldown) => new()
+                {
+                    WebhookEnabled = true, WebhookUrl = hook, WebhookEventAnimation = true,
+                    PublicUrl = "https://cams.example.com", EventSnapshots = 1,
+                    EventEmailDelaySeconds = delay, EventCooldownMinutes = cooldown,
+                };
+                recSettings.Update("Cam", events: null, continuous: null, eventTypes: null, setEventTypes: false,
+                    webhookEvents: true);
+                Recording.EventRecord Grow(Recording.EventRecord rec)
+                {
+                    rec.Labels = rec.Labels.Append("person").ToList();
+                    emailer.OnEventLabelsAdded(rec);
+                    return rec;
+                }
+
+                // Start path: one send after the delay; a label added meanwhile and the close add nothing.
+                store.Save(S(delay: 1, cooldown: 60), null);
+                var first = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                emailer.OnEventStarted(first);
+                Grow(first);
+                emailer.OnEventClosed(first);
+                var sent = Settled(1);
+                var root = System.Text.Json.JsonDocument.Parse(sent[0]).RootElement;
+                AssertEq(root.GetProperty("camera").GetString(), "Cam");
+                Assert(!root.TryGetProperty("animationUrl", out _), "the payload has no animationUrl by default");
+
+                // Cooldown: the next event is skipped, and a label added to it does not send it later.
+                var cooled = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                emailer.OnEventStarted(cooled);
+                Grow(cooled);
+                emailer.OnEventClosed(cooled);
+                Settled(1);
+
+                // Send after = 0: nothing mid-event, even when a label arrives; one send at the close.
+                store.Save(S(delay: 0, cooldown: 0), null);
+                var atEnd = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                emailer.OnEventStarted(atEnd);
+                Grow(atEnd);
+                Settled(1);
+                atEnd.Ongoing = false;
+                emailer.OnEventClosed(atEnd);
+                Settled(2);
+
+                // Emergency mode: past the cooldown, and still once per event.
+                store.Save(S(delay: 1, cooldown: 60), null);
+                emailer.Emergency = () => new Notifications.EmergencySettings { Enabled = true };
+                var urgent = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                emailer.OnEventStarted(urgent);
+                Grow(urgent);
+                Grow(urgent);
+                emailer.OnEventClosed(urgent);
+                Settled(3);
+
+                Assert(Directory.EnumerateFiles(Path.Combine(dir, "rec"), "*", SearchOption.AllDirectories)
+                    .All(f => Path.GetFileName(f) == "event.json"), "no animation.gif, or anything else new, is written by default");
+            }));
+
+        Test("event notifications: a camera's notification types filter every channel, and a matching label sends once", () =>
+            WithEventWebhook((emailer, store, recSettings, events, Settled, hook, dir) =>
+            {
+                Notifications.NotificationSettings S(int delay) => new()
+                {
+                    WebhookEnabled = true, WebhookUrl = hook, EventSnapshots = 1,
+                    EventEmailDelaySeconds = delay, EventCooldownMinutes = 0,
+                };
+                void Add(Recording.EventRecord rec, string label)
+                {
+                    rec.Labels = rec.Labels.Append(label).ToList();
+                    emailer.OnEventLabelsAdded(rec);
+                }
+                string[] Labels(string body) => System.Text.Json.JsonDocument.Parse(body).RootElement
+                    .GetProperty("labels").EnumerateArray().Select(l => l.GetString()!).ToArray();
+
+                // Untouched, settings.json has no trace of the option.
+                recSettings.Update("Cam", events: null, continuous: null, eventTypes: null, setEventTypes: false,
+                    webhookEvents: true);
+                var file = Path.Combine(dir, "settings.json");
+                Assert(!File.ReadAllText(file).Contains("notifyTypes"), "a null filter adds nothing to settings.json");
+                recSettings.Update("Cam", events: null, continuous: null, eventTypes: null, setEventTypes: false,
+                    notifyTypes: new List<string> { "person" }, setNotifyTypes: true);
+                AssertEq(string.Join(",", new Recording.RecordingSettings(dir).Get("Cam").NotifyTypes!), "person");
+                Assert(recSettings.Get("Cam").WebhookEvents, "setting the types leaves the channel switches alone");
+
+                // Turned away at its start; a type outside the list changes nothing.
+                store.Save(S(delay: 1), null);
+                var rec = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                emailer.OnEventStarted(rec);
+                Add(rec, "vehicle");
+                Settled(0);
+                // The matching label sends it, once: later labels and the close add nothing.
+                Add(rec, "person");
+                Add(rec, "animal");
+                Add(rec, "package");
+                emailer.OnEventClosed(rec);
+                var sent = Settled(1);
+                Assert(Labels(sent[0]).Contains("person"), "the notification carries the label that let it through");
+
+                // An event that matches from the start sends as always, once.
+                var match = events.Create("Cam", DateTime.UtcNow, new[] { "person" });
+                emailer.OnEventStarted(match);
+                Add(match, "vehicle");
+                emailer.OnEventClosed(match);
+                Settled(2);
+
+                // An event that never matches stays silent through its close.
+                var quiet = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                emailer.OnEventStarted(quiet);
+                emailer.OnEventClosed(quiet);
+                Add(quiet, "person"); // after the close: too late, and nothing is left to act on
+                Settled(2);
+
+                // Send after = 0: the close decides, on the labels the event ended with.
+                store.Save(S(delay: 0), null);
+                var late = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                emailer.OnEventStarted(late);
+                Add(late, "person");
+                Settled(2);
+                late.Ongoing = false;
+                emailer.OnEventClosed(late);
+                var never = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                emailer.OnEventStarted(never);
+                never.Ongoing = false;
+                emailer.OnEventClosed(never);
+                Settled(3);
+
+                // The gate itself: email, webhook and Telegram all pass through Claim. Emergency mode ignores the types.
+                var s = S(delay: 1);
+                var motion = events.Create("Cam", DateTime.UtcNow, new[] { "motion" });
+                Assert(!emailer.Claim(motion, s, out _, out _, out _), "a type outside the list does not notify");
+                Assert(emailer.Claim(events.Create("Cam", DateTime.UtcNow, new[] { "motion", "person" }), s, out _, out _, out _),
+                    "any one matching label is enough");
+                emailer.Emergency = () => new Notifications.EmergencySettings { Enabled = true };
+                Assert(emailer.Claim(motion, s, out _, out _, out _), "emergency mode sends whatever the type");
+                emailer.Emergency = null;
+                // Another camera, never configured, is not filtered.
+                recSettings.Update("Other", events: null, continuous: null, eventTypes: null, setEventTypes: false,
+                    webhookEvents: true);
+                Assert(emailer.Claim(events.Create("Other", DateTime.UtcNow, new[] { "motion" }), s, out _, out _, out _),
+                    "a camera with no types set notifies for everything");
+            }));
+
+        Test("web api: the saved animated preview opens with a session or its ticket, and is only ever a file", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            const string evId = "apicam~2026-01-05~101112-sf01";
+            const string bareId = "apicam~2026-01-05~101113-sf02";
+            var gif = "GIF89a-saved-preview"u8.ToArray();
+            foreach (var (id, folder) in new[] { (evId, "101112-sf01"), (bareId, "101113-sf02") })
+            {
+                var evDir = Path.Combine(dir, "recordings", "apicam", "2026-01-05", "detections", folder);
+                Directory.CreateDirectory(evDir);
+                File.WriteAllText(Path.Combine(evDir, "event.json"),
+                    $$"""{"id":"{{id}}","camera":"apicam","startUtc":"2026-01-05T10:11:12Z","endUtc":"2026-01-05T10:11:30Z","labels":["person"]}""");
+                if (id == evId) File.WriteAllBytes(Path.Combine(evDir, "animation.gif"), gif);
+            }
+            using var cts = new CancellationTokenSource();
+            try
+            {
+                int port = FreeTcpPort();
+                var store = new Recording.EventStore(Path.Combine(dir, "recordings"));
+                store.Load();
+                var users = new Web.UserStore(dir);
+                var protector = new Neolink.Notifications.SecretProtector(dir);
+                var notifications = new Neolink.Notifications.NotificationStore(dir, protector);
+                var cam = new Web.WebCameraInfo("apicam",
+                    new List<Web.WebStreamInfo> { new("mainStream", "/apicam/mainStream", new Streaming.StreamHub("apicam")) },
+                    new StubCameraControl("apicam"), PermittedUsers: null);
+                var server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = new[] { cam },
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    Events = store,
+                    RecordingSettings = new Recording.RecordingSettings(dir),
+                    UserStore = users,
+                    Secrets = protector,
+                    Notifier = new Neolink.Notifications.Notifier(notifications, "selftest"),
+                    Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                    Viewers = new Streaming.ViewerRegistry(),
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(10) };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+                string Url(string id, string? ticket = null) =>
+                    $"/api/events/{Uri.EscapeDataString(id)}/animation" + (ticket == null ? "" : $"?t={ticket}");
+                int Status(string url) { using var r = http.GetAsync(url).Result; return (int)r.StatusCode; }
+
+                // No accounts: open like the event's other media; an event without a saved GIF is a plain 404.
+                using (var r = http.GetAsync(Url(evId)).Result)
+                {
+                    AssertEq((int)r.StatusCode, 200);
+                    AssertEq(r.Content.Headers.ContentType!.MediaType!, "image/gif");
+                    AssertSeq(r.Content.ReadAsByteArrayAsync().Result, gif);
+                    Assert(r.Headers.CacheControl is { Private: true, MaxAge: { TotalSeconds: 86400 } }, "cached privately, for a day at most");
+                }
+                AssertEq(Status(Url(bareId)), 404);
+                AssertEq(Status(Url("no-such-event")), 404);
+
+                // Notification types: unknown names never widen the filter; an empty list goes back to every type.
+                const string recUrl = "/api/cameras/apicam/recording";
+                AssertEq(PostJson(http, recUrl, """{"notifyTypes":[" Person ","bogus"]}""").GetProperty("notifyTypes")[0].GetString()!, "person");
+                using (var r = PostRaw(http, recUrl, """{"notifyTypes":["bogus"]}""")) AssertEq((int)r.StatusCode, 400);
+                AssertEq(GetJson(http, recUrl).GetProperty("notifyTypes").GetArrayLength(), 1);
+                Assert(PostJson(http, recUrl, """{"notifyTypes":[]}""").GetProperty("notifyTypes").ValueKind
+                       == System.Text.Json.JsonValueKind.Null, "an empty list is every type again");
+
+                // Accounts on: a session or a valid ticket, nothing else.
+                var admin = users.Add("admin", "selftest-password", admin: true);
+                var limited = users.Add("viewer", "selftest-password", admin: false);
+                AssertEq(Status(Url(evId)), 401);
+                var now = DateTime.UtcNow;
+                var ticket = notifications.Tickets.Mint(evId, now);
+                using (var r = http.GetAsync(Url(evId, ticket)).Result)
+                {
+                    AssertEq((int)r.StatusCode, 200);
+                    AssertSeq(r.Content.ReadAsByteArrayAsync().Result, gif);
+                    Assert(r.Headers.CacheControl is { Private: true, MaxAge: { } age }
+                           && age <= TimeSpan.FromHours(24) && age > TimeSpan.FromHours(23),
+                        "cached privately, and no longer than the ticket lasts");
+                }
+                // A ticket near its end caps the cache at what is left of it.
+                using (var r = http.GetAsync(Url(evId, notifications.Tickets.Mint(evId, now.AddHours(-24).AddMinutes(5)))).Result)
+                    Assert(r.Headers.CacheControl is { Private: true, MaxAge: { } age } && age <= TimeSpan.FromMinutes(5),
+                        "the cache never outlives the ticket");
+                AssertEq(Status(Url(evId, notifications.Tickets.Mint(bareId, now))), 401);           // another event's ticket
+                AssertEq(Status(Url(evId, notifications.Tickets.Mint(evId, now.AddHours(-25)))), 401); // expired
+                AssertEq(Status(Url(evId, ticket[..^1] + (ticket[^1] == 'A' ? 'B' : 'A'))), 401);      // tampered
+                AssertEq(Status(Url(evId, "1.x")), 401);
+                // A ticket opens the animation only: not the event's other routes.
+                AssertEq(Status($"/api/events/{Uri.EscapeDataString(evId)}?t={ticket}"), 401);
+                AssertEq(Status($"/api/events/{Uri.EscapeDataString(evId)}/thumb?t={ticket}"), 401);
+                // A valid ticket for an event with nothing saved is still a 404, never a render.
+                AssertEq(Status(Url(bareId, notifications.Tickets.Mint(bareId, now))), 404);
+
+                var adminToken = Uri.EscapeDataString(users.IssueToken(admin));
+                AssertEq(Status(Url(evId) + $"?token={adminToken}"), 200);
+                // Delivery: only link and both are kept; a save that does not name it leaves it alone.
+                string notifUrl = $"/api/admin/notifications?token={adminToken}";
+                string Delivery(string json)
+                {
+                    using var r = http.PutAsync(notifUrl, new StringContent(json, Encoding.UTF8, "application/json")).Result;
+                    r.EnsureSuccessStatusCode();
+                    return GetJson(http, notifUrl).GetProperty("webhookAnimationDelivery").GetString()!;
+                }
+                AssertEq(GetJson(http, notifUrl).GetProperty("webhookAnimationDelivery").GetString()!, "inline");
+                AssertEq(Delivery("""{"webhookAnimationDelivery":"LINK"}"""), "link");
+                AssertEq(Delivery("{}"), "link");
+                AssertEq(Delivery("""{"webhookAnimationDelivery":"junk"}"""), "inline");
+                // An account limited to other cameras sees it only through a ticket.
+                users.SetCameras("viewer", new List<string> { "elsewhere" });
+                var viewerToken = Uri.EscapeDataString(users.IssueToken(limited));
+                AssertEq(Status(Url(evId) + $"?token={viewerToken}"), 404);
+                AssertEq(Status(Url(evId, ticket) + $"&token={viewerToken}"), 200);
+            }
+            finally
+            {
+                cts.Cancel();
+                try { Directory.Delete(dir, true); } catch { }
+            }
         });
 
         Console.WriteLine($"\n{_passed} passed, {_failed} failed");

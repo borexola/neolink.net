@@ -302,7 +302,7 @@ public static class WebApi
         string? WebhookBodyMode = null, string? WebhookBodyTemplate = null,
         List<string>? WebhookHeaders = null, string? WebhookPreset = null,
         bool? WebhookServerAlerts = null, string? PublicUrl = null,
-        bool? WebhookEventAnimation = null,
+        bool? WebhookEventAnimation = null, string? WebhookAnimationDelivery = null,
         string? TelegramChatId = null, int? TelegramTopicId = null,
         string? TelegramToken = null, string? TelegramApiUrl = null, string? TelegramChatName = null,
         string? EventSnapshotMode = null,
@@ -330,7 +330,8 @@ public static class WebApi
         bool? ScheduleEnabled = null,
         bool? ArchiveEvents = null, bool? ArchiveContinuous = null, int? ArchiveRetentionDays = null,
         bool? WakeTimeline = null, bool? AiDescribe = null, string? AiContext = null,
-        bool? EmailEvents = null, bool? WebhookEvents = null, bool? SdFill = null);
+        bool? EmailEvents = null, bool? WebhookEvents = null, bool? SdFill = null,
+        List<string>? NotifyTypes = null);
     /// <summary>AI-description settings update. ApiKey is WRITE-ONLY: null keeps the
     /// stored one, "" clears it, a value sets it. It is never returned by GET.</summary>
     private sealed record AiSettingsRequest(bool? Enabled, string? Provider,
@@ -562,6 +563,10 @@ public static class WebApi
         UserRecord? SessionUser(HttpContext ctx) =>
             SessionToken(ctx) is { } token ? userStore.ValidateToken(token) : null;
 
+        // Seconds the request's ?t= ticket still opens this event's saved animated preview for; 0 = none or not valid.
+        int AnimationTicketSeconds(HttpContext ctx, string eventId) =>
+            o.Notifier?.Store.Tickets.SecondsLeft(eventId, ctx.Request.Query["t"], DateTime.UtcNow) ?? 0;
+
         // Once any account exists, every /api call (except the auth handshake
         // itself) requires a valid session. The Blazor UI shell stays public so
         // the login screen can render. Exception: FOOTAGE urls, snapshots and an
@@ -580,6 +585,12 @@ public static class WebApi
                 var user = SessionUser(ctx);
                 if (user == null)
                 {
+                    // A notification's link to its saved animated preview carries a signed ticket instead.
+                    if (AnimationEventId(ctx.Request.Path) is { } linked && AnimationTicketSeconds(ctx, linked) > 0)
+                    {
+                        await next();
+                        return;
+                    }
                     bool footage = IsSnapshotPath(ctx.Request.Path) || IsEventMediaPath(ctx.Request.Path);
                     if (footage
                         && ctx.Request.Headers.Authorization.ToString()
@@ -2100,6 +2111,7 @@ public static class WebApi
                     webhookPreset = s.WebhookPreset,
                     webhookServerAlerts = s.WebhookServerAlerts,
                     webhookEventAnimation = s.WebhookEventAnimation,
+                    webhookAnimationDelivery = s.WebhookAnimationDelivery is "link" or "both" ? s.WebhookAnimationDelivery : "inline",
                     telegramChatId = s.TelegramChatId,
                     telegramTopicId = s.TelegramTopicId,
                     telegramChatName = s.TelegramChatName,
@@ -2176,6 +2188,13 @@ public static class WebApi
                     WebhookPreset = Cap(req.WebhookPreset ?? cur.WebhookPreset, 40),
                     WebhookServerAlerts = req.WebhookServerAlerts ?? cur.WebhookServerAlerts,
                     WebhookEventAnimation = req.WebhookEventAnimation ?? cur.WebhookEventAnimation,
+                    WebhookAnimationDelivery = req.WebhookAnimationDelivery?.ToLowerInvariant() switch
+                    {
+                        null => cur.WebhookAnimationDelivery,
+                        "link" => "link",
+                        "both" => "both",
+                        _ => null,
+                    },
                     TelegramChatId = Cap((req.TelegramChatId ?? cur.TelegramChatId).Trim(), 80),
                     TelegramTopicId = Math.Max(0, req.TelegramTopicId ?? cur.TelegramTopicId),
                     // The name belongs to one chat: another chat ID without a name of its own drops it.
@@ -4573,6 +4592,21 @@ public static class WebApi
                 return Results.Stream(FootageVault.OpenRead(path), "image/jpeg"); // decrypts when encrypted
             });
 
+            // The animated preview a link-delivery webhook saved: opened by a session or by the notification's
+            // ticket. Only ever a stored file, never rendered here.
+            app.MapGet("/api/events/{id}/animation", (string id, HttpContext ctx) =>
+            {
+                int ticket = AnimationTicketSeconds(ctx, id);
+                if (ticket <= 0 && EventMediaAuth(ctx, id) is { } denied) return denied;
+                var path = events.ArtifactPath(id, Neolink.Notifications.WebhookSender.AnimationFile);
+                if (path == null)
+                    return Results.Json(new { error = "no animated preview for this event" }, statusCode: 404);
+                // Never cached past the ticket that opened it.
+                int maxAge = ticket > 0 ? ticket : (int)Neolink.Notifications.EventTicket.Lifetime.TotalSeconds;
+                ctx.Response.Headers.CacheControl = $"private, max-age={maxAge}";
+                return Results.Stream(FootageVault.OpenRead(path), "image/gif"); // decrypts when encrypted
+            });
+
             // The clip's low-res sub-stream twin, used by the strip's ambient previews.
             app.MapGet("/api/events/{id}/preview", (string id, HttpContext ctx) =>
             {
@@ -4818,6 +4852,8 @@ public static class WebApi
                     emailAvailable = ns != null && Neolink.Notifications.Notifier.EmailReady(ns),
                     webhookEvents = s.WebhookEvents,
                     webhookAvailable = ns != null && Neolink.Notifications.Notifier.WebhookReady(ns),
+                    // Null = every event that records notifies.
+                    notifyTypes = s.NotifyTypes,
                 };
             }
 
@@ -4925,6 +4961,17 @@ public static class WebApi
                         error = "set up the webhook first (Server settings → " +
                                 "Notifications): URL and format live there",
                     }, statusCode: 409);
+                // Notification types: unknown labels are dropped; an empty list goes back to every type.
+                List<string>? notify = null;
+                if (req.NotifyTypes != null)
+                {
+                    notify = req.NotifyTypes.Select(t => t.Trim().ToLowerInvariant())
+                        .Where(CameraRecordingSettings.KnownLabels.Contains).Distinct().ToList();
+                    // Only unknown names: refused, or a typo would switch every type back on.
+                    if (notify.Count == 0 && req.NotifyTypes.Count > 0)
+                        return Results.Json(new { error = "notifyTypes names no known event type" }, statusCode: 400);
+                    if (notify.Count == 0) notify = null;
+                }
                 var updated = recordingSettings.Update(cam.Name, req.Events, continuous,
                     types, setEventTypes: req.EventTypes != null,
                     eventRetentionDays: Retention(req.EventRetentionDays),
@@ -4951,7 +4998,8 @@ public static class WebApi
                         ? (note.Length > 500 ? note[..500] : note) : null,
                     setAiContext: req.AiContext != null,
                     emailEvents: req.EmailEvents,
-                    webhookEvents: req.WebhookEvents);
+                    webhookEvents: req.WebhookEvents,
+                    notifyTypes: notify, setNotifyTypes: req.NotifyTypes != null);
                 NudgeHa(cam.Name);
                 return Results.Json(ShapeSettings(cam, updated));
             });
@@ -5424,7 +5472,16 @@ public static class WebApi
         path.StartsWithSegments("/api/events")
         && (path.Value!.EndsWith("/clip", StringComparison.OrdinalIgnoreCase)
             || path.Value.EndsWith("/thumb", StringComparison.OrdinalIgnoreCase)
-            || path.Value.EndsWith("/preview", StringComparison.OrdinalIgnoreCase));
+            || path.Value.EndsWith("/preview", StringComparison.OrdinalIgnoreCase)
+            || path.Value.EndsWith("/animation", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The event id in /api/events/{id}/animation, else null.</summary>
+    private static string? AnimationEventId(PathString path) =>
+        path.StartsWithSegments("/api/events", out var rest)
+        && rest.Value is { Length: > 11 } r && r.EndsWith("/animation", StringComparison.OrdinalIgnoreCase)
+        && r[1..^10] is var id && !id.Contains('/')
+            ? id
+            : null;
 
     /// <summary>Offers the Basic challenge only where it helps: headerless clients
     /// (HA, scripts) and address-bar navigations. A browser answering 401+Basic on

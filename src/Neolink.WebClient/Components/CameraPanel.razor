@@ -1511,6 +1511,38 @@
                             @T["Sent through the configured webhook. Timing, snapshot count and cooldown follow the event notification knobs under Server settings → Notifications."]
                         </div>
                     }
+                    @* Which detection types notify: all of them until one is switched off here. *@
+                    @if ((_recording.EmailEvents || _recording.WebhookEvents) && (_recording.NotifyTypes != null || NotifyChoices.Any()))
+                    {
+                        <div class="alert-cams">
+                        <div class="alert-cam @(_recording.NotifyTypes != null ? "has-alerts" : "")">
+                            <div class="alert-cam-head">
+                                <span class="alert-cam-name">@T["Notify for"]</span>
+                                <span class="alert-cam-actions">
+                                    <button class="chip chip-mini @(_recording.NotifyTypes == null ? "" : "chip-off")"
+                                            title="@T["Notify for every type this camera records"]"
+                                            @onclick="() => SetRecordingAsync(notifyTypes: new List<string>())">@T["All"]</button>
+                                </span>
+                            </div>
+                            <div class="alert-cam-chips">
+                                @foreach (var t in NotifyChoices)
+                                {
+                                    <button class="chip @(_recording.NotifiesFor(t) ? "" : "chip-off")"
+                                            title="@(LastNotifyType(t) ? T["The last type stays on. To stop notifications, switch off Email events and Webhook events above."]
+                                                : _recording.NotifiesFor(t) ? T["Alerting on this detection"] : T["Silent"])"
+                                            @onclick="() => ToggleNotifyTypeAsync(t)">@TypeIcon(t) @T[t]</button>
+                                }
+                            </div>
+                            @if (NotifyNoneLit)
+                            {
+                                <div class="notice small warn">@T["None of the types picked here is recorded by this camera any more, so it sends no notifications. Light a type, or choose All."]</div>
+                            }
+                        </div>
+                        <div class="event-sub email-sub">
+                            @((MarkupString)T["Email and webhook notifications (Telegram included) go out only for events with a type lit here. <b>All</b> follows whatever this camera records. Emergency mode sends every event regardless."])
+                        </div>
+                        </div>
+                    }
                     @* Per-camera AI opt-in, only offered while the feature is ON
                        globally (Settings → AI owns the endpoint and the budget). *@
                     @if (_recording.AiAvailable)
@@ -3502,14 +3534,15 @@
         bool? scheduleEnabled = null,
         bool? archiveEvents = null, bool? archiveContinuous = null, int? archiveRetentionDays = null,
         bool? wakeTimeline = null, bool? aiDescribe = null, string? aiContext = null,
-        bool? emailEvents = null, bool? webhookEvents = null, bool? sdFill = null)
+        bool? emailEvents = null, bool? webhookEvents = null, bool? sdFill = null,
+        List<string>? notifyTypes = null)
     {
         object body = new
         {
             events, continuous, eventTypes, eventRetentionDays, continuousRetentionDays, recordStream,
             scheduleDays, scheduleStart, scheduleEnd, scheduleEnabled,
             archiveEvents, archiveContinuous, archiveRetentionDays, wakeTimeline, aiDescribe, aiContext,
-            emailEvents, webhookEvents, sdFill,
+            emailEvents, webhookEvents, sdFill, notifyTypes,
         };
         if (await PostAsync("recording", body))
             _recording = await GetAsync<ApiRecordingSettings>("recording");
@@ -3638,6 +3671,32 @@
         var types = (_recording.EventTypes ?? _recording.KnownTypes ?? new List<string>()).ToList();
         if (!types.Remove(label)) types.Add(label);
         return SetRecordingAsync(eventTypes: types);
+    }
+
+    /// <summary>The types offered as notification chips: what this camera records and can emit.</summary>
+    private IEnumerable<string> NotifyChoices =>
+        (_recording?.KnownTypes ?? new List<string>()).Where(t => _recording!.TypeEnabled(t) && TypeChipVisible(t));
+
+    private bool LastNotifyType(string t) =>
+        _recording is { } r && r.NotifiesFor(t) && NotifyChoices.Count(r.NotifiesFor) == 1;
+
+    /// <summary>A filter is set but none of its types is offered any more, so nothing would notify.</summary>
+    private bool NotifyNoneLit =>
+        _recording is { NotifyTypes: not null } r && NotifyChoices.Any() && !NotifyChoices.Any(r.NotifiesFor);
+
+    private Task ToggleNotifyTypeAsync(string label)
+    {
+        if (_recording == null) return Task.CompletedTask;
+        // null = every type; materialize the offered ones before switching one off.
+        var types = (_recording.NotifyTypes ?? NotifyChoices).ToList();
+        if (!types.Remove(label)) types.Add(label);
+        // Only offered types are stored: one no longer recorded would notify again unseen if re-enabled.
+        types = types.Where(NotifyChoices.Contains).ToList();
+        // The last lit type stays on: the Email and Webhook switches above are the way to stop notifications.
+        if (types.Count == 0) return Task.CompletedTask;
+        // Everything offered is lit again: back to following what records (the server reads an empty list so).
+        if (NotifyChoices.All(types.Contains)) types.Clear();
+        return SetRecordingAsync(notifyTypes: types);
     }
 
     // ------------------------------------------------------------ capture schedule

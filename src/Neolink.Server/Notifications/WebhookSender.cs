@@ -158,6 +158,22 @@ internal static class WebhookSender
             : $"{baseUrl}/events?event={Uri.EscapeDataString(e.Id)}";
     }
 
+    internal const string AnimationFile = "animation.gif";
+
+    /// <summary>Whether this event's GIF is also saved and linked: link or both delivery, a public
+    /// address to build the link on, and a body or header that can carry it.</summary>
+    internal static bool LinksAnimation(NotificationSettings s) =>
+        s.WebhookAnimationDelivery is "link" or "both"
+        && s.PublicUrl.Trim().Length > 0
+        && !TelegramSender.Is(s)
+        && (s.WebhookBodyMode is not ("text" or "snapshot" or "multipart")
+            || (s.WebhookBodyMode != "snapshot" && s.WebhookBodyTemplate.Contains("{animationUrl}", StringComparison.Ordinal))
+            || s.WebhookHeaders.Any(h => h.Contains("{animationUrl}", StringComparison.Ordinal)));
+
+    /// <summary>The saved GIF's address; the ticket lets it open without a session until it expires.</summary>
+    internal static string AnimationUrl(NotificationSettings s, string eventId, string ticket) =>
+        $"{s.PublicUrl.Trim().TrimEnd('/')}/api/events/{Uri.EscapeDataString(eventId)}/animation?t={ticket}";
+
     private static string Template(string configured, string fallback) =>
         string.IsNullOrWhiteSpace(configured) ? fallback : configured;
 
@@ -171,6 +187,8 @@ internal static class WebhookSender
     private static HttpContent JsonPayload(NotificationSettings s, Alert alert, string serverName)
     {
         var e = alert.Event;
+        // Link delivery: the URL stands in for the base64 copy.
+        bool linkOnly = alert.AnimationUrl != null && s.WebhookAnimationDelivery == "link";
         var payload = new
         {
             type = e != null ? "event" : "alert",
@@ -188,8 +206,9 @@ internal static class WebhookSender
             snapshots = alert.Attachments is { Count: > 0 } att
                 ? att.Select(a => Convert.ToBase64String(a.Data)).ToList()
                 : null,
-            animation = alert.Animation == null ? null : Convert.ToBase64String(alert.Animation.Data),
-            animationType = alert.Animation?.ContentType,
+            animation = alert.Animation == null || linkOnly ? null : Convert.ToBase64String(alert.Animation.Data),
+            animationType = linkOnly ? null : alert.Animation?.ContentType,
+            animationUrl = alert.AnimationUrl,
         };
         return new StringContent(JsonSerializer.Serialize(payload, JsonOpts), Encoding.UTF8, "application/json");
     }
@@ -239,6 +258,7 @@ internal static class WebhookSender
             .Replace("{message}", V(alert.Brief ?? alert.Body))
             .Replace("{detail}", V(alert.Body))
             .Replace("{link}", V(link))
+            .Replace("{animationUrl}", V(alert.AnimationUrl ?? ""))
             .Replace("{subject}", V(alert.Subject))
             .Replace("{camera}", V(e?.Camera ?? ""))
             .Replace("{labels}", V(e != null ? string.Join(" + ", e.Labels) : ""))

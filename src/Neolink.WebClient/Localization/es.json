@@ -1666,5 +1666,19 @@
  "your identity provider": "su proveedor de identidad",
  "Saved.": "Guardado.",
  "Saved, but the provider could not be reached: {0}": "Guardado, pero no se pudo contactar con el proveedor: {0}",
- "cannot change the provider login": "no se puede cambiar el usuario del proveedor"
+ "cannot change the provider login": "no se puede cambiar el usuario del proveedor",
+ "Deliver the animated preview": "Entregar la vista previa animada",
+ "In the message (default)": "En el mensaje (predeterminado)",
+ "Notify for": "Notificar por",
+ "Notify for every type this camera records": "Notificar por todos los tipos que graba esta cámara",
+ "The GIF is saved with the event, and the JSON body gains animationUrl: a link to it that opens without signing in, for 24 hours. As a link alone, the body leaves the embedded copy out.": "El GIF se guarda con el evento, y el cuerpo JSON incluye animationUrl: un enlace a él que se abre sin iniciar sesión durante 24 horas. Solo como enlace, el cuerpo omite la copia incrustada.",
+ "In this format the link appears only where you write {animationUrl} in the body template or a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "En este formato el enlace aparece solo donde escriba {animationUrl} en la plantilla del cuerpo o en una cabecera (en Mostrar avanzado). El GIF se guarda entonces con el evento, y el enlace se abre sin iniciar sesión durante 24 horas.",
+ "Fill in the server address below first: the link is built on it. Until then the preview stays in the message.": "Rellene primero la dirección del servidor de abajo: el enlace se construye sobre ella. Hasta entonces la vista previa se queda en el mensaje.",
+ "Email and webhook notifications (Telegram included) go out only for events with a type lit here. <b>All</b> follows whatever this camera records. Emergency mode sends every event regardless.": "Las notificaciones por correo y webhook (Telegram incluido) solo salen para eventos con un tipo activado aquí. <b>Todo</b> sigue lo que graba esta cámara. El modo de emergencia envía todos los eventos igualmente.",
+ "The last type stays on. To stop notifications, switch off Email events and Webhook events above.": "El último tipo se queda activado. Para detener las notificaciones, desactive arriba «Enviar eventos por correo» y «Webhook de eventos».",
+ "None of the types picked here is recorded by this camera any more, so it sends no notifications. Light a type, or choose All.": "Esta cámara ya no graba ninguno de los tipos elegidos aquí, así que no envía notificaciones. Active un tipo o elija Todo.",
+ "The GIF file itself still goes along as before.": "El archivo GIF se sigue enviando como antes.",
+ "As a link": "Como enlace",
+ "Message and link": "Mensaje y enlace",
+ "In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "En este formato el enlace aparece solo donde escriba {animationUrl} en una cabecera (en Mostrar avanzado). El GIF se guarda entonces con el evento, y el enlace se abre sin iniciar sesión durante 24 horas."
 }

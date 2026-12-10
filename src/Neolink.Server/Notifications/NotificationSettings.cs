@@ -109,6 +109,9 @@ public sealed class NotificationSettings
     public bool WebhookServerAlerts { get; set; } = true;
     /// <summary>Event webhooks carry an animated GIF of the event's footage.</summary>
     public bool WebhookEventAnimation { get; set; }
+    /// <summary>Where that GIF travels: null = in the payload, "link" = saved with the event and linked, "both".</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WebhookAnimationDelivery { get; set; }
     /// <summary>Telegram mode: the chat that receives the messages, a numeric ID or @username.</summary>
     public string TelegramChatId { get; set; } = "";
     /// <summary>Telegram mode: the forum topic (message thread) to post in; 0 = none.</summary>
@@ -171,6 +174,7 @@ public sealed class NotificationSettings
         WebhookPreset = WebhookPreset,
         WebhookServerAlerts = WebhookServerAlerts,
         WebhookEventAnimation = WebhookEventAnimation,
+        WebhookAnimationDelivery = WebhookAnimationDelivery,
         TelegramChatId = TelegramChatId,
         TelegramTopicId = TelegramTopicId,
         TelegramChatName = TelegramChatName,
@@ -198,10 +202,14 @@ public sealed class NotificationStore
     private readonly object _gate = new();
     private NotificationSettings _settings = new();
 
+    /// <summary>Signs the links to saved animated previews, under a key of its own.</summary>
+    public EventTicket Tickets { get; }
+
     public NotificationStore(string stateDir, SecretProtector protector)
     {
         _file = Path.Combine(stateDir, "notifications.json");
         _protector = protector;
+        Tickets = new EventTicket(protector.DeriveSubKey("neolink-event-ticket-v1"));
         try
         {
             if (File.Exists(_file))

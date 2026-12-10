@@ -56,8 +56,16 @@ public sealed record CameraRecordingSettings(bool Events, bool Continuous, List<
     bool WebhookEvents = false,
     // Fetch the camera's own recording of each event from its SD card (the seconds
     // before Neolink connected). Null = off.
-    bool? SdFill = null)
+    bool? SdFill = null,
+    // Notify (email, webhook, Telegram) only for events carrying one of these labels.
+    // Null = every event that records.
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    List<string>? NotifyTypes = null)
 {
+    /// <summary>Whether an event with these labels notifies; a null NotifyTypes list lets every event through.</summary>
+    public bool NotifiesFor(IReadOnlyList<string> labels) => NotifyTypes == null || labels.Any(NotifyTypes.Contains);
+
     /// <summary>Known detection labels (what the UI offers as event-type filters).</summary>
     public static readonly string[] KnownLabels =
     {
@@ -275,7 +283,8 @@ public sealed class RecordingSettings
         bool? wakeTimeline = null, bool? aiDescribe = null,
         string? aiContext = null, bool setAiContext = false,
         bool? emailEvents = null, bool? webhookEvents = null,
-        bool? sdFill = null, bool setSdFill = false)
+        bool? sdFill = null, bool setSdFill = false,
+        List<string>? notifyTypes = null, bool setNotifyTypes = false)
     {
         CameraRecordingSettings next;
         lock (_gate)
@@ -300,7 +309,8 @@ public sealed class RecordingSettings
                 setAiContext ? aiContext : cur.AiContext,
                 emailEvents ?? cur.EmailEvents,
                 webhookEvents ?? cur.WebhookEvents,
-                setSdFill ? sdFill : cur.SdFill);
+                setSdFill ? sdFill : cur.SdFill,
+                setNotifyTypes ? notifyTypes : cur.NotifyTypes);
             _cameras = new Dictionary<string, CameraRecordingSettings>(_cameras, StringComparer.OrdinalIgnoreCase)
             {
                 [camera] = next,

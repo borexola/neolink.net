@@ -317,6 +317,7 @@ public sealed class ApiNotifications
     public string WebhookPreset { get; set; } = "json";
     public bool WebhookServerAlerts { get; set; } = true;
     public bool WebhookEventAnimation { get; set; }
+    public string WebhookAnimationDelivery { get; set; } = "inline";
     public string TelegramChatId { get; set; } = "";
     public int TelegramTopicId { get; set; }
     public string TelegramChatName { get; set; } = "";
@@ -481,10 +482,14 @@ public sealed record ApiRecordingSettings(bool Events, bool Continuous,
     // channel is configured (the panel hints at setup otherwise).
     bool EmailEvents = false, bool EmailAvailable = false,
     bool WebhookEvents = false, bool WebhookAvailable = false,
-    bool SdFillAvailable = false, bool SdFill = false)
+    bool SdFillAvailable = false, bool SdFill = false,
+    // The detection types that notify; null = every type that records.
+    List<string>? NotifyTypes = null)
 {
     /// <summary>null EventTypes = every detection type is recorded.</summary>
     public bool TypeEnabled(string label) => EventTypes == null || EventTypes.Contains(label);
+
+    public bool NotifiesFor(string label) => NotifyTypes == null || NotifyTypes.Contains(label);
 }
 
 /// <summary>GET/PUT /api/admin/ai: AI event-description settings (admin only).

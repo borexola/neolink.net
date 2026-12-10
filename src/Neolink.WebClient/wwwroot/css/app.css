@@ -2764,6 +2764,7 @@ body.is-fullscreen .fs-exit { display: inline-flex; }
     flex-wrap: wrap;
     gap: 6px;
 }
+.alert-cam .notice.warn { margin-top: 8px; }
 
 /* ------------------------------------------------------------ events (NVR) */
 

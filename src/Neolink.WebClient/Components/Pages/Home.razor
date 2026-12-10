@@ -2657,6 +2657,31 @@
                                 @if (_notif.WebhookEventAnimation)
                                 {
                                     <div class="notice small">@T["Sends the event as a short moving image, with the seconds before the detection included, so you see what happened and not only one moment of it. ntfy, Discord, Telegram and the JSON preset carry it. With Send after at 0 it covers the whole event and, on cameras that fetch their own copy of each event, shows that copy; the notification then waits up to 90 seconds for it."]</div>
+                                    @if (!WebhookIsTelegram)
+                                    {
+                                    <div class="control-row"><span>@T["Deliver the animated preview"]</span>
+                                        <select class="event-filter webhook-select" @bind="_notif.WebhookAnimationDelivery">
+                                            <option value="inline">@T["In the message (default)"]</option>
+                                            <option value="link">@T["As a link"]</option>
+                                            <option value="both">@T["Message and link"]</option>
+                                        </select></div>
+                                    @if (_notif.WebhookAnimationDelivery != "inline")
+                                    {
+                                        <div class="notice small">@(_notif.WebhookBodyMode == "json"
+                                            ? T["The GIF is saved with the event, and the JSON body gains animationUrl: a link to it that opens without signing in, for 24 hours. As a link alone, the body leaves the embedded copy out."]
+                                            : _notif.WebhookBodyMode == "snapshot"
+                                            ? T["In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours."]
+                                            : T["In this format the link appears only where you write {animationUrl} in the body template or a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours."])
+                                            @if (_notif.WebhookBodyMode is "snapshot" or "multipart")
+                                            {
+                                                @(" ")@T["The GIF file itself still goes along as before."]
+                                            }</div>
+                                        @if (string.IsNullOrWhiteSpace(_notif.PublicUrl))
+                                        {
+                                            <div class="notice small warn">@T["Fill in the server address below first: the link is built on it. Until then the preview stays in the message."]</div>
+                                        }
+                                    }
+                                    }
                                 }
                                 <div class="control-row"><span>@T["Server address for links (optional)"]</span>
                                     <input class="notif-input" placeholder="https://cams.example.com"
@@ -3787,6 +3812,7 @@
         webhookPreset = _notif.WebhookPreset,
         webhookServerAlerts = _notif.WebhookServerAlerts,
         webhookEventAnimation = _notif.WebhookEventAnimation,
+        webhookAnimationDelivery = _notif.WebhookAnimationDelivery,
         telegramChatId = _notif.TelegramChatId,
         telegramTopicId = _notif.TelegramTopicId,
         telegramChatName = _notif.TelegramChatName,
