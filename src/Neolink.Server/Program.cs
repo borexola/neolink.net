@@ -1166,6 +1166,11 @@ if (config.WebPort > 0)
     var userStore = new UserStore(stateDir, legacyDir: configDir);
     if (!userStore.Enabled)
         Log.Info("Web UI authentication is off: create the admin account from the UI to enable it");
+    // The hosted GIF route demands a short-lived ticket once web accounts exist —
+    // but the first account is created from the UI AT RUNTIME, so the minter checks
+    // for that at delivery time instead of at startup: no accounts yet = plain url
+    // (open route), accounts now = minted ticket in the payload.
+    notifier.EventTicket = id => userStore.Enabled ? userStore.IssueEventTicket(id) : null;
     if (config.EffectiveResetAdminPassword)
         Log.Warn("reset_admin_password is TRUE: anyone on the LAN reaching the login page can set a new admin " +
                  "password. The flag turns itself off after one reset.");

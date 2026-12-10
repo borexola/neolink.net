@@ -67,6 +67,13 @@ public sealed class Notifier
     /// instead of a cold build. Set by the host; null = lazy generation only.</summary>
     public Func<string, Task>? PrewarmAnimation { get; set; }
 
+    /// <summary>Mints a short-lived signed ticket for an event id (the UserStore's,
+    /// see <c>IssueEventTicket</c>) so the webhook's animationUrl can carry its ?t=
+    /// credential: on servers with web accounts the /media route answers only for a
+    /// url minted this way, and a phone can carry neither a session nor Basic auth.
+    /// Set by the host when accounts exist; null = no accounts = open route.</summary>
+    public Func<string, string?>? EventTicket { get; set; }
+
     internal static bool EmailReady(NotificationSettings s) =>
         s.Enabled && !string.IsNullOrWhiteSpace(s.Recipient) && !string.IsNullOrWhiteSpace(s.SmtpHost);
 
@@ -231,9 +238,15 @@ public sealed class Notifier
             if (PrewarmAnimation is { } prewarm && ShouldPrewarm(s, alert)
                 && alert.Event is { Id.Length: > 0 } ev)
                 _ = Prewarm(prewarm, ev.Id);
+            // With web accounts on, the hosted GIF route answers only for a url that
+            // carries this event's short-lived ticket — mint it so the phone's image
+            // fetch is authorized. Without accounts the route is open and stays bare.
+            string? ticket = null;
+            if (alert.Event is { Id.Length: > 0 } ev2 && EventTicket is { } mint)
+                ticket = mint(ev2.Id);
             try
             {
-                await WebhookSender.SendAsync(s, _store.WebhookToken(), alert, _serverName, ct)
+                await WebhookSender.SendAsync(s, _store.WebhookToken(), alert, _serverName, ct, ticket)
                     .ConfigureAwait(false);
                 Log.Info($"Notification webhooked: {alert.Subject}");
             }

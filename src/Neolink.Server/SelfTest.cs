@@ -4689,6 +4689,40 @@ public static class SelfTest
             }
         });
 
+        Test("user store: event tickets bind one event id and reject tampering", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var store = new Web.UserStore(dir);
+                // An account makes the store persist (secret and all) — the state in
+                // which tickets matter: the route demands them only when accounts exist.
+                store.Add("admin", "correct horse", admin: true);
+                const string evId = "Driveway~2026-01-01~120000-abcd";
+                var ticket = store.IssueEventTicket(evId);
+                Assert(store.ValidateEventTicket(ticket, evId) != null, "a fresh ticket validates for its own event");
+                Assert(store.ValidateEventTicket(ticket, "Driveway~2026-01-01~120000-beef") == null,
+                    "the same ticket does not open another event's fetch");
+                Assert(store.ValidateEventTicket(ticket + "x", evId) == null, "a tampered signature is rejected");
+                Assert(store.ValidateEventTicket("", evId) == null, "an absent ticket is rejected");
+                // A camera name may contain '|'; the payload puts the id LAST so the
+                // envelope still parses.
+                var pipe = store.IssueEventTicket("cam|a~2026-01-01~120000-abcd");
+                Assert(store.ValidateEventTicket(pipe, "cam|a~2026-01-01~120000-abcd") != null,
+                    "an event id containing a pipe round-trips");
+
+                // A second instance over the same file signs with the same secret:
+                // tickets survive a restart exactly like session tokens do.
+                var reloaded = new Web.UserStore(dir);
+                Assert(reloaded.ValidateEventTicket(ticket, evId) != null, "a ticket validates after a reload");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
         Test("sign-in protection: lockout, spray blocking, expiry", () =>
         {
             var settings = new Web.LoginGuardSettings { Enabled = false, MaxAttempts = 3, LockMinutes = 10 };
@@ -9620,6 +9654,16 @@ public static class SelfTest
                 AssertEq(root.GetProperty("animationUrl").GetString(),
                     "https://neolink.example.com/media/events/Driveway~2026-01-01~120000-abcd/animation.gif");
             }
+            // On a server with web accounts the notifier mints this event's short-lived
+            // ticket; the payload carries it as ?t= so the /media route can authorize
+            // the phone's fetch (see the route's 403 contract in the auth-gate test).
+            using (var rT = Notifications.WebhookSender.BuildRequest(s, "", alert, "selftest",
+                ticket: "dGlja2V0cGF5bG9hZA.c2ln"))
+            {
+                var root = System.Text.Json.JsonDocument.Parse(Body(rT)).RootElement;
+                AssertEq(root.GetProperty("animationUrl").GetString(),
+                    "https://neolink.example.com/media/events/Driveway~2026-01-01~120000-abcd/animation.gif?t=dGlja2V0cGF5bG9hZA.c2ln");
+            }
             // No PublicUrl: no hosted url, and the payload otherwise keeps its shape.
             s.PublicUrl = "";
             using (var r = Notifications.WebhookSender.BuildRequest(s, "", alert, "selftest"))
@@ -12120,6 +12164,11 @@ public static class SelfTest
                     AssertEq((int)http.SendAsync(xs).Result.StatusCode, 403);
                 }
 
+                // With no accounts yet the hosted GIF route is OPEN (nothing to
+                // protect): a ticket-less fetch reaches the route body itself — a
+                // clean 404 here, this event has no footage to animate.
+                AssertEq((int)http.GetAsync($"/media/events/{Uri.EscapeDataString(evId)}/animation.gif").Result.StatusCode, 404);
+
                 // First account = the admin; creating it turns authentication ON.
                 var setup = PostJson(http, "/api/auth/setup",
                     """{"username":"admin","password":"correct horse"}""");
@@ -12195,10 +12244,21 @@ public static class SelfTest
                     using var res = http.Send(req);
                     AssertEq((int)res.StatusCode, 401); // metadata stays session-only
                 }
-                // The hosted event GIF lives OUTSIDE /api: a notification-image client
-                // cannot carry a session. This test event has no footage to animate, so
-                // the clean 404 must come from the route itself — not the gate's 401.
-                AssertEq((int)http.GetAsync($"/media/events/{Uri.EscapeDataString(evId)}/animation.gif").Result.StatusCode, 404);
+                // The hosted event GIF lives OUTSIDE /api — a notification-image
+                // client cannot carry a session — but now that accounts exist it
+                // demands the short-lived signed ticket the webhook's animationUrl
+                // carries as ?t=. A missing or tampered ticket is refused by the
+                // ROUTE itself (403, not the gate's 401); with a valid one the fetch
+                // reaches the route body — clean 404: this event has no footage.
+                AssertEq((int)http.GetAsync($"/media/events/{Uri.EscapeDataString(evId)}/animation.gif").Result.StatusCode, 403);
+                AssertEq((int)http.GetAsync(
+                    $"/media/events/{Uri.EscapeDataString(evId)}/animation.gif?t=dGlja2V0cGF5bG9hZA.c2lnx").Result.StatusCode, 403); // forged
+                var gifTickets = new Web.UserStore(dir); // loads the secret setup just persisted; issuing is stateless
+                AssertEq((int)http.GetAsync(
+                    $"/media/events/{Uri.EscapeDataString(evId)}/animation.gif?t={Uri.EscapeDataString(gifTickets.IssueEventTicket(evId))}").Result.StatusCode, 404);
+                // A ticket minted for ANOTHER event does not open this one's fetch.
+                AssertEq((int)http.GetAsync(
+                    $"/media/events/{Uri.EscapeDataString(evId)}/animation.gif?t={Uri.EscapeDataString(gifTickets.IssueEventTicket("othercam~2026-01-05~101112-sf01"))}").Result.StatusCode, 403);
                 AssertEq((int)http.GetAsync("/api/auth/status").Result.StatusCode, 200);
 
                 // Both token transports authenticate: Bearer header (component fetches)

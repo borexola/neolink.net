@@ -4487,16 +4487,22 @@ public static class WebApi
             // preview, so a phone notification's image field can point at it (the
             // base64 copy in the payload cannot). The FIRST fetch generates it
             // (a few seconds of ffmpeg) and caches it next to the clip; later
-            // fetches read the file. Deliberately OUTSIDE /api: the session gate
-            // owns that prefix, and a notification-image client (a phone rendering
-            // data.image) cannot carry a session — while the same footage already
-            // travels unauthenticated inside the very webhook that links here, as
-            // base64. An event id (camera + timestamp + four random hex digits) is
-            // not secret-grade. If that trade changes, serve it under
-            // /api/events/{id}/animation.gif with an EventMediaAuth check like its
-            // siblings — the route body stays as it is.
+            // fetches read the file.
+            //
+            // OUTSIDE /api on purpose: a notification-image client cannot carry a
+            // session, so the session gate's prefix must not own this route. The
+            // trade, when web accounts exist: the url the webhook advertises carries
+            // a short-lived signed ticket (?t=, UserStore event tickets — bound to
+            // this event's id, valid 24 h) and a fetch without one is refused. The
+            // same footage already ships inside the very webhook as base64, so the
+            // ticket only keeps strangers from browsing event ids they were never
+            // sent; with no accounts the route stays open (nothing to protect),
+            // like every other EventMediaAuth surface.
             app.MapGet("/media/events/{id}/animation.gif", async (string id, HttpContext ctx) =>
             {
+                if (userStore.Enabled
+                    && userStore.ValidateEventTicket(ctx.Request.Query["t"].ToString(), id) == null)
+                    return Results.Json(new { error = "ticket missing or expired" }, statusCode: 403);
                 var (path, error) = await gif.GetAsync(id, ctx.RequestAborted);
                 if (path == null)
                 {

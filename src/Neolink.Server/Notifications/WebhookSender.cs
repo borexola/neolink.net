@@ -53,9 +53,9 @@ internal static class WebhookSender
     internal const string DefaultMultipartTemplate = "{\"content\":\"{title}\\n{message}\\n{link}\"}";
 
     public static async Task SendAsync(NotificationSettings s, string token, Alert alert,
-        string serverName, CancellationToken ct)
+        string serverName, CancellationToken ct, string? ticket = null)
     {
-        using var req = BuildRequest(s, token, alert, serverName);
+        using var req = BuildRequest(s, token, alert, serverName, ticket);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(TimeoutFor(alert));
         using var res = await (s.WebhookInsecureTls ? HttpInsecure : Http)
@@ -72,7 +72,7 @@ internal static class WebhookSender
     }
 
     internal static HttpRequestMessage BuildRequest(NotificationSettings s, string token,
-        Alert alert, string serverName)
+        Alert alert, string serverName, string? ticket = null)
     {
         token = token.Trim();
         if (token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
@@ -102,7 +102,7 @@ internal static class WebhookSender
                 Encoding.UTF8),
             "snapshot" => ImageContent(first!),
             "multipart" => MultipartContent(s, alert, serverName),
-            _ => JsonPayload(s, alert, serverName),
+            _ => JsonPayload(s, alert, serverName, ticket),
         };
 
         bool hasAuthLine = false, hasClickLine = false;
@@ -151,7 +151,9 @@ internal static class WebhookSender
     /// "image:" can point at it where a base64 body cannot be (phones) — or ""
     /// when the server has no PublicUrl configured or the alert is not an event.
     /// Lives outside /api on purpose: image clients carry no session (see the
-    /// route). The endpoint generates the GIF on first fetch; see EventGif.</summary>
+    /// route). The endpoint generates the GIF on first fetch; see EventGif.
+    /// JsonPayload appends the server's short-lived ticket as ?t= when one was
+    /// minted for this event (servers with web accounts).</summary>
     internal static string AnimationUrl(NotificationSettings s, Alert alert)
     {
         var baseUrl = s.PublicUrl.Trim().TrimEnd('/');
@@ -170,7 +172,8 @@ internal static class WebhookSender
         return content;
     }
 
-    private static HttpContent JsonPayload(NotificationSettings s, Alert alert, string serverName)
+    private static HttpContent JsonPayload(NotificationSettings s, Alert alert, string serverName,
+        string? ticket)
     {
         var e = alert.Event;
         var payload = new
@@ -182,8 +185,13 @@ internal static class WebhookSender
             detail = alert.Brief != null ? alert.Body : null,
             link = Link(s, alert) is { Length: > 0 } l ? l : null,
             // The hosted moving preview (a notification "image:" target); the
-            // base64 animation above stays for consumers that embed it.
-            animationUrl = AnimationUrl(s, alert) is { Length: > 0 } u ? u : null,
+            // base64 animation above stays for consumers that embed it. On a server
+            // with web accounts its /media route demands a short-lived signed ticket,
+            // so the url carries it as ?t= — one credential an image fetch can hold
+            // (see the WebApi route and UserStore.IssueEventTicket).
+            animationUrl = AnimationUrl(s, alert) is { Length: > 0 } u
+                ? (ticket is { Length: > 0 } t ? $"{u}?t={t}" : u)
+                : null,
             camera = e?.Camera,
             labels = e?.Labels,
             time = (e?.StartUtc ?? DateTime.UtcNow).ToLocalTime()

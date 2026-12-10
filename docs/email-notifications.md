@@ -66,8 +66,11 @@ notification's image field wants an address it can fetch on its own. When the
 the JSON payload also carries an **`animationUrl`**:
 
 ```
-https://your-server/media/events/<event id>/animation.gif
+https://your-server/media/events/<event id>/animation.gif?t=<ticket>
 ```
+
+(The `?t=...` part is minted by the server per event when web accounts are
+enabled — you never type it yourself; with no accounts the url has no ticket.)
 
 Point the notification's image at that address and it shows the event moving.
 The GIF is generated on first view (a few seconds of ffmpeg, from the same
@@ -85,12 +88,17 @@ ffmpeg missing, …) answers 404 with the reason AND leaves a line in the server
 log: `event GIF fetch found nothing: …` — the one place to look when a
 notification arrives without its picture.
 
-The endpoint is **unauthenticated** in this version — it lives outside the
-`/api` prefix the session gate owns, because a phone fetching a notification
-image holds no Neolink session and cannot carry one. An event id (camera name,
-date, time and four random hex digits) is not secret-grade either: the same
-footage already travels inside the very notification that carries the link, as
-base64. If your reverse proxy enforces its own sign-in on every path, this URL
-needs a public exception there too. If you would rather gate the endpoint like
-the clip and preview routes, `WebApi.cs` says exactly what to change: one path
-and one check.
+The endpoint lives outside the `/api` prefix the session gate owns — a phone
+fetching a notification image holds no Neolink session and cannot carry one.
+Instead of an open door, its address is signed: **when web accounts are
+enabled**, the `animationUrl` in the payload carries a short-lived ticket as
+`?t=...`, minted when the notification goes out (bound to that event's id,
+valid for 24 hours). A fetch without a valid ticket — or with one minted for
+another event — is refused; with no accounts configured there is nothing to
+protect and the route stays open. An event id (camera name, date, time and
+four random hex digits) is not secret-grade either: the same footage already
+travels inside the very notification that carries the link, as base64 — the
+ticket only keeps strangers from browsing event ids they were never sent. If
+your reverse proxy enforces its own sign-in on every path, this URL needs a
+public exception there too: the ticket authenticates to Neolink, not to your
+proxy.

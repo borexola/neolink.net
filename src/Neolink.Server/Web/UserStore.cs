@@ -45,6 +45,8 @@ public sealed class UserStore
     private const int Iterations = 210_000;
     private const int MaxSettingsBytes = 256 * 1024;
     private static readonly TimeSpan TokenLifetime = TimeSpan.FromDays(30);
+    /// <summary>How long a minted event ticket (the ?t= credential of a webhook's animationUrl) stays valid.</summary>
+    private static readonly TimeSpan EventTicketLifetime = TimeSpan.FromHours(24);
 
     private readonly string _file;
     private readonly object _gate = new();
@@ -480,6 +482,52 @@ public sealed class UserStore
             var user = Find(parts[0]);
             return user != null && SessionTag(user) == parts[2] ? user : null;
         }
+    }
+
+    // ------------------------------------------------- event media tickets (short-lived, one event)
+
+    /// <summary>
+    /// A signed ticket authorizing an anonymous fetch of ONE event's media — the
+    /// credential a webhook's animationUrl carries as ?t=, because a phone rendering
+    /// a notification image holds no session and cannot answer a Basic challenge.
+    /// Same envelope as the session tokens (base64url(payload).base64url(HMAC-
+    /// SHA256(secret, payload))), but bound to an event id instead of a user: it
+    /// opens only that event's route, grants nothing else, and dies with its expiry
+    /// or a secret change. The id sits LAST in the payload because a camera name may
+    /// itself contain '|'. Issuing is stateless — no file access, no user lookup.
+    /// </summary>
+    public string IssueEventTicket(string eventId)
+    {
+        long expiry = DateTimeOffset.UtcNow.Add(EventTicketLifetime).ToUnixTimeSeconds();
+        var payloadBytes = Encoding.UTF8.GetBytes($"event|{expiry}|{eventId}");
+        return $"{Base64Url(payloadBytes)}.{Base64Url(HMACSHA256.HashData(_secret, payloadBytes))}";
+    }
+
+    /// <summary>Returns the ticket's event id when the signature, expiry and event binding all check out; null otherwise. Stateless: safe to run on every fetch.</summary>
+    public string? ValidateEventTicket(string token, string eventId)
+    {
+        var dot = token.IndexOf('.');
+        if (dot <= 0) return null;
+        byte[] payloadBytes, signature;
+        try
+        {
+            payloadBytes = FromBase64Url(token[..dot]);
+            signature = FromBase64Url(token[(dot + 1)..]);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+        if (!CryptographicOperations.FixedTimeEquals(HMACSHA256.HashData(_secret, payloadBytes), signature))
+            return null;
+
+        var parts = Encoding.UTF8.GetString(payloadBytes).Split('|');
+        if (parts.Length < 3 || parts[0] != "event" || !long.TryParse(parts[1], out var expiry))
+            return null;
+        if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expiry)
+            return null;
+        var id = string.Join("|", parts.Skip(2));
+        return id == eventId ? id : null;
     }
 
     /// <summary>Short fingerprint of the password hash and pinned identity: changing either kills old tokens.</summary>
