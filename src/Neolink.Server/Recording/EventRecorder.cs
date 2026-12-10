@@ -153,6 +153,15 @@ public sealed class EventRecorder
     /// Must not block: heavy work belongs on the handler's own task.</summary>
     public Action<EventRecord>? OnEventClosed { get; set; }
 
+    /// <summary>Fires when an already-running, non-tentative event picks up at
+    /// least one label it did not have (a motion event the camera reclassifies
+    /// as loitering mid-flight): the notification filter re-checks the event
+    /// here, so such upgrades are what fire the notification. The tentative
+    /// wake→detection promotion does NOT use this hook — that moment is the
+    /// event's own start, and <see cref="EventStarted"/> fires there. Must not
+    /// block: the recorder calls it on its own pump.</summary>
+    public Action<EventRecord>? OnEventEscalated { get; set; }
+
     public sealed record OnDemandSession(DateTime StartedUtc, DateTime EndsUtc)
     {
         public double RemainingSeconds => Math.Max(0, (EndsUtc - DateTime.UtcNow).TotalSeconds);
@@ -797,6 +806,8 @@ public sealed class EventRecorder
                 else if (fresh.Count > 0)
                 {
                     Log.Info($"{_camera}: event escalated (+{string.Join("+", fresh)})");
+                    try { OnEventEscalated?.Invoke(rec); }
+                    catch (Exception ex) { Log.Warn($"{_camera}: event-escalated hook failed: {Log.Flatten(ex)}"); }
                 }
             }
             else if (active)

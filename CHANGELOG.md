@@ -6,15 +6,20 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ## Unreleased
 
-A hosted moving preview for phone notifications: with a public URL set, JSON webhooks point the notification's image at a GIF the server generates and serves on demand.
+A detection-type filter for event notifications — an event notifies at most once, at the first moment its labels match — and a hosted GIF endpoint that JSON webhooks point phone notifications at.
 
-### Added
+
+- **Notify only on the detection types you choose, per camera.** Under ⚙ → Notifications, *Notify on these detection types* is now a row per camera, like the browser alert rows: every type notifies by default, so you switch types **off** for one camera without touching the others, **All** flips the whole row, and an **offline** mini-chip arms or mutes that camera's offline / back-online alerts. An event notifies at most once, at the first moment one of its labels is on for its camera — so an event that starts as motion and is reclassified loitering mid-flight notifies the moment the classification lands, even with motion off there. Recording and the events page are untouched, and AI descriptions follow the same rows (filtered-out events cost no model tokens). An existing flat list from an early build migrates to per-camera rows at startup.
 
 - **A hosted moving preview for phone notifications.** With a public URL set, the JSON webhook payload gains an `animationUrl` pointing at `GET /media/events/{id}/animation.gif`: generated on first fetch from the same sources as the embedded animated preview, cached next to the clip (and rebuilt once when the event ends, so it covers the whole thing); the render starts in parallel with the notification send, so a phone's image fetch lands on work already running or done instead of waiting out a cold build. The endpoint sits outside the session-gated `/api` prefix because a notification image cannot carry a session — and once web accounts exist it answers only for urls carrying a short-lived signed ticket (`?t=...`, bound to that event, 24 h) minted when the notification goes out; with no accounts configured the route stays open. The url follows its own *Hosted animation url* switch under ⚙ → Notifications, independent of the payload-embedded GIF.
 
 ### Changed
 
 - **The event's animated preview now has two independent switches.** *Animated preview in the payload (GIF)* embeds the base64 GIF in the webhook body as before; the new *Hosted animation url* switch adds the `animationUrl` for targets that use it as the notification image. The hosted url previously went out whenever a public URL was set, even with the toggle off — now it follows its own switch, and an install that had the pre-split toggle on lands with both on.
+
+### Changed
+
+- **An event notifies at most once, even with no filter set.** A long event that previously re-notified on close after the cooldown had elapsed now gets its one notification at its first moment instead.
 
 ## 1.2.7
 

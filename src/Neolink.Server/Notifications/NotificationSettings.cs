@@ -81,6 +81,39 @@ public sealed class NotificationSettings
     /// a file mid-write can damage it.</summary>
     public string EventSnapshotMode { get; set; } = "clip";
 
+    /// <summary>Per-camera notification filter rows (Settings → Notifications →
+    /// "Notify on these detection types"), the server-side twin of the browser's
+    /// per-camera alert chips. Every detection type notifies by default; a row
+    /// only ever MUTES — the types switched off for that camera, and optionally
+    /// its offline / back-online alerts. A camera with no entry here behaves
+    /// exactly as before: it notifies on everything.</summary>
+    public Dictionary<string, NotifyCameraPrefs> NotifyCameras { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    // LEGACY (pre per-camera rows): the old GLOBAL notification label filter.
+    // Still read so an existing notifications.json parses; migrated to
+    // NotifyCameras at startup (Program.cs) and ignored from then on.
+    public List<string> EventNotifyLabels { get; set; } = new();
+
+    /// <summary>Does this event's label set pass THAT CAMERA'S notification filter?
+    /// Every type notifies by default, so a muted list only filters an event out
+    /// when ALL of its labels are muted: a "person + vehicle" event still notifies
+    /// while only vehicle is off for that camera.</summary>
+    public bool MatchesNotifyLabels(string camera, IReadOnlyList<string> labels)
+    {
+        if (labels is null || labels.Count == 0) return true;
+        if (!NotifyCameras.TryGetValue(camera, out var p) || p.Muted.Count == 0) return true;
+        foreach (var label in labels)
+            if (!p.Muted.Contains(label, StringComparer.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>Are this camera's offline / back-online alerts armed (the master
+    /// switch and the per-camera threshold aside)? Unconfigured cameras alert as
+    /// before.</summary>
+    public bool NotifyOfflineFor(string camera) =>
+        !NotifyCameras.TryGetValue(camera, out var p) || !p.OfflineMuted;
+
     // Webhook channel: one HTTP endpoint, shaped by a preset in the UI or the
     // raw knobs below. Independent of the email master switch.
     public bool WebhookEnabled { get; set; }
@@ -130,6 +163,13 @@ public sealed class NotificationSettings
     /// <summary>The From address actually used (username when From is blank).</summary>
     public string EffectiveFrom => string.IsNullOrWhiteSpace(From) ? Username : From;
 
+    /// <summary>Deep copy of the per-camera rows: the entries are mutable, and a
+    /// snapshot must never alias the stored state.</summary>
+    private static Dictionary<string, NotifyCameraPrefs> CloneNotifyCameras(Dictionary<string, NotifyCameraPrefs> src) =>
+        src.ToDictionary(kv => kv.Key,
+            kv => new NotifyCameraPrefs { Muted = new(kv.Value.Muted), OfflineMuted = kv.Value.OfflineMuted },
+            StringComparer.OrdinalIgnoreCase);
+
     public NotificationSettings Clone() => new()
     {
         Enabled = Enabled,
@@ -154,6 +194,8 @@ public sealed class NotificationSettings
         EventCooldownMinutes = EventCooldownMinutes,
         EventEmailDelaySeconds = EventEmailDelaySeconds,
         EventSnapshotMode = EventSnapshotMode,
+        NotifyCameras = CloneNotifyCameras(NotifyCameras),
+        EventNotifyLabels = new(EventNotifyLabels),
         WebhookEnabled = WebhookEnabled,
         WebhookUrl = WebhookUrl,
         WebhookInsecureTls = WebhookInsecureTls,
@@ -168,6 +210,20 @@ public sealed class NotificationSettings
         WebhookEventAnimationUrl = WebhookEventAnimationUrl,
         PublicUrl = PublicUrl,
     };
+}
+
+/// <summary>One camera's row in the per-camera notification filter (see
+/// <see cref="NotificationSettings.NotifyCameras"/>).</summary>
+public sealed class NotifyCameraPrefs
+{
+    /// <summary>The detection types muted for this camera (case-insensitive).
+    /// An event notifies while ANY of its labels is not on this list; an empty
+    /// list mutes nothing.</summary>
+    public List<string> Muted { get; set; } = new();
+
+    /// <summary>Mute this camera's offline / back-online alerts too (the master
+    /// switch and per-camera threshold still apply).</summary>
+    public bool OfflineMuted { get; set; }
 }
 
 /// <summary>

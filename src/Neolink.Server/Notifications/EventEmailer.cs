@@ -20,7 +20,10 @@ namespace Neolink.Notifications;
 /// thumbnail goes instead. Composition runs detached and the send rides the
 /// Notifier's bounded queue, nothing here may back up into the recorder.
 /// Flood control is per camera (<see cref="NotificationSettings.EventCooldownMinutes"/>);
-/// skipped events are still recorded.
+/// skipped events are still recorded. With the per-camera notification filter
+/// (<see cref="NotificationSettings.NotifyCameras"/>) in play, an event notifies
+/// at most once — at the first of (start, label escalation, close) whose labels
+/// qualify for that camera, and only that moment spends the cooldown.
 /// </summary>
 public sealed class EventEmailer
 {
@@ -72,9 +75,13 @@ public sealed class EventEmailer
     }
 
     /// <summary>The recorder's event-started hook (fires at the detection; a
-    /// self-wake only on promotion). Schedules the email for the configured
-    /// delay; with a delay of 0 the close hook sends instead. Must not block:
-    /// the recorder calls this on its own pump.</summary>
+    /// self-wake only on promotion). When the notification label filter admits
+    /// the event's labels, schedules the email for the configured delay (or
+    /// leaves it to the close hook at delay 0). A start-time MISS is not final:
+    /// as the camera reclassifies the event mid-flight the escalation hook
+    /// re-checks, and close gets the last word — until the first match nothing
+    /// spends the camera's cooldown. Must not block: the recorder calls this on
+    /// its own pump.</summary>
     public void OnEventStarted(EventRecord rec)
     {
         try
@@ -85,6 +92,7 @@ public sealed class EventEmailer
             var s = _store.Snapshot();
             StartTap(rec, s); // no-op unless memory capture is on and a channel is armed
             int delay = Math.Clamp(s.EventEmailDelaySeconds, 0, 300);
+            if (!s.MatchesNotifyLabels(rec.Camera, rec.Labels)) return; // escalation/close re-check as labels grow
             if (delay <= 0) return;
             lock (_gate) _deferred.Add(rec.Id);
             if (!Claim(rec, s, out var stamp, out var prev, out var channels)) { StopTap(rec.Id); return; }
@@ -101,22 +109,67 @@ public sealed class EventEmailer
         }
     }
 
+    /// <summary>The recorder's event-escalated hook: labels were added to a
+    /// running event. An event the notification filter rejected at its start
+    /// re-checks here, and the first match sends — the motion→loitering case is
+    /// notified the moment the upgrade lands. The claim (and thus the cooldown)
+    /// is taken only now, so events that never match cost nothing. Must not
+    /// block or throw into the recorder's pump.</summary>
+    public void OnEventEscalated(EventRecord rec)
+    {
+        try
+        {
+            DateTime? trigger;
+            lock (_gate)
+            {
+                // Unknown to the start hook (or already closed): no send path.
+                if (!_trigger.TryGetValue(rec.Id, out var t)) return;
+                // A send this event already owns (start schedule or an earlier
+                // escalation): at most one notification per event.
+                if (_claimed.Contains(rec.Id)) return;
+                trigger = t;
+            }
+
+            var s = _store.Snapshot();
+            if (!s.MatchesNotifyLabels(rec.Camera, rec.Labels)) return;
+            if (!Claim(rec, s, out var stamp, out var prev, out var channels)) { StopTap(rec.Id); return; }
+
+            _ = Task.Run(() => GuardedComposeAsync(rec, s, trigger, stamp, prev, channels));
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"{rec.Camera}: event email skipped after an unexpected error: {Log.Flatten(ex)}");
+        }
+    }
+
     /// <summary>The recorder's event-closed hook: sends when the start hook
     /// deferred to it (delay 0 at the start), otherwise only clears the claim.
-    /// Must not block or throw into the recorder's pump.</summary>
+    /// With a label filter in play this is also the final re-check: labels are
+    /// settled now, and an event that never matched gets no send and gives back
+    /// its snapshot memory. Must not block or throw into the recorder's pump.</summary>
     public void OnEventClosed(EventRecord rec)
     {
         try
         {
             DateTime? trigger = null;
+            bool sendInFlight = false;
             lock (_gate)
             {
                 if (_trigger.Remove(rec.Id, out var t)) trigger = t;
                 bool startOwned = _deferred.Remove(rec.Id);
+                // True when an escalation send claimed the event and its compose
+                // may still be sampling: that send keeps the tap and the cooldown.
+                sendInFlight = _claimed.Contains(rec.Id);
                 _claimed.Remove(rec.Id);
                 if (startOwned) return;
             }
             var s = _store.Snapshot();
+            if (!s.MatchesNotifyLabels(rec.Camera, rec.Labels))
+            {
+                if (!sendInFlight) StopTap(rec.Id);
+                return;
+            }
+            if (sendInFlight) return;
             if (!Claim(rec, s, out var stamp, out var prev, out var channels)) { StopTap(rec.Id); return; }
 
             _ = Task.Run(() => GuardedComposeAsync(rec, s, trigger, stamp, prev, channels));
@@ -148,9 +201,12 @@ public sealed class EventEmailer
         return channels;
     }
 
-    /// <summary>Config on, camera opted in, cooldown clear. The cooldown window
-    /// is claimed up front so a burst cannot double-send; a failed hand-off to
-    /// the queue gives it back (see <see cref="GuardedComposeAsync"/>).</summary>
+    /// <summary>Config on, camera opted in, cooldown clear, and no send for this
+    /// event already claimed. The start, escalation and close hooks all race to
+    /// claim; the per-event guard is what keeps at most one notification per
+    /// event when the cooldown is 0 (a fresh claim would not block a second).
+    /// The cooldown window is claimed up front so a burst cannot double-send; a
+    /// failed hand-off to the queue gives it back (see <see cref="GuardedComposeAsync"/>).</summary>
     internal bool Claim(EventRecord rec, NotificationSettings s,
         out DateTime stamp, out DateTime? prev, out AlertChannels channels)
     {
@@ -161,6 +217,12 @@ public sealed class EventEmailer
 
         lock (_gate)
         {
+            // The per-event single-send guard governs normal operation only. While
+            // emergency mode is forcing this camera's channels the legacy contract
+            // wins: every detection sends (start, escalation and close alike), so
+            // an armed claim neither consults nor records the set. A camera the
+            // user EXCLUDED from the emergency (forced == false) keeps the guard.
+            if (!forced && _claimed.Contains(rec.Id)) return false;
             if (_lastSent.TryGetValue(rec.Camera, out var last))
             {
                 // Emergency mode means every detection sends: the cooldown that
@@ -176,7 +238,7 @@ public sealed class EventEmailer
             }
             stamp = DateTime.UtcNow;
             _lastSent[rec.Camera] = stamp;
-            _claimed.Add(rec.Id);
+            if (!forced) _claimed.Add(rec.Id);
             return true;
         }
     }

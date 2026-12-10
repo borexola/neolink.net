@@ -429,17 +429,22 @@ public sealed class AiDescriber
     private readonly EventStore _events;
     private readonly Func<string, bool> _cameraOptIn;
     private readonly Func<string, string?>? _cameraContext;
+    // Optional label gate (the notification filter): an event it rejects is never
+    // described — the LLM spend follows what the user actually gets notified about.
+    private readonly Func<EventRecord, bool>? _shouldDescribe;
     // Events queued or in flight, so the UI can say "describing…" instead of
     // showing nothing while the model works. Ids only: jobs hold the frames.
     private readonly ConcurrentDictionary<string, byte> _pending = new();
 
     public AiDescriber(AiStore store, EventStore events, Func<string, bool> cameraOptIn,
-        Func<string, string?>? cameraContext = null)
+        Func<string, string?>? cameraContext = null,
+        Func<EventRecord, bool>? shouldDescribe = null)
     {
         _store = store;
         _events = events;
         _cameraOptIn = cameraOptIn;
         _cameraContext = cameraContext;
+        _shouldDescribe = shouldDescribe;
     }
 
     /// <summary>Both gates in one place: the global switch AND this camera's opt-in.
@@ -472,11 +477,20 @@ public sealed class AiDescriber
     }
 
     /// <summary>Event closed and saved: stop sampling and queue the description
-    /// job. Never blocks: a full queue drops the job with a log line.</summary>
+    /// job. Never blocks: a full queue drops the job with a log line. When the
+    /// label gate is wired and rejects the event's final labels, the job is not
+    /// even queued: no notification means no model spend.</summary>
     public void Submit(AiCapture capture, EventRecord rec)
     {
         capture.Stop();
         if (capture.Discarded) return;
+        if (_shouldDescribe is { } gate && !gate(rec))
+        {
+            Log.Info($"{capture.Camera}: AI describe skipped: the event's labels do not " +
+                     "match the notification filter");
+            capture.DisposeWhenDone();
+            return;
+        }
         _pending[rec.Id] = 1;
         if (!_jobs.Writer.TryWrite(new Job(capture, rec)))
         {

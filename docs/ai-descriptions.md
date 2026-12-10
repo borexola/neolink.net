@@ -74,7 +74,12 @@ check and give the server your CA:
    anything the frames don't show. Oversized frames are downscaled through
    ffmpeg; very large sets split into ordered parts. Jobs run one at a time
    on a bounded background queue: the event pipeline never waits, and if
-   the model can't keep up, extra events are skipped with a log line.
+   the model can't keep up, extra events are skipped with a log line. Which
+   events get described follows the **notification label filter** (Settings →
+   Notifications, *Notify on these detection types*, per camera): an event
+   that no row allows is not even queued for the model — the spend tracks
+   what you actually get notified about. A camera with every type on
+   qualifies all of its events.
 4. **The answer lands everywhere**: event metadata (`/api/events`), the web
    UI (banner in the players, colored dots on rows and strip cards), Home
    Assistant (per-camera **Last AI description** and **AI threat level**

@@ -9486,6 +9486,14 @@ public static class SelfTest
                             ? Notifications.SmtpSecurity.Ssl : Notifications.SmtpSecurity.None,
                     List<string> => new List<string> { "zz" },
                     Dictionary<string, int> => new Dictionary<string, int> { ["zz"] = 1 },
+                    Dictionary<string, Notifications.NotifyCameraPrefs> => new Dictionary<string, Notifications.NotifyCameraPrefs>
+                    {
+                        ["zz"] = new Notifications.NotifyCameraPrefs
+                        {
+                            Muted = new List<string> { "motion" },
+                            OfflineMuted = true,
+                        },
+                    },
                     var other => throw new InvalidOperationException(
                         $"extend this sweep for {p.Name} ({other?.GetType().Name ?? "null"})"),
                 };
@@ -9502,6 +9510,13 @@ public static class SelfTest
                     Dictionary<string, int> da => b is Dictionary<string, int> db
                         && da.Count == db.Count && da.All(kv => db.TryGetValue(kv.Key, out var x) && x == kv.Value)
                         && !ReferenceEquals(da, db),
+                    Dictionary<string, Notifications.NotifyCameraPrefs> dnp =>
+                        b is Dictionary<string, Notifications.NotifyCameraPrefs> dnp2
+                        && dnp.Count == dnp2.Count
+                        && dnp.All(kv => dnp2.TryGetValue(kv.Key, out var np)
+                            && np.OfflineMuted == kv.Value.OfflineMuted
+                            && kv.Value.Muted.SequenceEqual(np.Muted))
+                        && !ReferenceEquals(dnp, dnp2),
                     _ => Equals(a, b),
                 };
                 Assert(same, $"Clone must carry {p.Name} (deep for collections)");
@@ -9634,6 +9649,198 @@ public static class SelfTest
                 "still too large after the smaller pass: no moving image");
             Assert(Notifications.EventAnimation.FitAsync((f, w) => Task.FromResult(new byte[10]), 1000).GetAwaiter().GetResult() == null,
                 "ffmpeg output that is not a GIF is not sent");
+        });
+
+        Test("notification label filter: per-camera mute rows, default allow, case-insensitive", () =>
+        {
+            var open = new Notifications.NotificationSettings();
+            Assert(open.MatchesNotifyLabels("Cam", new List<string> { "motion" }),
+                "an unconfigured camera notifies on everything (the default)");
+            Assert(open.MatchesNotifyLabels("Cam", Array.Empty<string>()),
+                "an event with no labels passes (there is nothing to veto)");
+
+            var s = new Notifications.NotificationSettings();
+            s.NotifyCameras["cam"] = new Notifications.NotifyCameraPrefs { Muted = new() { "MOTION" } };
+            Assert(!s.MatchesNotifyLabels("Cam", new List<string> { "motion" }), "every label muted: no notification");
+            Assert(s.MatchesNotifyLabels("Cam", new List<string> { "vehicle" }), "an unmuted type still notifies");
+            Assert(s.MatchesNotifyLabels("Cam", new List<string> { "motion", "loitering" }),
+                "any single unmuted label passes, among others (only a fully-muted event is filtered)");
+            Assert(s.MatchesNotifyLabels("Other", new List<string> { "motion" }),
+                "the row is per camera: other cameras are untouched");
+
+            Assert(open.NotifyOfflineFor("Cam") && s.NotifyOfflineFor("Other"), "offline alerts are armed by default");
+            s.NotifyCameras["cam"].OfflineMuted = true;
+            Assert(!s.NotifyOfflineFor("CAM") && s.NotifyOfflineFor("other"),
+                "a muted offline row is per camera too (the key compares case-insensitively)");
+        });
+
+        Test("notification label filter: an event notifies once, at the first moment its labels match", () =>
+        {
+            // The full pipeline (json webhook to a loopback sink), no moving image:
+            // what is under test is WHICH moments send, not what the body carries.
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            using var stop = new CancellationTokenSource();
+            try
+            {
+                server.Start();
+                int port = ((System.Net.IPEndPoint)server.LocalEndpoint).Port;
+                var received = new System.Collections.Concurrent.BlockingCollection<(string Head, byte[] Body)>();
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (true)
+                        {
+                            using var client = await server.AcceptTcpClientAsync(stop.Token);
+                            var stream = client.GetStream();
+                            var all = new List<byte>();
+                            var chunk = new byte[65536];
+                            int headEnd = -1, length = 0;
+                            while (headEnd < 0 || all.Count < headEnd + 4 + length)
+                            {
+                                int n = await stream.ReadAsync(chunk, stop.Token);
+                                if (n <= 0) break;
+                                all.AddRange(chunk.AsSpan(0, n).ToArray());
+                                if (headEnd >= 0) continue;
+                                headEnd = Encoding.ASCII.GetString(all.ToArray()).IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                if (headEnd < 0) continue;
+                                var m = System.Text.RegularExpressions.Regex.Match(Encoding.ASCII.GetString(all.ToArray(), 0, headEnd),
+                                    @"Content-Length:\s*(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                                length = m.Success ? int.Parse(m.Groups[1].Value) : 0;
+                            }
+                            await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), stop.Token);
+                            var bytes = all.ToArray();
+                            received.Add((Encoding.ASCII.GetString(bytes, 0, Math.Max(0, headEnd)), bytes[Math.Min(bytes.Length, headEnd + 4)..]));
+                        }
+                    }
+                    catch { /* stopped */ }
+                });
+
+                var store = new Notifications.NotificationStore(dir, new Notifications.SecretProtector(dir));
+                // The per-camera rows: for BOTH cameras mute every canonical type but
+                // loitering — the same shape the old global ["loitering"] filter had,
+                // so (a) motion-only stays silent and (b)/(c) still notify.
+                static Notifications.NotifyCameraPrefs MuteAllBut(params string[] kept) => new()
+                {
+                    Muted = Recording.CameraRecordingSettings.KnownLabels
+                        .Where(l => !kept.Contains(l, StringComparer.OrdinalIgnoreCase)).ToList(),
+                };
+                var baseNotif = new Notifications.NotificationSettings
+                {
+                    WebhookEnabled = true,
+                    WebhookUrl = $"http://127.0.0.1:{port}/hook",
+                    WebhookBodyMode = "json",
+                    PublicUrl = "https://neolink.example.com",
+                    WebhookEventAnimationUrl = true,
+                    EventEmailDelaySeconds = 3,
+                    EventCooldownMinutes = 10,
+                };
+                baseNotif.NotifyCameras["Cam"] = MuteAllBut("loitering");
+                baseNotif.NotifyCameras["Cam2"] = MuteAllBut("loitering");
+                store.Save(baseNotif, null);
+                var notifier = new Notifications.Notifier(store, "selftest");
+                // The send should prewarm each delivered event's hosted GIF (the phone's
+                // image fetch must not wait on a cold build). Record the calls; the
+                // positive cases below poll for their id, the negative asserts absence.
+                var prewarmed = new System.Collections.Concurrent.ConcurrentBag<string>();
+                notifier.PrewarmAnimation = id =>
+                {
+                    prewarmed.Add(id);
+                    return Task.CompletedTask;
+                };
+                void AwaitingPrewarm(string id, string what)
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (!prewarmed.Contains(id) && sw.Elapsed < TimeSpan.FromSeconds(5))
+                        Thread.Sleep(20);
+                    Assert(prewarmed.Contains(id), what);
+                }
+                _ = Task.Run(() => notifier.RunAsync(stop.Token));
+                var recSettings = new Recording.RecordingSettings(dir);
+                recSettings.Update("Cam", events: null, continuous: null, eventTypes: null, setEventTypes: false, webhookEvents: true);
+                var events = new Recording.EventStore(Path.Combine(dir, "rec"));
+                var emailer = new Notifications.EventEmailer(store, notifier, recSettings, events);
+
+                static List<string> LabelsOf(byte[] body) =>
+                    System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("labels")
+                        .EnumerateArray().Select(p => p.GetString()!).ToList();
+
+                // (a) A bare motion event: no match at start, none ever. Nothing is sent —
+                //     and it must not spend the camera's cooldown either.
+                var a = events.Create("Cam", DateTime.UtcNow.AddSeconds(-8), new[] { "motion" });
+                var aStartedAt = DateTime.UtcNow;
+                emailer.OnEventStarted(a);
+                a.EndUtc = DateTime.UtcNow; a.Ongoing = false; events.Save(a);
+                emailer.OnEventClosed(a);
+                // Wait well past the 3 s start delay: a broken filter would have sent by now.
+                var deadlineA = aStartedAt.AddSeconds(4);
+                while (DateTime.UtcNow < deadlineA)
+                    Assert(!received.TryTake(out _, TimeSpan.FromMilliseconds(100)),
+                        "an event whose labels never match the filter notifies nothing, even past the start delay");
+                Assert(!prewarmed.Contains(a.Id), "an event that never notifies never prewarms its GIF either");
+
+                // (b) The cooldown survived (a): a matching event still sends. It matches at
+                //     start, so the delayed-start path owns it (regression: the filter must
+                //     not have broken the delay).
+                var b = events.Create("Cam", DateTime.UtcNow.AddSeconds(-8), new[] { "loitering" });
+                emailer.OnEventStarted(b);
+                b.EndUtc = DateTime.UtcNow; b.Ongoing = false; events.Save(b);
+                emailer.OnEventClosed(b);
+                Assert(received.TryTake(out var bHook, TimeSpan.FromSeconds(60)),
+                    "a matching event sends (the non-matching one spent no cooldown)");
+                Assert(LabelsOf(bHook.Body).Contains("loitering"), "its payload carries the labels as they stood");
+                AwaitingPrewarm(b.Id, "a delivered event webhook prewarms its hosted GIF before the phone's fetch arrives");
+
+                // (c) The upgrade case this filter exists for: starts as motion, and the
+                //     camera reclassifies it mid-flight. THAT escalation is what sends —
+                //     a second camera, so (b)'s cooldown cannot muddy the assertion.
+                recSettings.Update("Cam2", events: null, continuous: null, eventTypes: null,
+                    setEventTypes: false, webhookEvents: true);
+                var c = events.Create("Cam2", DateTime.UtcNow.AddSeconds(-1), new[] { "motion" });
+                var cStartedAt = DateTime.UtcNow;
+                emailer.OnEventStarted(c);
+                // The reclassification lands quickly — before the 3 s start delay fires.
+                c.Labels = c.Labels.Concat(new[] { "loitering" }).ToList(); // what the recorder does
+                events.Save(c);
+                emailer.OnEventEscalated(c);
+                Assert(received.TryTake(out var cHook, TimeSpan.FromSeconds(60)),
+                    "the escalation to a matching label is what sends");
+                var cLabels = LabelsOf(cHook.Body);
+                Assert(cLabels.Contains("motion") && cLabels.Contains("loitering"),
+                    "the payload carries the event's labels at send time (old and new)");
+                var cRoot = System.Text.Json.JsonDocument.Parse(cHook.Body).RootElement;
+                Assert(cRoot.GetProperty("ongoing").GetBoolean(),
+                    "the escalated notification says the event is still running");
+                AssertEq(cRoot.GetProperty("animationUrl").GetString(),
+                    $"https://neolink.example.com/media/events/{c.Id}/animation.gif");
+                AwaitingPrewarm(c.Id, "the escalation webhook prewarms its GIF too (its payload advertises the url)");
+
+                // Now past the 3 s start delay as well: the escalation claimed the
+                // matching label, so the disarmed delayed-start must stay quiet —
+                // one notification per event, even at zero separation.
+                var deadline = cStartedAt.AddSeconds(4.5);
+                while (DateTime.UtcNow < deadline)
+                    Assert(!received.TryTake(out _, TimeSpan.FromMilliseconds(100)),
+                        "one notification per event: the delayed start stays quiet after an escalation claimed it");
+
+                // (d) At most one notification per event: a later escalation and the close of
+                //     the already-sent event send nothing more.
+                c.Labels = c.Labels.Concat(new[] { "intrusion" }).ToList();
+                events.Save(c);
+                emailer.OnEventEscalated(c);
+                c.EndUtc = DateTime.UtcNow; c.Ongoing = false; events.Save(c);
+                emailer.OnEventClosed(c);
+                Assert(!received.TryTake(out _, TimeSpan.FromMilliseconds(900)),
+                    "an already-notified event cannot notify again on later labels or its close");
+            }
+            finally
+            {
+                stop.Cancel();
+                try { server.Stop(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
         });
 
         Test("webhook: the hosted GIF url rides the json payload beside the link", () =>
@@ -9810,7 +10017,45 @@ public static class SelfTest
             }
         });
 
+        Test("AI describe: an event outside the notification filter never reaches the model", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var aiStore = new Neolink.Ai.AiStore(dir, new Notifications.SecretProtector(dir));
+                var events = new Recording.EventStore(Path.Combine(dir, "rec"));
+                var control = new StubCameraControl("Cam");
+                using var ct = new CancellationTokenSource();
 
+                // No gate wired (null): everything that captures still queues, as before.
+                var open = new Neolink.Ai.AiDescriber(aiStore, events, _ => true);
+                var captureA = new Neolink.Ai.AiCapture("Cam", control, 4, TimeSpan.FromSeconds(2), ct.Token);
+                captureA.Stop();
+                var recA = events.Create("Cam", DateTime.UtcNow.AddSeconds(-5), new[] { "motion" });
+                open.Submit(captureA, recA);
+                Assert(open.IsPending(recA.Id), "without a gate every captured event still queues");
+
+                // Gate wired: the model spend follows the notification filter.
+                var gated = new Neolink.Ai.AiDescriber(aiStore, events, _ => true,
+                    shouldDescribe: rec => rec.Labels.Contains("loitering"));
+                var captureB = new Neolink.Ai.AiCapture("Cam", control, 4, TimeSpan.FromSeconds(2), ct.Token);
+                captureB.Stop();
+                var recB = events.Create("Cam", DateTime.UtcNow.AddSeconds(-5), new[] { "motion" });
+                gated.Submit(captureB, recB);
+                Assert(!gated.IsPending(recB.Id), "a filtered-out event is not queued for the model");
+
+                var captureC = new Neolink.Ai.AiCapture("Cam", control, 4, TimeSpan.FromSeconds(2), ct.Token);
+                captureC.Stop();
+                var recC = events.Create("Cam", DateTime.UtcNow.AddSeconds(-5), new[] { "loitering" });
+                gated.Submit(captureC, recC);
+                Assert(gated.IsPending(recC.Id), "a matching event still queues");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
 
         Test("event animation: a finished clip and tapped frames both become a GIF (needs ffmpeg)", () =>
         {
@@ -12647,6 +12892,33 @@ public static class SelfTest
                 using (var res = NotifPut("""{"webhookToken":""}""")) AssertEq((int)res.StatusCode, 200);
                 Assert(!GetJson(http, $"/api/admin/notifications{tokenQ}")
                     .GetProperty("hasWebhookToken").GetBoolean(), "empty token field clears it");
+
+                // The per-camera notification filter rows: present (even empty)
+                // replaces the stored map; row keys and mute lists are trimmed,
+                // deduped case-insensitively and capped; all-default rows are
+                // dropped; an absent field keeps what is stored.
+                using (var res = NotifPut(
+                    """{"notifyCameras":{" Cam ": {"muted":[" Loitering ","loitering","","line-crossing"],"offlineMuted":false},"Other":{}}}"""))
+                    AssertEq((int)res.StatusCode, 200);
+                {
+                    var n = GetJson(http, $"/api/admin/notifications{tokenQ}");
+                    var notifyCams = n.GetProperty("notifyCameras");
+                    Assert(notifyCams.EnumerateObject().Count() == 1, "all-default rows are dropped from the stored map");
+                    var row = notifyCams.EnumerateObject().Single();
+                    AssertEq(row.Name, "Cam");
+                    AssertEq(string.Join(",", row.Value.GetProperty("muted")
+                        .EnumerateArray().Select(p => p.GetString()!)), "Loitering,line-crossing");
+                    Assert(!row.Value.GetProperty("offlineMuted").GetBoolean(), "row fields round-trip");
+                    Assert(n.GetProperty("notifyKnownLabels").EnumerateArray()
+                        .Any(p => p.GetString() == "loitering"), "the canonical label list rides along for the UI chips");
+                }
+                using (var res = NotifPut("""{"enabled":false}""")) AssertEq((int)res.StatusCode, 200);
+                Assert(GetJson(http, $"/api/admin/notifications{tokenQ}")
+                    .GetProperty("notifyCameras").EnumerateObject().Count() == 1,
+                    "absent rows keep what is stored");
+                using (var res = NotifPut("""{"notifyCameras":{}}""")) AssertEq((int)res.StatusCode, 200);
+                AssertEq(GetJson(http, $"/api/admin/notifications{tokenQ}")
+                    .GetProperty("notifyCameras").EnumerateObject().Count(), 0);
 
                 // Channel gates: switching a per-camera opt-in ON while the channel
                 // is unconfigured is refused (web-UI courtesy); OFF always lands.

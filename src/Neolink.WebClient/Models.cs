@@ -283,6 +283,15 @@ public sealed record ApiLanCamera(string Address, string? Model, string? Name, b
 /// ports, whether it binds to loopback only, and whether any RTSP users exist.</summary>
 public sealed record ApiAdminPtz(int SharedPort, int RtspPort, int WebPort, bool Loopback, bool Users);
 
+/// <summary>One camera's row in the per-camera notification filter: the detection
+/// types muted for it (an event notifies while ANY of its labels is not muted)
+/// and whether its offline / back-online alerts are muted too.</summary>
+public sealed class ApiNotifCameraPrefs
+{
+    public List<string> Muted { get; set; } = new();
+    public bool OfflineMuted { get; set; }
+}
+
 /// <summary>GET/PUT /api/admin/notifications: email alert settings. The SMTP
 /// password is never returned (only HasPassword); it is sent write-only on PUT.</summary>
 public sealed class ApiNotifications
@@ -306,6 +315,13 @@ public sealed class ApiNotifications
     public int EventCooldownMinutes { get; set; } = 2;
     public int EventEmailDelaySeconds { get; set; } = 5;
     public string EventSnapshotMode { get; set; } = "clip";
+    /// <summary>The per-camera notification filter rows (Settings →
+    /// Notifications, "Notify on these detection types"): mute lists. Every
+    /// detection type notifies by default; a camera with no entry here behaves
+    /// exactly as before.</summary>
+    public Dictionary<string, ApiNotifCameraPrefs> NotifyCameras { get; set; } = new();
+    /// <summary>Detection types the rows' chips render (the canonical list).</summary>
+    public List<string> NotifyKnownLabels { get; set; } = new();
     public bool WebhookEnabled { get; set; }
     public string WebhookUrl { get; set; } = "";
     public bool WebhookInsecureTls { get; set; }

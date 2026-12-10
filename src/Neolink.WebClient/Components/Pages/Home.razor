@@ -2668,6 +2668,42 @@
                                     @T["In memory samples the snapshots from the live stream instead of reading the clip file while it is still being recorded. Recommended when clips are stored on a NAS, where reading a file mid-write can damage it. Recording itself is untouched either way."]
                                 </div>
 
+                                <div class="control-row"><span>@T["Notify on these detection types"]</span></div>
+                                <div class="notice small">
+                                    @((MarkupString)T["Per camera, like the browser alert rows: every detection type notifies by default — switch a type <b>off</b> to silence it for that camera only. An event notifies at most once, the first time one of its types is on: an event that starts as motion and is later classified loitering is caught the moment the classification lands, even with motion off for that camera. The <b>offline</b> chip arms or mutes that camera's offline / back-online alerts (the global switch above still gates them). Recording and the events page are untouched either way; each camera's own notification opt-in still applies."])
+                                </div>
+                                <div class="alert-cams">
+                                    @foreach (var cam in _notif.Cameras)
+                                    {
+                                        var onCount = _notif.NotifyKnownLabels.Count(l => !NotifMuted(cam, l));
+                                        var offlineOn = NotifOfflineOn(cam);
+                                        <div class="alert-cam @(onCount > 0 || offlineOn ? "has-alerts" : "")" @key="cam">
+                                            <div class="alert-cam-head">
+                                                <span class="alert-cam-name">@cam</span>
+                                                <span class="alert-cam-actions">
+                                                    <button class="chip chip-mini @(NotifAllOn(cam) ? "" : "chip-off")"
+                                                            title="@T["Turn on every detection type for this camera (or all off, when they are all on)"]"
+                                                            @onclick="() => ToggleNotifAll(cam)">@T["All"]</button>
+                                                    <button class="chip chip-mini @(offlineOn ? "" : "chip-off")"
+                                                            title="@T["Alert when this camera drops offline or comes back online (the global switch in this panel still gates everything)"]"
+                                                            @onclick="() => ToggleNotifOffline(cam)">@T["offline"]</button>
+                                                </span>
+                                            </div>
+                                            <div class="alert-cam-chips">
+                                                @foreach (var label in _notif.NotifyKnownLabels)
+                                                {
+                                                    <button class="chip @(NotifMuted(cam, label) ? "chip-off" : "")"
+                                                            title="@(NotifMuted(cam, label) ? T["Silent for this camera"] : T["Notifies"])"
+                                                            @onclick="() => ToggleNotifLabel(cam, label)">@T[label]</button>
+                                                }
+                                            </div>
+                                        </div>
+                                    }
+                                </div>
+                                <div class="notice small">
+                                    @T["AI descriptions follow these rows too — an event that never qualifies for its camera is never sent to the model."]
+                                </div>
+
                                 <div class="campanel-divider"></div>
                                 <div class="campanel-subtitle">@T["SERVER ALERTS"]</div>
                                 <div class="notice small">
@@ -2730,7 +2766,7 @@
                         <div class="campanel-section">
                             <div class="campanel-section-title">@UiIcon.Render("sparkles", 13) @T["AI EVENT DESCRIPTIONS"] <span class="beta-tag">@T["BETA"]</span></div>
                             <div class="notice small">
-                                @((MarkupString)T["When a camera records a detection event, low-res frames (spread across the event, from the camera's own snapshot) go to a <b>vision-capable</b> model (via LM Studio, Ollama, llama.cpp or a hosted API) and its description is stored in the event's metadata and written to the server log. Enable it here, then switch it on <b>per camera</b> (camera panel → Recording). The API key is <b>encrypted at rest</b>."])
+                                @((MarkupString)T["When a camera records a detection event, low-res frames (spread across the event, from the camera's own snapshot) go to a <b>vision-capable</b> model (via LM Studio, Ollama, llama.cpp or a hosted API) and its description is stored in the event's metadata and written to the server log. Enable it here, then switch it on <b>per camera</b> (camera panel → Recording). The API key is <b>encrypted at rest</b>. When you set the notification label filter (Notifications → <i>Notify on these detection types</i>), only events that will notify are sent to the model — the spend follows what you get notified about; a row with every type on qualifies all of that camera's events."])
                             </div>
                             <div class="notice small ai-beta-note">
                                 @((MarkupString)T["<b>Beta</b>, and we'd love your feedback. It won't affect recording or streaming (a slow or dead model only means an event goes undescribed). Tell us how it goes for you and what your setup is."])
@@ -3701,6 +3737,7 @@
         eventCooldownMinutes = _notif.EventCooldownMinutes,
         eventEmailDelaySeconds = _notif.EventEmailDelaySeconds,
         eventSnapshotMode = _notif.EventSnapshotMode,
+        notifyCameras = _notif.NotifyCameras,
         webhookEnabled = _notif.WebhookEnabled,
         webhookUrl = _notif.WebhookUrl,
         webhookInsecureTls = _notif.WebhookInsecureTls,
@@ -3733,6 +3770,53 @@
                 .Where(l => l.Trim().Length > 0)
                 .ToList();
         }
+    }
+
+    // The per-camera notification filter rows: the server-side twin of the browser's
+    // alert chips, same look, opposite default — every detection type notifies by
+    // default, so the stored entries are MUTE lists ("off" = silent for that
+    // camera), and a camera with no entry notifies on everything.
+    private bool NotifMuted(string cam, string label) =>
+        _notif != null && _notif.NotifyCameras.TryGetValue(cam, out var p)
+        && p.Muted.Contains(label, StringComparer.OrdinalIgnoreCase);
+
+    private void ToggleNotifLabel(string cam, string label)
+    {
+        if (_notif == null) return;
+        if (!_notif.NotifyCameras.TryGetValue(cam, out var p))
+            _notif.NotifyCameras[cam] = p = new ApiNotifCameraPrefs();
+        if (!p.Muted.Remove(label)) p.Muted.Add(label);
+        if (p.Muted.Count == 0 && !p.OfflineMuted) _notif.NotifyCameras.Remove(cam); // all-default row
+    }
+
+    private bool NotifAllOn(string cam) =>
+        _notif == null || !_notif.NotifyCameras.TryGetValue(cam, out var p) || p.Muted.Count == 0;
+
+    /// <summary>The row's "All" button: the same toggle as the browser panel —
+    /// every type on, or (when they are all on) every type off.</summary>
+    private void ToggleNotifAll(string cam)
+    {
+        if (_notif == null || _notif.NotifyKnownLabels.Count == 0) return;
+        if (NotifAllOn(cam))
+            _notif.NotifyCameras[cam] = new ApiNotifCameraPrefs { Muted = _notif.NotifyKnownLabels.ToList() };
+        else
+        {
+            if (!_notif.NotifyCameras.TryGetValue(cam, out var p)) return;
+            p.Muted.Clear();
+            if (!p.OfflineMuted) _notif.NotifyCameras.Remove(cam);
+        }
+    }
+
+    private bool NotifOfflineOn(string cam) =>
+        _notif == null || !(_notif.NotifyCameras.TryGetValue(cam, out var p) && p.OfflineMuted);
+
+    private void ToggleNotifOffline(string cam)
+    {
+        if (_notif == null) return;
+        if (!_notif.NotifyCameras.TryGetValue(cam, out var p))
+            _notif.NotifyCameras[cam] = p = new ApiNotifCameraPrefs();
+        p.OfflineMuted = !p.OfflineMuted;
+        if (p.Muted.Count == 0 && !p.OfflineMuted) _notif.NotifyCameras.Remove(cam); // all-default row
     }
 
     // Header names the presets manage; every other line is the user's (an

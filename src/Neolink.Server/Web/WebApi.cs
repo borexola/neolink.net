@@ -305,7 +305,10 @@ public static class WebApi
         bool? WebhookEventAnimationInline = null, bool? WebhookEventAnimationUrl = null,
         string? EventSnapshotMode = null,
         bool? OfflineAttachSnapshots = null, int? OfflineSnapshotCount = null,
-        int? OfflineSnapshotLookbackMinutes = null);
+        int? OfflineSnapshotLookbackMinutes = null,
+        // The per-camera notification filter rows: null = unchanged, {} = clear them
+        // (back to the default, notify on everything). Entries are mute lists.
+        Dictionary<string, Neolink.Notifications.NotifyCameraPrefs>? NotifyCameras = null);
     private sealed record EmergencyCameraRequest(bool? Email, bool? Webhook, bool? Siren, bool? Lights);
     /// <summary>Emergency mode: null = unchanged. A camera entry with every field
     /// null still counts as an entry, so clearing an override sends the camera key
@@ -2050,6 +2053,12 @@ public static class WebApi
                     eventCooldownMinutes = s.EventCooldownMinutes,
                     eventEmailDelaySeconds = s.EventEmailDelaySeconds,
                     eventSnapshotMode = s.EventSnapshotMode,
+                    // The per-camera notification filter rows (mute lists; a camera
+                    // with no entry notifies on everything) and the canonical type
+                    // list their chips render (same set the per-camera event-type
+                    // chips offer).
+                    notifyCameras = s.NotifyCameras,
+                    notifyKnownLabels = Neolink.Recording.CameraRecordingSettings.KnownLabels.ToList(),
                     webhookEnabled = s.WebhookEnabled,
                     webhookUrl = s.WebhookUrl,
                     webhookInsecureTls = s.WebhookInsecureTls,
@@ -2079,6 +2088,48 @@ public static class WebApi
             // Free-text fields are bounded here: notifications.json is echoed
             // on every GET and nothing legitimate approaches these sizes.
             static string Cap(string v, int max) => v.Length > max ? v[..max] : v;
+
+            // The notification label filter's incoming list, made safe to store:
+            // trimmed, non-empty, short entries only, deduped case-insensitively
+            // (order kept), capped — the matcher is case-insensitive anyway.
+            static List<string> SanitizeNotifyLabels(List<string>? values)
+            {
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var out_ = new List<string>();
+                foreach (var raw in values ?? Enumerable.Empty<string>())
+                {
+                    var v = raw.Trim();
+                    if (v.Length == 0) continue;
+                    if (v.Length > 40) v = v[..40];
+                    if (seen.Add(v)) out_.Add(v);
+                    if (out_.Count >= 32) break;
+                }
+                return out_;
+            }
+
+            // The per-camera rows, made safe to store: same list rules per camera,
+            // keys trimmed and bounded, and all-default rows dropped so the stored
+            // map stays sparse (an absent camera IS the "notify on everything" row).
+            static Dictionary<string, Neolink.Notifications.NotifyCameraPrefs> SanitizeNotifyCameras(
+                Dictionary<string, Neolink.Notifications.NotifyCameraPrefs>? incoming)
+            {
+                var out_ = new Dictionary<string, Neolink.Notifications.NotifyCameraPrefs>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (rawCam, raw) in incoming ?? new Dictionary<string, Neolink.Notifications.NotifyCameraPrefs>())
+                {
+                    if (out_.Count >= 64) break;
+                    var cam = rawCam.Trim();
+                    if (cam.Length == 0) continue;
+                    if (cam.Length > 64) cam = cam[..64];
+                    var prefs = new Neolink.Notifications.NotifyCameraPrefs
+                    {
+                        Muted = SanitizeNotifyLabels(raw?.Muted),
+                        OfflineMuted = raw is { } r ? r.OfflineMuted : false,
+                    };
+                    if (prefs.Muted.Count == 0 && !prefs.OfflineMuted) continue; // all-default row
+                    out_[cam] = prefs;
+                }
+                return out_;
+            }
 
             Neolink.Notifications.NotificationSettings MergedFrom(NotificationRequest req)
             {
@@ -2112,6 +2163,14 @@ public static class WebApi
                     EventEmailDelaySeconds = Math.Clamp(req.EventEmailDelaySeconds ?? cur.EventEmailDelaySeconds, 0, 300),
                     EventSnapshotMode = req.EventSnapshotMode == null ? cur.EventSnapshotMode
                         : req.EventSnapshotMode.Equals("memory", StringComparison.OrdinalIgnoreCase) ? "memory" : "clip",
+                    // The per-camera rows: present (even empty) replaces the stored
+                    // map; entries trimmed, bounded and deduped case-insensitively,
+                    // so a typo like "LOITERING " can never silently stop matching.
+                    NotifyCameras = req.NotifyCameras == null
+                        ? cur.NotifyCameras.ToDictionary(kv => kv.Key,
+                            kv => new Neolink.Notifications.NotifyCameraPrefs { Muted = new(kv.Value.Muted), OfflineMuted = kv.Value.OfflineMuted },
+                            StringComparer.OrdinalIgnoreCase)
+                        : SanitizeNotifyCameras(req.NotifyCameras),
                     WebhookEnabled = req.WebhookEnabled ?? cur.WebhookEnabled,
                     WebhookUrl = Cap((req.WebhookUrl ?? cur.WebhookUrl).Trim(), 2000),
                     WebhookInsecureTls = req.WebhookInsecureTls ?? cur.WebhookInsecureTls,

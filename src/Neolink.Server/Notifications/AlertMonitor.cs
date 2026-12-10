@@ -111,7 +111,10 @@ public sealed class AlertMonitor
         var deadline = DateTime.UtcNow + ImageFetchBudget;
         foreach (var cam in _cameras())
         {
-            int minutes = cfg.OfflineMinutesFor(cam.Name);
+            // The per-camera row's "offline" chip mutes this camera from the offline
+            // alerts; minutes<=0 below is the existing "disabled for this camera"
+            // path, so nothing else has to change.
+            int minutes = cfg.NotifyOfflineFor(cam.Name) ? cfg.OfflineMinutesFor(cam.Name) : 0;
             bool active;
             if (cam.Asleep || minutes <= 0 || cam.Online)
             {
