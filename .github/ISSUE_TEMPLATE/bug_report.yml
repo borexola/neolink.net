@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: Neolink.NET version
-      placeholder: "1.2.7, or beta"
+      placeholder: "1.2.8, or beta"
     validations:
       required: true
   - type: dropdown

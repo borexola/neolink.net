@@ -3,6 +3,34 @@
 Release notes for the Neolink.NET Home Assistant add-on. Home Assistant shows
 the sections between your installed version and the update on offer.
 
+## 1.2.8
+
+Telegram notifications through your own bot, notification types per camera, animated previews as a link, HD recordings through Home Assistant ingress, and sign-in hardening.
+
+### Added
+
+- **Telegram notifications.** A new *Telegram* webhook preset sends alerts to a chat through your own bot: paste the bot token, press Connect and send the bot the short code shown to pick the chat, and events arrive with their snapshots or, with the animated preview on, as a GIF that plays in the chat (#87).
+- **Notification types per camera.** Under **Notify for** in a camera's settings, pick which detection types send its email, webhook and Telegram notifications; every recorded type notifies until you change it (#89).
+- **Animated preview as a link.** The webhook's animated preview can be saved with the event and sent as a signed 24-hour link (`animationUrl` in the JSON body, `{animationUrl}` in templates), instead of or beside the copy in the message; in the message stays the default (#90).
+- **Beta add-on on host networking.** A new *Neolink.NET (beta, host network)* Home Assistant add-on runs beta builds for UDP-only battery cameras; it runs instead of your current add-on.
+
+### Fixed
+
+- **The event player shows which recording is really playing.** When the browser cannot play the HD or SD copy and the other one plays instead, the HD/SD buttons and a short note now say so, instead of the chosen button staying lit.
+- **Recordings from cameras that overstate their video level play with hardware decoding.** Recordings and the live view carry the H.264 level the picture actually needs, so strict hardware decoders (Chrome or Brave on NVIDIA through VA-API, for one) no longer reject them. Recordings made before the update are corrected as they are served.
+- **HD recordings play through Home Assistant ingress.** Finished event clips and Timeline recordings larger than 4 MB failed to load in the Home Assistant sidebar, so events silently played in SD; they now play and seek there (#85).
+- **The "15wb" audio packets that newer firmware sends are accepted, as on the OMVI 2i Ultra.** The log no longer repeats the *Media stream desynchronized* warning for each of them (#88).
+
+### Changed
+
+- **Tagged release images, the add-on images and the Windows installer are published only after the self-tests pass.**
+
+### Security
+
+- **Identity-provider sign-in checks the ID token's signature** against the provider's published keys (RS256, PS256, ES256 and their larger sizes), or the client secret for providers that sign with it, such as Authentik without a signing key; unsigned and forged tokens are refused. If the Client secret field in Neolink is empty and the provider has no signing key selected, as Authentik allows, select one at the provider.
+- **Sign out ends the session on the server,** so a copied session token stops working, live streams included, instead of staying valid for 30 days.
+- **users.json keeps the session-signing secret and the identity-provider client secret encrypted** with the server's secret key, converted on first start. Going back to 1.2.7 afterwards signs everyone out at each restart until an account is saved, and needs the client secret entered again.
+
 ## 1.2.7
 
 Sign-in through your own identity provider (OIDC), animated previews on event webhooks, a working spotlight switch on cameras such as the TrackMix PoE, and a wall camera picker that stays inside the window.

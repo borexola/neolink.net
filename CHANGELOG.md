@@ -6,6 +6,8 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ## 1.2.8
 
+Telegram notifications through your own bot, notification types per camera, animated previews as a link, HD recordings through Home Assistant ingress, and sign-in hardening.
+
 ### Added
 
 - **Telegram notifications.** A new *Telegram* webhook preset sends alerts to a chat through your own bot: paste the bot token, press Connect and send the bot the short code shown to pick the chat, and events arrive with their snapshots or, with the animated preview on, as a GIF that plays in the chat (#87).
@@ -22,11 +24,11 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ### Changed
 
-- **Release images are published only after the server self-tests pass.**
+- **Tagged release images, the add-on images and the Windows installer are published only after the self-tests pass.**
 
 ### Security
 
-- **Identity-provider sign-in checks the ID token's signature** against the provider's published keys (RS256, PS256, ES256 and their larger sizes), or the client secret for providers that sign with it, such as Authentik without a signing key; unsigned and forged tokens are refused. A public client whose provider signs with its client secret now needs a signing key set at the provider.
+- **Identity-provider sign-in checks the ID token's signature** against the provider's published keys (RS256, PS256, ES256 and their larger sizes), or the client secret for providers that sign with it, such as Authentik without a signing key; unsigned and forged tokens are refused. If the Client secret field in Neolink is empty and the provider has no signing key selected, as Authentik allows, select one at the provider.
 - **Sign out ends the session on the server,** so a copied session token stops working, live streams included, instead of staying valid for 30 days.
 - **users.json keeps the session-signing secret and the identity-provider client secret encrypted** with the server's secret key, converted on first start. Going back to 1.2.7 afterwards signs everyone out at each restart until an account is saved, and needs the client secret entered again.
 
