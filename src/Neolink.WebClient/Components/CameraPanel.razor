@@ -1369,6 +1369,7 @@
                     <div class="control-row">
                         <span>@T["Keep event clips (days)"]</span>
                         <input class="ret-input" type="number" min="0" step="1"
+                               @key="_retentionInputKey"
                                placeholder="@RetentionLabel(_recording.DefaultEventRetentionDays)"
                                title="@T["How long this camera's event clips are kept. Blank = server default, 0 = keep forever."]"
                                value="@(_recording.EventRetentionDays?.ToString() ?? "")"
@@ -1640,6 +1641,7 @@
                         <div class="control-row">
                             <span>@T["Keep continuous footage (days)"]</span>
                             <input class="ret-input" type="number" min="0" step="1"
+                                   @key="_retentionInputKey"
                                    placeholder="@RetentionLabel(_recording.DefaultContinuousRetentionDays)"
                                    title="@T["How long this camera's timeline footage is kept. Blank = server default, 0 = keep forever."]"
                                    value="@(_recording.ContinuousRetentionDays?.ToString() ?? "")"
@@ -1680,6 +1682,7 @@
                         <div class="control-row">
                             <span>@T["Keep in archive (days)"]</span>
                             <input class="ret-input" type="number" min="0" step="1"
+                                   @key="_retentionInputKey"
                                    placeholder="@T["forever"]"
                                    title="@T["How long archived footage is kept before final deletion. Blank or 0 = keep forever."]"
                                    value="@(_recording.ArchiveRetentionDays?.ToString() ?? "")"
@@ -3657,9 +3660,12 @@
         });
     }
 
+    private int _retentionInputKey; // bumped on Cancel so the retention inputs are rebuilt
+
     private async Task CancelRetentionAsync()
     {
         _retentionConfirm = null;
+        _retentionInputKey++;
         // Snap the input back to what is actually stored.
         _recording = await GetAsync<ApiRecordingSettings>("recording");
     }

@@ -4,6 +4,23 @@ Release notes for Neolink.NET. Releasing works by tagging `vX.Y.Z`: the docker
 workflow bakes the tag into the app as its version (see "Versioning & releases"
 in docs/development.md). Paste the matching section below into the GitHub release.
 
+## 1.2.9
+
+### Fixed
+
+- **A camera that puts an empty or non-numeric value in a reply stays connected,** instead of dropping its video, motion and controls and reconnecting.
+- **A blank storage path is refused when saving server settings,** instead of being saved and turning recording off at the next start.
+- **A refused event delete keeps the dialog open and says why,** instead of closing as if it had worked.
+- **H.265 cameras added as generic RTSP get the right video size,** so the browser player works for them.
+- **"Continuous retention" in server settings can be cleared again,** back to following the event retention.
+- **Cancel on a retention change puts the stored number back in the box,** instead of leaving the rejected one.
+- **RTSP clients that reconnect or pause often no longer grow the server's memory over time.**
+- **Home Assistant detection sensors no longer miss or repeat an ON/OFF** when several cameras report at once.
+
+### Security
+
+- **Saving settings in the web UI no longer widens config.json's file permissions,** so a file only its owner can read stays that way.
+
 ## 1.2.8
 
 Telegram notifications through your own bot, notification types per camera, animated previews as a link, HD recordings through Home Assistant ingress, and sign-in hardening.

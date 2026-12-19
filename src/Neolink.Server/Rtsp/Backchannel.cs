@@ -59,8 +59,13 @@ internal sealed class BackchannelReceiver
     {
         if (_talk == null) return;
         _pcm.Writer.TryComplete();
-        _cts?.Cancel();
+        var cts = _cts;
+        var talk = _talk;
+        _cts = null;
         _talk = null;
+        cts?.Cancel();
+        talk.ContinueWith(_ => cts?.Dispose(), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     /// <summary>Feeds one interleaved RTP packet (12-byte header + G.711 payload).</summary>

@@ -1544,6 +1544,66 @@ public static class SelfTest
             Assert(ext?.BinaryData == 1, "binaryData == 1");
         });
 
+        Test("BC XML: empty or non-numeric numbers read as absent instead of throwing", () =>
+        {
+            var body = Bc.Xml.BcXmlBody.TryParse(Encoding.UTF8.GetBytes(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" ?><body><LoginUser version=\"1.1\"><userName>a</userName>"
+                + "<userVer>-1</userVer></LoginUser><DeviceInfo version=\"1.1\"><resolution><width/>"
+                + "<height>none</height></resolution></DeviceInfo></body>"));
+            Assert(body != null, "the body still parses");
+            AssertEq(body!.LoginUser!.UserVer, 0u);
+            AssertEq(body.DeviceInfo!.Width, 0u);
+            AssertEq(body.DeviceInfo!.Height, 0u);
+            var ext = Bc.Xml.ExtensionXml.TryParse(Encoding.UTF8.GetBytes(
+                "<Extension version=\"1.1\"><binaryData>1</binaryData><encryptLen>none</encryptLen><channelId/></Extension>"));
+            Assert(ext?.BinaryData == 1, "binaryData still read");
+            Assert(ext!.EncryptLen == null && ext.ChannelId == null, "junk numbers are absent");
+            var support = System.Xml.Linq.XElement.Parse(
+                "<Support><item><chnID/></item><item><chnID>0</chnID><ledCtrl>3</ledCtrl></item></Support>");
+            AssertEq(Streaming.CameraControl.ChannelSupportValue(support, 0, "ledCtrl"), 3u);
+            Assert(Streaming.CameraControl.ChannelSupportFlag(support, 0, "ledCtrl"), "an empty chnID is skipped, not thrown on");
+            var more = Bc.Xml.BcXmlBody.TryParse(Encoding.UTF8.GetBytes(
+                "<body><LoginNet version=\"1.1\"><type>LAN</type><udpPort>x</udpPort></LoginNet>"
+                + "<Preview version=\"1.1\"><channelId/><handle>-5</handle><streamType>mainStream</streamType></Preview></body>"));
+            Assert(more != null, "LoginNet and Preview still parse");
+            AssertEq(more!.LoginNet!.UdpPort, (ushort)0);
+            AssertEq(more.Preview!.ChannelId, (byte)0);
+            AssertEq(more.Preview!.Handle, 0u);
+            var rf = Bc.Xml.ExtensionXml.TryParse(Encoding.UTF8.GetBytes("<Extension version=\"1.1\"><rfId>?</rfId></Extension>"));
+            Assert(rf != null && rf.RfId == null, "a junk rfId is absent");
+            AssertEq(Bc.Xml.XmlUtil.UInt(new System.Xml.Linq.XElement("n", " 42 ")), (uint?)42);
+        });
+
+        Test("config editor: a save keeps config.json's file mode", () =>
+        {
+            if (OperatingSystem.IsWindows()) return;
+            var file = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}.json");
+            try
+            {
+                File.WriteAllText(file, """{ "cameras": [] }""");
+                var fresh = File.GetUnixFileMode(file);
+                const UnixFileMode rw = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                const UnixFileMode groupRead = rw | UnixFileMode.GroupRead;
+                const UnixFileMode all = rw | UnixFileMode.GroupRead | UnixFileMode.GroupWrite
+                    | UnixFileMode.OtherRead | UnixFileMode.OtherWrite;
+                File.SetUnixFileMode(file, rw);
+                Config.ConfigEditor.Apply(file, root => root["bind"] = "0.0.0.0");
+                AssertEq(File.GetUnixFileMode(file), rw);
+                Assert(File.ReadAllText(file).Contains("0.0.0.0"), "the edit was saved");
+                File.SetUnixFileMode(file, groupRead);
+                Config.ConfigEditor.Apply(file, root => root["bind"] = "127.0.0.1");
+                AssertEq(File.GetUnixFileMode(file), groupRead & fresh);
+                File.SetUnixFileMode(file, all);
+                Config.ConfigEditor.Apply(file, root => root["bind"] = "0.0.0.0");
+                AssertEq(File.GetUnixFileMode(file), all & fresh); // as before: a save never widens past a fresh file
+            }
+            finally
+            {
+                File.Delete(file);
+                File.Delete(file + ".bak");
+            }
+        });
+
         Test("mini-toml parses sample config", () =>
         {
             var toml = """
@@ -6674,6 +6734,19 @@ public static class SelfTest
             }
         });
 
+        Test("H.265 SPS: width and height come out right (real libx265 SPS, 1080p and 720p)", () =>
+        {
+            foreach (var (hex, ew, eh) in new[]
+            {
+                ("4201010408000003009e0800000300007890007810021cb2cacd24995e02dc080800100000030010000003001080", 1920u, 1080u),
+                ("4201010408000003009e0800000300005d9000501005a2cb2b349265780b702020004000000300400000030042", 1280u, 720u),
+            })
+            {
+                Assert(H26x.TryGetDimensions(VideoCodec.H265, Convert.FromHexString(hex), out var w, out var h)
+                    && w == ew && h == eh, $"{ew}x{eh} SPS parsed as {w}x{h}");
+            }
+        });
+
         Test("serving: an older recording's overstated H.264 level is corrected on the way out, not on disk", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
@@ -9193,6 +9266,52 @@ public static class SelfTest
             lock (published)
                 Assert(published.TryGetValue("neolink/wakecam/motion", out var on) && on == "ON",
                     "a hint push is a confirmed event: motion must go ON");
+        });
+
+        Test("mqtt: a camera that falls asleep right after a detection does not flick its sensor back ON", () =>
+        {
+            // The sleep clear must also expire the detection: inside MotionOffDelay an unexpired
+            // one would be re-published ON by the next edge pass.
+            const string Topic = "neolink/sleepcam/person";
+            var control = new OfflineStubCameraControl("sleepcam");
+            bool asleep = false;
+            var cam = new Web.WebCameraInfo("sleepcam", new List<Web.WebStreamInfo>(), control, null,
+                Asleep: () => asleep);
+            var hub = new Mqtt.HomeAssistantMqtt(
+                new Config.MqttConfig { Broker = "127.0.0.1", Port = 1 }, // never connected
+                new List<Web.WebCameraInfo> { cam }, "test");
+            var values = new List<string>();
+            hub.PublishObserver = (topic, payload) => { lock (values) if (topic == Topic) values.Add(payload); };
+            var bridge = new Mqtt.CameraBridge(cam, hub);
+
+            // Detection lands before the nap (offline but not yet asleep): its sensor goes ON.
+            // RefreshAsync queues behind OnMotion's edge publish on the same gate, so no sleep is needed.
+            bridge.OnMotion(new Protocol.MotionPush("MD", new[] { "people" }));
+            bridge.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+            lock (values)
+                Assert(values.Contains("ON"), $"the person sensor must be ON after the detection, got [{string.Join(",", values)}]");
+
+            // It naps with the detection still latched: the sensor lands OFF, and the
+            // next refresh must not see it as an edge and re-publish ON.
+            asleep = true;
+            bridge.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+            int before;
+            lock (values)
+            {
+                AssertEq(values.Count > 0 ? values[^1] : null, "OFF");
+                before = values.Count;
+            }
+            bridge.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+            lock (values)
+                Assert(!values.Skip(before).Contains("ON"),
+                    $"the refresh after the sleep clear must not publish ON, got [{string.Join(",", values.Skip(before))}]");
+
+            // Awake again, a new detection still turns the sensor ON.
+            asleep = false;
+            bridge.OnMotion(new Protocol.MotionPush("MD", new[] { "people" }));
+            bridge.RefreshAsync(CancellationToken.None).GetAwaiter().GetResult();
+            lock (values)
+                AssertEq(values[^1], "ON");
         });
 
         Test("HA doorbell event reports ring while the topic keeps press", () =>
@@ -13108,6 +13227,16 @@ public static class SelfTest
                 File.WriteAllText(blocker, "in the way");
                 AdminPut("""{"recording":{"path":"""
                     + System.Text.Json.JsonSerializer.Serialize(Path.Combine(blocker, "sub")) + "}}", 400);
+                // A blank storage path is refused: it would turn recording off at the next start.
+                AdminPut("""{"recording":{"path":""}}""", 400);
+                AdminPut("""{"recording":{"path":"   "}}""", 400);
+                // Continuous retention: a negative value removes the override, so a blank field can clear it.
+                AdminPut("""{"recording":{"continuousRetentionDays":5}}""", 200);
+                Assert(File.ReadAllText(Path.Combine(dir, "config.json")).Contains("continuous_retention_days"),
+                    "continuous retention is stored");
+                AdminPut("""{"recording":{"continuousRetentionDays":-1}}""", 200);
+                Assert(!File.ReadAllText(Path.Combine(dir, "config.json")).Contains("continuous_retention_days"),
+                    "-1 removes the continuous retention override");
 
                 // Camera connection test: a UDP camera must be tested the way the
                 // server actually connects to it. These models never listen on TCP,
@@ -16299,7 +16428,7 @@ public static class SelfTest
     private class StubCameraControl(string name) : Streaming.ICameraControl
     {
         public string CameraName => name;
-        public bool Online => true;
+        public virtual bool Online => true;
         public bool CanSetStreamSettings => false;
         public Task<IReadOnlyList<Streaming.StreamEncSetting>?> GetStreamSettingsAsync(CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<Streaming.StreamEncSetting>?>(null);
@@ -16358,6 +16487,13 @@ public static class SelfTest
             Task.FromResult<IReadOnlyList<Streaming.SdCardInfo>?>(null);
         public virtual Task TalkAsync(int sampleRate, ChannelReader<byte[]> pcm, CancellationToken ct) =>
             throw new NotSupportedException();
+    }
+
+    /// <summary>The same camera with its connection down: reports Offline, which is how
+    /// a battery camera napping (or one we cannot reach) looks to the bridge.</summary>
+    private sealed class OfflineStubCameraControl(string name) : StubCameraControl(name)
+    {
+        public override bool Online => false;
     }
 
     /// <summary>A camera with a floodlight and a siren that records what emergency

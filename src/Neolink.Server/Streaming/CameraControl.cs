@@ -4365,7 +4365,7 @@ public sealed class CameraControl : ICameraControl
     internal static uint ChannelSupportValue(XElement? support, int channel, string name)
     {
         if (support == null) return 0;
-        var item = support.Elements("item").FirstOrDefault(i => (int?)i.Element("chnID") == channel);
+        var item = support.Elements("item").FirstOrDefault(i => int.TryParse(i.Element("chnID")?.Value, System.Globalization.NumberStyles.Integer, System.Globalization.NumberFormatInfo.InvariantInfo, out var c) && c == channel);
         var text = (item?.Element(name) ?? support.Element(name))?.Value.Trim();
         return uint.TryParse(text, out var v) ? v : 0;
     }
@@ -4380,7 +4380,7 @@ public sealed class CameraControl : ICameraControl
     {
         if (support == null) return false;
         var item = support.Elements("item")
-            .FirstOrDefault(i => (int?)i.Element("chnID") == channel);
+            .FirstOrDefault(i => int.TryParse(i.Element("chnID")?.Value, System.Globalization.NumberStyles.Integer, System.Globalization.NumberFormatInfo.InvariantInfo, out var c) && c == channel);
         var el = item?.Element(name) ?? support.Element(name);
         var text = el?.Value.Trim();
         if (string.IsNullOrEmpty(text) || text.Equals("none", StringComparison.OrdinalIgnoreCase))

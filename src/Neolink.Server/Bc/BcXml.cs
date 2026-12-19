@@ -67,14 +67,14 @@ public sealed class BcXmlBody
                     {
                         UserName = (string?)el.Element("userName") ?? "",
                         Password = (string?)el.Element("password") ?? "",
-                        UserVer = (uint?)el.Element("userVer") ?? 0,
+                        UserVer = XmlUtil.UInt(el.Element("userVer")) ?? 0,
                     };
                     break;
                 case "LoginNet":
                     body.LoginNet = new LoginNetXml
                     {
                         Type = (string?)el.Element("type") ?? "LAN",
-                        UdpPort = (ushort)((uint?)el.Element("udpPort") ?? 0),
+                        UdpPort = (ushort)(XmlUtil.UInt(el.Element("udpPort")) ?? 0),
                     };
                     break;
                 case "DeviceInfo":
@@ -99,8 +99,8 @@ public sealed class BcXmlBody
                 case "Preview":
                     body.Preview = new PreviewXml
                     {
-                        ChannelId = (byte)((uint?)el.Element("channelId") ?? 0),
-                        Handle = (uint?)el.Element("handle") ?? 0,
+                        ChannelId = (byte)(XmlUtil.UInt(el.Element("channelId")) ?? 0),
+                        Handle = XmlUtil.UInt(el.Element("handle")) ?? 0,
                         StreamType = (string?)el.Element("streamType") ?? "",
                     };
                     break;
@@ -240,8 +240,8 @@ public sealed class DeviceInfoXml
         if (res != null)
         {
             info.ResolutionName = (string?)res.Element("resolutionName") ?? "";
-            info.Width = (uint?)res.Element("width") ?? 0;
-            info.Height = (uint?)res.Element("height") ?? 0;
+            info.Width = XmlUtil.UInt(res.Element("width")) ?? 0;
+            info.Height = XmlUtil.UInt(res.Element("height")) ?? 0;
         }
         info.HasSleep = el.Descendants("sleep").Any();
         return info;
@@ -385,10 +385,10 @@ public sealed class ExtensionXml
         if (root == null || root.Name.LocalName != "Extension") return null;
         return new ExtensionXml
         {
-            BinaryData = (uint?)root.Element("binaryData"),
-            ChannelId = (byte?)(uint?)root.Element("channelId"),
-            RfId = (byte?)(uint?)root.Element("rfId"),
-            EncryptLen = (uint?)root.Element("encryptLen"),
+            BinaryData = XmlUtil.UInt(root.Element("binaryData")),
+            ChannelId = (byte?)XmlUtil.UInt(root.Element("channelId")),
+            RfId = (byte?)XmlUtil.UInt(root.Element("rfId")),
+            EncryptLen = XmlUtil.UInt(root.Element("encryptLen")),
         };
     }
 
@@ -408,6 +408,11 @@ internal static class XmlUtil
     /// <summary>XML text for a log line, with the value of any password element hidden.</summary>
     public static string ForLog(string xml) => System.Text.RegularExpressions.Regex.Replace(
         xml, "(<password>)[^<]*(</password>)", "$1***$2", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    /// <summary>A number element's value, or null when absent, empty or not a number (an XElement uint cast throws on those).</summary>
+    public static uint? UInt(XElement? e) =>
+        e != null && uint.TryParse(e.Value.Trim(), System.Globalization.NumberStyles.None,
+            System.Globalization.NumberFormatInfo.InvariantInfo, out var v) ? v : null;
 
     /// <summary>Parses an XML document from raw bytes, tolerating trailing NULs/garbage.</summary>
     public static XElement? TryParseRoot(byte[] plaintext)

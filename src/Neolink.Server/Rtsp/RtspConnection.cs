@@ -808,24 +808,34 @@ internal sealed class RtspSession
         // PAUSE doesn't cut talk; it ends on TEARDOWN or disconnect (via Stop).
         _backchannel?.Start(ct);
         if (Playing) return;
+        StopPump(); // a pump that ended by itself still holds its linked source
         _pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = _pumpCts.Token;
         _pumpTask = Task.Run(() => PumpAsync(token), CancellationToken.None);
     }
 
-    public void Pause()
-    {
-        _pumpCts?.Cancel();
-        _pumpTask = null;
-    }
+    public void Pause() => StopPump();
 
     public void Stop()
     {
-        _pumpCts?.Cancel();
-        _pumpTask = null;
+        StopPump();
         _backchannel?.Stop();
         Video?.Close();
         Audio?.Close();
+    }
+
+    /// <summary>Cancels the pump and disposes its linked source once the pump has finished.</summary>
+    private void StopPump()
+    {
+        var cts = _pumpCts;
+        var task = _pumpTask;
+        _pumpCts = null;
+        _pumpTask = null;
+        if (cts == null) return;
+        cts.Cancel();
+        if (task == null) cts.Dispose();
+        else task.ContinueWith(_ => cts.Dispose(), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     private async Task PumpAsync(CancellationToken ct)

@@ -641,6 +641,8 @@ internal sealed class CameraBridge
     private readonly string _base;      // {baseTopic}/{id}
     private readonly Dictionary<string, DateTime> _activeUntil = new();
     private readonly HashSet<string> _sensorOn = new();
+    private readonly object _sensorLock = new();               // guards _activeUntil, _sensorOn, _lastDoorbellPress
+    private readonly SemaphoreSlim _edgeGate = new(1, 1);      // one edge publish at a time
 
     private bool _featuresAnnounced;
     /// <summary>What the last announcement assumed about this camera's ability to
@@ -913,8 +915,17 @@ internal sealed class CameraBridge
         }
 
         // Publish current detection states so HA doesn't show "unknown".
-        foreach (var label in labels)
-            await _hub.PublishAsync(StateTopic(label), _sensorOn.Contains(label) ? "ON" : "OFF", ct).ConfigureAwait(false);
+        await _edgeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            foreach (var label in labels)
+            {
+                bool isOn;
+                lock (_sensorLock) isOn = _sensorOn.Contains(label);
+                await _hub.PublishAsync(StateTopic(label), isOn ? "ON" : "OFF", ct).ConfigureAwait(false);
+            }
+        }
+        finally { _edgeGate.Release(); }
 
         if (_featuresAnnounced)
             await AnnounceFeaturesAsync(ct).ConfigureAwait(false);
@@ -1687,31 +1698,36 @@ internal sealed class CameraBridge
         if (push.External && push.Status == "wake") return; // tentative wake marker: sensors fire on confirmed events only
         var now = DateTime.UtcNow;
         var labels = EventRecorder.LabelsOf(push); // person/vehicle/animal/... or "motion"
-        if (push.Active && labels.Contains("doorbell"))
+        bool press = false;
+        lock (_sensorLock)
         {
-            // Cameras re-push "visitor" while the chime is ringing unanswered;
-            // without a grace window every re-push looks like another press.
-            if (now - _lastDoorbellPress > TimeSpan.FromSeconds(3))
+            if (push.Active && labels.Contains("doorbell"))
             {
-                _lastDoorbellPress = now;
-                _ = PublishDoorbellPressAsync(CancellationToken.None);
+                // Cameras re-push "visitor" while the chime is ringing unanswered;
+                // without a grace window every re-push looks like another press.
+                if (now - _lastDoorbellPress > TimeSpan.FromSeconds(3))
+                {
+                    _lastDoorbellPress = now;
+                    press = true;
+                }
+            }
+            if (push.Active)
+            {
+                _activeUntil["motion"] = now + HomeAssistantMqtt.OffDelay;
+                foreach (var l in labels)
+                    if (Array.IndexOf(HomeAssistantMqtt.DetectionLabels, l) >= 0)
+                        _activeUntil[l] = now + HomeAssistantMqtt.OffDelay;
+            }
+            else
+            {
+                // All-clear: let the sensors fall to OFF shortly (a small grace avoids flapping).
+                var soon = now + TimeSpan.FromSeconds(3);
+                foreach (var l in HomeAssistantMqtt.DetectionLabels)
+                    if (_activeUntil.TryGetValue(l, out var until) && until > soon)
+                        _activeUntil[l] = soon;
             }
         }
-        if (push.Active)
-        {
-            _activeUntil["motion"] = now + HomeAssistantMqtt.OffDelay;
-            foreach (var l in labels)
-                if (Array.IndexOf(HomeAssistantMqtt.DetectionLabels, l) >= 0)
-                    _activeUntil[l] = now + HomeAssistantMqtt.OffDelay;
-        }
-        else
-        {
-            // All-clear: let the sensors fall to OFF shortly (a small grace avoids flapping).
-            var soon = now + TimeSpan.FromSeconds(3);
-            foreach (var l in HomeAssistantMqtt.DetectionLabels)
-                if (_activeUntil.TryGetValue(l, out var until) && until > soon)
-                    _activeUntil[l] = soon;
-        }
+        if (press) _ = PublishDoorbellPressAsync(CancellationToken.None);
         _ = PublishSensorEdgesAsync(CancellationToken.None);
     }
 
@@ -1916,15 +1932,24 @@ internal sealed class CameraBridge
     /// <summary>Publishes ON/OFF only on transitions (edge-triggered), keeping traffic minimal.</summary>
     private async Task PublishSensorEdgesAsync(CancellationToken ct)
     {
-        var now = DateTime.UtcNow;
-        foreach (var label in HomeAssistantMqtt.DetectionLabels)
+        await _edgeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            bool on = _activeUntil.TryGetValue(label, out var until) && until > now;
-            if (on && _sensorOn.Add(label))
-                await _hub.PublishAsync(StateTopic(label), "ON", ct).ConfigureAwait(false);
-            else if (!on && _sensorOn.Remove(label))
-                await _hub.PublishAsync(StateTopic(label), "OFF", ct).ConfigureAwait(false);
+            var now = DateTime.UtcNow;
+            foreach (var label in HomeAssistantMqtt.DetectionLabels)
+            {
+                bool? edge = null;
+                lock (_sensorLock)
+                {
+                    bool on = _activeUntil.TryGetValue(label, out var until) && until > now;
+                    if (on && _sensorOn.Add(label)) edge = true;
+                    else if (!on && _sensorOn.Remove(label)) edge = false;
+                }
+                if (edge is { } e)
+                    await _hub.PublishAsync(StateTopic(label), e ? "ON" : "OFF", ct).ConfigureAwait(false);
+            }
         }
+        finally { _edgeGate.Release(); }
     }
 
     // ------------------------------------------------------------------ periodic refresh
@@ -2217,14 +2242,25 @@ internal sealed class CameraBridge
         bool online = AvailabilityOnline(AliveByPolicy(live, asleep, suspended),
             _everOnline, ref _offlineSince, DateTime.UtcNow, OfflineGrace);
         _lastOnline = online;
-        // Entering the nap with a detection still latched would freeze a phantom
-        // "Detected" on dashboards for hours; a sleeping camera detects nothing,
-        // so clear them. No pushes can race this: the connection is down.
-        if (!live && asleep && _sensorOn.Count > 0)
+        // Entering the nap with a detection latched would freeze a phantom "Detected" for hours:
+        // clear them, serialised with the edge publisher by _edgeGate.
+        if (!live && asleep)
         {
-            foreach (var label in _sensorOn.ToList())
-                await _hub.PublishAsync(StateTopic(label), "OFF", ct).ConfigureAwait(false);
-            _sensorOn.Clear();
+            await _edgeGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                List<string> latched;
+                lock (_sensorLock)
+                {
+                    latched = _sensorOn.ToList();
+                    // Expire them too, or a push within MotionOffDelay re-publishes them ON.
+                    foreach (var label in latched) _activeUntil.Remove(label);
+                }
+                foreach (var label in latched)
+                    await _hub.PublishAsync(StateTopic(label), "OFF", ct).ConfigureAwait(false);
+                lock (_sensorLock) _sensorOn.ExceptWith(latched);
+            }
+            finally { _edgeGate.Release(); }
         }
         // Battery cameras only (from the capability probe): wired cameras never
         // nap, and must not get an asleep topic/entity at all.

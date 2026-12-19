@@ -7131,7 +7131,8 @@
                 case "recording.maxClipSeconds": rec["maxClipSeconds"] = Int(path); break;
                 case "recording.stream": rec["stream"] = AdminValue(path); break;
                 case "recording.segmentMinutes": rec["segmentMinutes"] = Int(path); break;
-                case "recording.continuousRetentionDays": rec["continuousRetentionDays"] = Int(path); break;
+                // Blank clears the override: -1 asks the server to remove the key.
+                case "recording.continuousRetentionDays": rec["continuousRetentionDays"] = Int(path) ?? -1; break;
                 case "recording.encrypt": rec["encrypt"] = AdminBool(path); break;
                 case "recording.clipsPath": rec["clipsPath"] = AdminValue(path); break;
                 case "recording.archivePath": rec["archivePath"] = AdminValue(path); break;

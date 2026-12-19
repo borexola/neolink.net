@@ -183,7 +183,22 @@ public static class ConfigEditor
 
             var candidate = root.ToJsonString(WriteOpts);
             var tmp = path + ".tmp";
-            File.WriteAllText(tmp, candidate);
+            // Owner-only while still empty: the file holds plaintext camera, RTSP and MQTT passwords.
+            UnixFileMode? fresh = null;
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    try
+                    {
+                        fresh = File.GetUnixFileMode(tmp);
+                        File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+                using var w = new StreamWriter(fs);
+                w.Write(candidate);
+            }
             try
             {
                 NeolinkConfig.Load(tmp, strict);
@@ -196,6 +211,12 @@ public static class ConfigEditor
 
             try { File.Copy(path, path + ".bak", overwrite: true); }
             catch (IOException) { /* backup is best-effort */ }
+            // Never wider than the old file, nor than a fresh file (what a save gave before).
+            if (!OperatingSystem.IsWindows())
+            {
+                try { File.SetUnixFileMode(tmp, File.GetUnixFileMode(path) & (fresh ?? (UnixFileMode)0x1FF)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
             File.Move(tmp, path, overwrite: true);
         }
     }

@@ -2105,6 +2105,15 @@
         try
         {
             var res = await PostDeleteAsync(estimate: false);
+            if (res == null)
+            {
+                // The server refused a batch: keep the dialog and say why; a refresh drops what was deleted.
+                _deleting = false;
+                _delError = _delServerError ?? T["The deletion failed; nothing may have been removed. Try again."];
+                await RefreshAsync();
+                StateHasChanged();
+                return;
+            }
             int deleted = res is { ValueKind: JsonValueKind.Object } o
                 && o.TryGetProperty("deleted", out var d) ? d.GetInt32() : 0;
             // Drop the deleted events from the local lists so the UI updates without

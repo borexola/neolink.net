@@ -1169,6 +1169,9 @@ public static class WebApi
                 var current = NeolinkConfig.Load(o.ConfigPath);
                 if ((req.BindPort ?? current.BindPort) == (req.WebPort ?? current.WebPort))
                     throw new FormatException("RTSP port and web port must differ");
+                // A blank path would be saved, then turn recording off at the next start.
+                if (req.Recording?.Path is { } blankPath && string.IsNullOrWhiteSpace(blankPath))
+                    throw new FormatException("the storage path must not be blank");
                 // The loader only reports an unusable path at the next start, by
                 // which time nobody is watching: reject it while the admin is here.
                 if (req.Recording?.Path is { Length: > 0 } recPath)
@@ -1244,8 +1247,10 @@ public static class WebApi
                         if (r.Stream != null) ConfigEditor.Set(rec, "stream", r.Stream);
                         if (r.SegmentMinutes != null) ConfigEditor.Set(rec, "segment_minutes", r.SegmentMinutes);
                         if (r.MaxSegmentSizeMb != null) ConfigEditor.Set(rec, "max_segment_size_mb", r.MaxSegmentSizeMb);
+                        // A negative value removes the override (back to the event retention).
                         if (r.ContinuousRetentionDays != null)
-                            ConfigEditor.Set(rec, "continuous_retention_days", r.ContinuousRetentionDays);
+                            ConfigEditor.Set(rec, "continuous_retention_days",
+                                r.ContinuousRetentionDays < 0 ? null : r.ContinuousRetentionDays);
                         // Optional tiers: blank means "no such tier": drop the key
                         // rather than storing an empty string.
                         if (r.ClipsPath != null)
