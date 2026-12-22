@@ -16018,6 +16018,84 @@ public static class SelfTest
             }
         });
 
+        Test("SIGTERM: the whole server stops cleanly, with and without the web UI", () =>
+        {
+            // The ASP.NET host takes SIGTERM for itself and stops only the web host, so
+            // Ctrl+C alone cannot show this: the server has to be a child we signal.
+            if (OperatingSystem.IsWindows()) return;
+            foreach (bool web in new[] { true, false })
+            {
+                var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-sigterm-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(dir);
+                int rtspPort = FreeTcpPort();
+                int webPort = web ? FreeTcpPort() : 0;
+                File.WriteAllText(Path.Combine(dir, "config.json"),
+                    $$"""
+                    { "bind": "127.0.0.1", "bind_port": {{rtspPort}}, "web_port": {{webPort}},
+                      "cameras": [ { "name": "cam1", "username": "admin", "password": "x",
+                                     "address": "127.0.0.1:1", "stream": "subStream" } ] }
+                    """);
+                // Both pipes are drained as they fill, into one buffer: a chatty
+                // camera's retries must never block the child on a full pipe.
+                var output = new StringBuilder();
+                var gate = new object();
+                string Captured() { lock (gate) return output.ToString(); }
+                var exe = Environment.ProcessPath ?? Environment.GetCommandLineArgs()[0];
+                var psi = new System.Diagnostics.ProcessStartInfo(exe)
+                {
+                    WorkingDirectory = dir,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                };
+                if (string.Equals(Path.GetFileNameWithoutExtension(exe), "dotnet", StringComparison.OrdinalIgnoreCase))
+                    psi.ArgumentList.Add(typeof(SelfTest).Assembly.Location); // running as `dotnet neolink.net.dll`
+                psi.ArgumentList.Add("--config");
+                psi.ArgumentList.Add(Path.Combine(dir, "config.json"));
+                var child = System.Diagnostics.Process.Start(psi)!;
+                System.Diagnostics.DataReceivedEventHandler Echo =
+                    (_, e) => { if (e.Data != null) lock (gate) output.AppendLine(e.Data); };
+                child.OutputDataReceived += Echo;
+                child.ErrorDataReceived += Echo;
+                child.BeginOutputReadLine();
+                child.BeginErrorReadLine();
+                try
+                {
+                    void WaitListening(int port, string what)
+                    {
+                        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+                        while (DateTime.UtcNow < deadline)
+                        {
+                            Assert(!child.HasExited, $"the child exited before {what} listened: {Captured()}");
+                            try
+                            {
+                                using var probe = new System.Net.Sockets.TcpClient();
+                                probe.Connect(System.Net.IPAddress.Loopback, port);
+                                return;
+                            }
+                            catch (Exception) { Thread.Sleep(100); }
+                        }
+                        Assert(false, $"{what} never listened: {Captured()}");
+                    }
+                    WaitListening(rtspPort, "RTSP");
+                    if (web) WaitListening(webPort, "the web UI");
+                    Assert(kill(child.Id, 15) == 0, $"kill(2) refused the SIGTERM: {Captured()}");
+                    Assert(child.WaitForExit(8000),
+                        $"the child was still running 8 s after SIGTERM (web {(web ? "on" : "off")}): {Captured()}");
+                    child.WaitForExit(); // the parameterless call: the async readers have finished
+                    AssertEq(child.ExitCode, 0);
+                    Assert(Captured().Contains("Goodbye"),
+                        $"the child exited without shutting down (web {(web ? "on" : "off")}): {Captured()}");
+                }
+                finally
+                {
+                    try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
+                    child.Dispose();
+                    try { Directory.Delete(dir, recursive: true); } catch { }
+                }
+            }
+        });
+
         Console.WriteLine($"\n{_passed} passed, {_failed} failed");
         return _failed == 0;
     }
@@ -16401,6 +16479,10 @@ public static class SelfTest
         listener.Stop();
         return port;
     }
+
+    /// <summary>kill(2): sends a child process the SIGTERM that docker stop and systemctl stop send.</summary>
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int kill(int pid, int sig);
 
     private static System.Text.Json.JsonElement GetJson(HttpClient http, string path)
     {

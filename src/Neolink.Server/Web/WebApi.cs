@@ -491,6 +491,8 @@ public static class WebApi
         });
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls($"http://{bindAddr}:{port}");
+        // An open download must not hold a stop past docker's 10 s kill (the default wait is 30 s).
+        builder.Services.Configure<Microsoft.Extensions.Hosting.HostOptions>(h => h.ShutdownTimeout = TimeSpan.FromSeconds(5));
         if (webUi)
         {
             // Load the static web asset manifest (serves the UI's _content/* files when

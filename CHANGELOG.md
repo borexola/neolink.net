@@ -21,6 +21,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **Cancel on a retention change puts the stored number back in the box,** instead of leaving the rejected one.
 - **RTSP clients that reconnect or pause often no longer grow the server's memory over time.**
 - **Home Assistant detection sensors no longer miss or repeat an ON/OFF** when several cameras report at once.
+- **Stopping the container or service now shuts the whole server down cleanly,** instead of closing only the web page until it was killed.
 
 ### Security
 

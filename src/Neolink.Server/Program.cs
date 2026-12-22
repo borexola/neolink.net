@@ -238,6 +238,16 @@ Console.CancelKeyPress += (_, e) =>
         try { shutdown.Cancel(); } catch (ObjectDisposedException) { }
     }
 };
+// docker stop / systemd: the web host swallows SIGTERM and stops only itself, so take it here too.
+using var sigterm = OperatingSystem.IsWindows() ? null
+    : System.Runtime.InteropServices.PosixSignalRegistration.Create(
+        System.Runtime.InteropServices.PosixSignal.SIGTERM, ctx =>
+        {
+            ctx.Cancel = true;
+            if (shutdown.IsCancellationRequested) return;
+            Log.Info("Shutting down...");
+            try { shutdown.Cancel(); } catch (ObjectDisposedException) { }
+        });
 // ProcessExit also fires on exits WE initiated (Ctrl+C, the UI's restart
 // button), by then Main has finished and the `using` has disposed the CTS,
 // so Cancel would throw ObjectDisposedException into the exit handler.
