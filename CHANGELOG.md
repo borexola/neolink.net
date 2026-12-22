@@ -6,6 +6,11 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ## 1.2.9
 
+### Added
+
+- **An optional disk limit for recordings (#93).** With "Delete the oldest footage when a disk runs low" on, set *Disk limit* in Server settings → Recording (or `recording.disk_limit_percent`, 50 to 99) and the oldest footage starts to go once the recordings volume is that full, never today's or yesterday's. Unset, nothing changes.
+- **Days of footage per camera on the Monitor page (#93),** 24/7 and events apart, with the oldest day of each and the archive shown separately.
+
 ### Fixed
 
 - **A camera that puts an empty or non-numeric value in a reply stays connected,** instead of dropping its video, motion and controls and reconnecting.

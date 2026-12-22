@@ -451,6 +451,109 @@ public sealed class EventStore
         return result;
     }
 
+    /// <summary>Days held and the oldest day ("yyyy-MM-dd", null when none).</summary>
+    public sealed record FootageSpan(int Days, string? Oldest);
+
+    /// <summary>One camera folder's footage: 24/7 and events, live and in the archive.</summary>
+    public sealed record FolderFootage(string Folder, FootageSpan Continuous, FootageSpan ArchiveContinuous,
+        FootageSpan Events, FootageSpan ArchiveEvents);
+
+    // Days per camera change slowly. The TTL must outlast the monitor's 60 s poll,
+    // or every poll recomputes.
+    private static readonly TimeSpan FootageCacheTtl = TimeSpan.FromMinutes(5);
+    private readonly object _footageGate = new();
+    private (List<FolderFootage> List, DateTime At)? _footage;
+
+    /// <summary>Days of footage per camera folder (24/7 and events, live and
+    /// archive), sorted by folder. Unfiltered: caller-side permission checks.</summary>
+    public List<FolderFootage> FootageByFolder()
+    {
+        lock (_footageGate)
+            if (_footage is { } c && DateTime.UtcNow - c.At < FootageCacheTtl)
+                return c.List;
+
+        var liveCont = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var archCont = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        bool hasArchive = _archiveRoot != null && !SamePath(_archiveRoot, _root) && !SamePath(_archiveRoot, _clipsRoot); // an archive on the main or clips root is not a separate tier
+        foreach (var root in ContinuousRoots)
+        {
+            var into = hasArchive && SamePath(root, _archiveRoot!) ? archCont : liveCont;
+            foreach (var camDir in SafeDirs(root))
+            {
+                var folder = Path.GetFileName(camDir)!;
+                foreach (var dayDir in SafeDirs(camDir))
+                {
+                    var day = Path.GetFileName(dayDir)!;
+                    if (IsDayName(day) && Directory.Exists(Path.Combine(dayDir, "continuous")))
+                        DaysOf(into, folder).Add(day);
+                }
+            }
+        }
+
+        var liveEvents = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var archEvents = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var archPrefix = hasArchive ? _archiveRoot + Path.DirectorySeparatorChar : null;
+        var eventKeys = new List<(string Camera, DateTime StartUtc, string Dir)>();
+        lock (_gate)
+        {
+            foreach (var (rec, dir) in _byId.Values)
+            {
+                if (rec.Labels is ["wake"]) continue; // a tentative self-wake is not footage
+                eventKeys.Add((rec.Camera, rec.StartUtc, dir));
+            }
+        }
+        foreach (var (camera, startUtc, dir) in eventKeys)
+        {
+            var folder = SafeName(camera);
+            var day = startUtc.ToLocalTime().ToString("yyyy-MM-dd");
+            bool archived = archPrefix != null && dir.StartsWith(archPrefix, StringComparison.OrdinalIgnoreCase);
+            DaysOf(archived ? archEvents : liveEvents, folder).Add(day);
+        }
+
+        var folders = liveCont.Keys.Concat(archCont.Keys).Concat(liveEvents.Keys).Concat(archEvents.Keys)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var result = folders
+            .Select(f => new FolderFootage(f, SpanOf(liveCont, f), SpanOf(archCont, f),
+                SpanOf(liveEvents, f), SpanOf(archEvents, f)))
+            .OrderBy(x => x.Folder, StringComparer.Ordinal)
+            .ToList();
+        lock (_footageGate) _footage = (result, DateTime.UtcNow);
+        return result;
+    }
+
+    private static HashSet<string> DaysOf(Dictionary<string, HashSet<string>> map, string folder)
+    {
+        if (!map.TryGetValue(folder, out var days)) map[folder] = days = new HashSet<string>(StringComparer.Ordinal);
+        return days;
+    }
+
+    private static FootageSpan SpanOf(Dictionary<string, HashSet<string>> map, string folder) =>
+        !map.TryGetValue(folder, out var days) || days.Count == 0
+            ? new FootageSpan(0, null)
+            : new FootageSpan(days.Count, days.Min(StringComparer.Ordinal));
+
+    /// <summary>Configured cameras the caller may see, each with its folder's footage (empty when none), then,
+    /// when <paramref name="showUnclaimed"/>, folders no configured camera claims (renamed or removed cameras).</summary>
+    public static List<(string? Camera, FolderFootage Footage)> FootageForCameras(IReadOnlyList<FolderFootage> all,
+        IEnumerable<string> cameras, Func<string, bool> canSee, bool showUnclaimed)
+    {
+        var names = cameras.ToList();
+        var rows = new List<(string? Camera, FolderFootage Footage)>(names.Count);
+        foreach (var name in names)
+        {
+            if (!canSee(name)) continue;
+            var folder = SafeName(name);
+            var found = all.FirstOrDefault(f => string.Equals(f.Folder, folder, StringComparison.OrdinalIgnoreCase));
+            rows.Add((name, found ?? new FolderFootage(folder, new FootageSpan(0, null),
+                new FootageSpan(0, null), new FootageSpan(0, null), new FootageSpan(0, null))));
+        }
+        if (!showUnclaimed) return rows;
+        var claimed = names.Select(SafeName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in all)
+            if (!claimed.Contains(f.Folder)) rows.Add((null, f));
+        return rows;
+    }
+
     // ------------------------------------------------------------------ continuous recordings
 
     /// <summary>Path for a new continuous-recording segment starting now (creates the day dir).
@@ -1315,10 +1418,28 @@ public sealed class EventStore
     /// <summary>A segment written this recently is the recorder's open file: never freed.</summary>
     internal static TimeSpan OpenSegmentGrace = TimeSpan.FromMinutes(2);
 
+    /// <summary>How long a limit pass waits for the filesystem to report freed space before it is judged.</summary>
+    internal static TimeSpan LimitSettle = TimeSpan.FromSeconds(45);
+    /// <summary>Limit passes freeing less than this are not judged: new recording would swamp them, and a full pass always frees more.</summary>
+    internal static long LimitCheckMinBytes = 2L << 30;
+
+    /// <summary>Pause after the Nth failed judgement in a row: 1, 2, 4, 8, 16, then 24 hours.</summary>
+    internal static TimeSpan LimitPauseLength(int streak) => TimeSpan.FromHours(Math.Min(24, 1 << Math.Clamp(streak - 1, 0, 5)));
+
+    /// <summary>Roots whose limit pass freed space that did not come back (snapshots): paused until then.</summary>
+    private readonly Dictionary<string, DateTime> _limitPausedUntil = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _limitWarned = new(StringComparer.OrdinalIgnoreCase); // one warning per startup
+    private readonly Dictionary<string, (long FreeBefore, long Bytes, DateTime At)> _limitCheck = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _limitPauseStreak = new(StringComparer.OrdinalIgnoreCase);
+    private bool _limitUnmetWarned;
+
     /// <summary>What one pressure pass freed from one root.</summary>
     public sealed record PressureRelief(int Segments, int Events, int ArchivedHalves, long Bytes)
     {
         public bool Any => Bytes > 0 || Segments + Events + ArchivedHalves > 0;
+
+        public PressureRelief Plus(PressureRelief o) =>
+            new(Segments + o.Segments, Events + o.Events, ArchivedHalves + o.ArchivedHalves, Bytes + o.Bytes);
     }
 
     /// <summary>recording.delete_oldest_when_full: every 30 s, a root whose volume is
@@ -1345,9 +1466,41 @@ public sealed class EventStore
         // The archive is never rolled: footage there was kept on purpose, and nothing records to it.
         foreach (var root in Roots.Where(r => _archiveRoot == null || !SamePath(r, _archiveRoot)))
         {
-            if (storage.Pressure(root) is not { } p || p.Free >= p.LowWater)
+            // Judge the last limit pass once the filesystem has had time to report the space.
+            bool settling = false;
+            if (_limitCheck.TryGetValue(root, out var chk))
+            {
+                if (DateTime.UtcNow - chk.At > LimitSettle * 10 + TimeSpan.FromMinutes(10)) _limitCheck.Remove(root); // too old to judge fairly
+                else if (DateTime.UtcNow - chk.At < LimitSettle) settling = true;
+                else if (storage.LimitPressure(root) is { } seen)
+                {
+                    _limitCheck.Remove(root);
+                    if (seen.Free - chk.FreeBefore < chk.Bytes / 2)
+                    {
+                        int streak = _limitPauseStreak[root] = _limitPauseStreak.GetValueOrDefault(root) + 1;
+                        var pause = LimitPauseLength(streak);
+                        _limitPausedUntil[root] = DateTime.UtcNow + pause;
+                        Log.Warn($"Storage: freed {SizeText(chk.Bytes)} on {storage.LabelFor(root)} but only {SizeText(Math.Max(0, seen.Free - chk.FreeBefore))} came back (snapshots?); the disk limit pauses for {pause.TotalHours:0} h");
+                    }
+                    else _limitPauseStreak.Remove(root);
+                }
+            }
+            var p = storage.Pressure(root);
+            var lim = storage.LimitPressure(root);
+            bool belowFloor = p is { } pf && pf.Free < pf.LowWater;
+            bool paused = _limitPausedUntil.TryGetValue(root, out var until) && DateTime.UtcNow < until;
+            if (lim != null) storage.LimitPaused = paused;
+            if (paused) storage.LimitUnmet = false;
+            bool belowLimit = lim is { } lf && lf.Free < lf.LowWater && !paused && !settling;
+            if (!belowFloor && !belowLimit)
             {
                 stuck.Remove(root);
+                if (lim is { } ok && ok.Free >= ok.LowWater)
+                {
+                    storage.LimitUnmet = false;
+                    _limitUnmetWarned = false;
+                    _limitPauseStreak.Remove(root);
+                }
                 continue;
             }
             // Early archiving only helps when the archive is a different volume, and each move
@@ -1355,19 +1508,43 @@ public sealed class EventStore
             Func<long, bool>? archiveCanTake = _archiveRoot == null || storage.LooksSameVolume(root, _archiveRoot)
                 ? null
                 : bytes => storage.Pressure(_archiveRoot) is { } a && a.Free - bytes >= a.LowWater;
-            var relief = FreeOldest(root, p.Target - p.Free,
-                () => storage.Pressure(root) is { } now && now.Free >= p.Target, policyFor, archiveCanTake);
+            long wasFree = p?.Free ?? lim?.Free ?? 0;
+            var relief = new PressureRelief(0, 0, 0, 0);
+            if (belowFloor)
+            {
+                var fp = p!.Value;
+                relief = FreeOldest(root, fp.Target - fp.Free,
+                    () => storage.Pressure(root) is { } now && now.Free >= fp.Target, policyFor, archiveCanTake);
+            }
+            if (!settling && storage.LimitPressure(root) is { } lp && lp.Free < lp.LowWater && !paused)
+            {
+                if (_limitWarned.Add(root))
+                    Log.Warn($"Storage: {storage.LabelFor(root)} is over the {storage.DiskLimitPercent}% limit; freeing about {SizeText(lp.Target - lp.Free)} of the oldest footage");
+                var keepFrom = DateTime.Now.AddDays(-1).ToString("yyyy-MM-dd");
+                var lr = FreeOldest(root, lp.Target - lp.Free,
+                    () => storage.LimitPressure(root) is { } now && now.Free >= lp.Target, policyFor, archiveCanTake, keepFrom);
+                if (lr.Bytes >= LimitCheckMinBytes) _limitCheck[root] = (lp.Free, lr.Bytes, DateTime.UtcNow);
+                bool unmet = lr.Bytes < lp.Target - lp.Free
+                             && storage.LimitPressure(root) is { } still && still.Free < still.LowWater;
+                if (unmet && !_limitUnmetWarned)
+                {
+                    Log.Warn($"Storage: the {storage.DiskLimitPercent}% limit on {storage.LabelFor(root)} can't be met: nothing older than yesterday is left to free there; recording continues");
+                    _limitUnmetWarned = true;
+                }
+                storage.LimitUnmet = unmet;
+                relief = relief.Plus(lr);
+            }
             if (relief.Any)
             {
                 any = true;
                 stuck.Remove(root);
-                Log.Info($"Storage: {storage.LabelFor(root)} was down to {SizeText(p.Free)} free; freed {SizeText(relief.Bytes)} of the oldest footage " +
+                Log.Info($"Storage: {storage.LabelFor(root)} was down to {SizeText(wasFree)} free; freed {SizeText(relief.Bytes)} of the oldest footage " +
                          $"({relief.Segments} 24/7 segment(s), {relief.Events} event(s)" +
                          $"{(relief.ArchivedHalves > 0 ? $", {relief.ArchivedHalves} folder(s) moved to the archive" : "")}), " +
                          $"now {SizeText(storage.Pressure(root)?.Free ?? 0)} free");
             }
-            else
-                lowAndEmpty.Add((root, p.Free));
+            else if (belowFloor)
+                lowAndEmpty.Add((root, p!.Value.Free));
         }
         // Warn once per episode, and not when another root on the same volume made the room.
         foreach (var (root, free) in lowAndEmpty)
@@ -1382,9 +1559,10 @@ public sealed class EventStore
     }
 
     /// <summary>Frees the oldest footage under <paramref name="root"/> (oldest day first; 24/7 segments before
-    /// events) until <paramref name="need"/> bytes are gone or <paramref name="satisfied"/>, whichever comes first.</summary>
+    /// events) until <paramref name="need"/> bytes are gone or <paramref name="satisfied"/>, whichever comes first.
+    /// Days from <paramref name="keepFrom"/> on are never taken.</summary>
     internal PressureRelief FreeOldest(string root, long need, Func<bool> satisfied,
-        Func<string, CameraStoragePolicy> policyFor, Func<long, bool>? archiveCanTake)
+        Func<string, CameraStoragePolicy> policyFor, Func<long, bool>? archiveCanTake, string? keepFrom = null)
     {
         int segments = 0, events = 0, archived = 0;
         long freed = 0;
@@ -1405,6 +1583,7 @@ public sealed class EventStore
                 {
                     var name = Path.GetFileName(dayDir)!;
                     if (exhausted.Contains(name) || !IsDayName(name)) continue;
+                    if (keepFrom != null && string.CompareOrdinal(name, keepFrom) >= 0) continue; // the limit never takes recent days
                     int cmp = day == null ? -1 : string.CompareOrdinal(name, day);
                     if (cmp > 0 || !HasFootage(dayDir)) continue;
                     if (cmp < 0)

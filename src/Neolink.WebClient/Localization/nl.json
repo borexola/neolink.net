@@ -1680,5 +1680,20 @@
  "The GIF file itself still goes along as before.": "Het GIF-bestand zelf gaat nog steeds mee zoals voorheen.",
  "As a link": "Als link",
  "Message and link": "Bericht en link",
- "In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "In dit formaat verschijnt de link alleen waar u {animationUrl} in een header schrijft (onder Geavanceerd tonen). De GIF wordt dan bij de gebeurtenis opgeslagen, en de link opent 24 uur lang zonder aanmelden."
+ "In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "In dit formaat verschijnt de link alleen waar u {animationUrl} in een header schrijft (onder Geavanceerd tonen). De GIF wordt dan bij de gebeurtenis opgeslagen, en de link opent 24 uur lang zonder aanmelden.",
+ "FOOTAGE BY CAMERA": "BEELDEN PER CAMERA",
+ "days of footage kept on disk": "dagen aan beelden op schijf",
+ " (not in the config)": " (niet in de instellingen)",
+ "no footage": "geen beelden",
+ "24/7: {0}, oldest {1}": "24/7: {0}, oudste {1}",
+ "events: {0}, oldest {1}": "gebeurtenissen: {0}, oudste {1}",
+ "archive: 24/7 {0}, events {1}": "archief: 24/7 {0}, gebeurtenissen {1}",
+ "limit {0}%": "limiet {0}%",
+ "limit paused": "limiet gepauzeerd",
+ "limit can't be met": "limiet niet haalbaar",
+ "Disk limit (% of the recordings volume used, blank = only when nearly full)": "Schijflimiet (procent van het opnamevolume in gebruik, leeg = pas als het bijna vol is)",
+ "With the switch above on, the oldest footage starts to go once the recordings volume is this full, counting every file on it. It covers the main storage path only, never the archive or the fast tier, and never deletes today's or yesterday's footage. Set the retention values to 0 to let the limit alone decide how much is kept. Takes effect after a restart.": "Met de schakelaar hierboven aan vallen de oudste beelden weg zodra het opnamevolume zo vol is, waarbij elk bestand erop meetelt. Het geldt alleen voor het hoofdopslagpad, nooit voor het archief of de snelle laag, en beelden van vandaag en gisteren worden nooit verwijderd. Zet de bewaartermijnen op 0 om alleen de limiet te laten bepalen hoeveel blijft. Werkt na een herstart.",
+ "The recordings volume is {0}% used. After the restart, about {1} of the oldest footage will be deleted to bring it under {2}% (today's and yesterday's footage is kept).": "Het opnamevolume is voor {0}% in gebruik. Na de herstart wordt ongeveer {1} aan de oudste beelden verwijderd om onder {2}% te komen (beelden van vandaag en gisteren blijven).",
+ "I understand, free it": "Ik begrijp het, maak ruimte",
+ "Confirm the footage deletion under Disk limit first": "Bevestig eerst het verwijderen van beelden onder Schijflimiet"
 }

@@ -2364,6 +2364,22 @@
                             <div class="notice small">
                                 @T["When a recording disk runs low on space, the oldest day of footage goes first (24/7 segments before event clips, across all cameras) until there is room again, so recording never stops. Cameras with the Archive switch on have theirs moved to the archive instead. Retention by age still applies. Takes effect after a restart."]
                             </div>
+                            @AdminField(T["Disk limit (% of the recordings volume used, blank = only when nearly full)"], "recording.diskLimitPercent", "number",
+                                AdminIntError("recording.diskLimitPercent", 50, 99),
+                                disabled: !AdminBool("recording.deleteOldestWhenFull") && AdminIntError("recording.diskLimitPercent", 50, 99) == null)
+                            <div class="notice small">
+                                @T["With the switch above on, the oldest footage starts to go once the recordings volume is this full, counting every file on it. It covers the main storage path only, never the archive or the fast tier, and never deletes today's or yesterday's footage. Set the retention values to 0 to let the limit alone decide how much is kept. Takes effect after a restart."]
+                            </div>
+                            @if (DiskLimitWarning is { } dlw)
+                            {
+                                <div class="notice warn small">
+                                    @dlw
+                                    @if (_diskLimitAck != DiskLimitStaged)
+                                    {
+                                        <button class="chip chip-danger" @onclick="() => _diskLimitAck = DiskLimitStaged">@T["I understand, free it"]</button>
+                                    }
+                                </div>
+                            }
                             <div class="campanel-divider"></div>
                             @AdminToggle(T["Encrypt footage"], "recording.encrypt")
                             <div class="notice small">
@@ -5950,6 +5966,62 @@
     private bool _adminHasRecording;
     private bool _adminHasMqtt;
     private ApiKeyInfo? _adminEnc;
+    /// <summary>The main recordings volume from GET /api/storage, for the disk-limit
+    /// warning; null when recording is off, the server is older or the call failed.</summary>
+    private ApiStorageLocation? _adminMainStorage;
+    /// <summary>The disk-limit warning the admin confirmed, keyed by the staged limit.</summary>
+    private int? _diskLimitAck;
+    /// <summary>The limit as it will be after a save, when the delete-oldest switch is on; else null.</summary>
+    private int? DiskLimitStaged =>
+        AdminBool("recording.deleteOldestWhenFull") && int.TryParse(AdminValue("recording.diskLimitPercent").Trim(), out var p) && p is >= 50 and <= 99 ? p : null;
+    /// <summary>A bad disk limit blocks a save only when it was edited: one already in the file is ignored by the server.</summary>
+    private string? DiskLimitError =>
+        AdminValue("recording.diskLimitPercent") != AdminRawValue("recording.diskLimitPercent")
+            ? AdminIntError("recording.diskLimitPercent", 50, 99) : null;
+    /// <summary>A save that would make the limit start deleting at the next restart: shown with a size estimate.</summary>
+    private string? DiskLimitWarning
+    {
+        get
+        {
+            if (DiskLimitStaged is not { } pct || _adminMainStorage is not { Online: true, TotalBytes: > 0 } m) return null;
+            bool changed = AdminValue("recording.diskLimitPercent") != AdminRawValue("recording.diskLimitPercent")
+                || AdminValue("recording.deleteOldestWhenFull") != AdminRawValue("recording.deleteOldestWhenFull");
+            if (!changed) return null;
+            // A looser limit than the running one frees nothing new (unless it is paused: a restart forgets that).
+            if (m.LimitPercent is { } running && pct >= running && !m.LimitPaused) return null;
+            long floor = Math.Clamp(m.TotalBytes / 50, 2L << 30, 20L << 30);
+            long low = Math.Max(m.TotalBytes / 100 * (100 - pct), floor);
+            if (m.FreeBytes >= low) return null;
+            long free = low + floor - m.FreeBytes;
+            return T.F("The recordings volume is {0}% used. After the restart, about {1} of the oldest footage will be deleted to bring it under {2}% (today's and yesterday's footage is kept).",
+                $"{m.UsedPercent:0}", SizeText(free), pct);
+        }
+    }
+
+    /// <summary>Bytes as the monitor's card text: the same tiers and rounding.</summary>
+    private static string SizeText(long v) => v switch
+    {
+        >= 1024L * 1024 * 1024 * 1024 => $"{v / (1024.0 * 1024 * 1024 * 1024):0.##} TB",
+        >= 1024 * 1024 * 1024 => $"{v / (1024.0 * 1024 * 1024):0.#} GB",
+        >= 1024 * 1024 => $"{v / (1024.0 * 1024):0} MB",
+        _ => $"{v / 1024.0:0} KB",
+    };
+
+    /// <summary>The main volume's capacity, for the disk-limit warning only. An
+    /// older server or recording off leaves it null, which means no warning.</summary>
+    private async Task FetchAdminStorageAsync()
+    {
+        _adminMainStorage = null;
+        try
+        {
+            using var res = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/storage"));
+            if (!res.IsSuccessStatusCode) return;
+            var rows = await res.Content.ReadFromJsonAsync<List<ApiStorageLocation>>();
+            _adminMainStorage = rows?.FirstOrDefault(l => l.Role == "main");
+        }
+        catch { /* no reading: the disk-limit warning stays hidden */ }
+    }
+
     /// <summary>Footage encryption is active on the server (from /api/features):
     /// the brand dot renders as a padlock so everyone can see it at a glance.</summary>
     private bool _footageEncrypted;
@@ -5970,6 +6042,7 @@
         _adminConfig = null;
         _confirmRestart = false;
         _adminEdits.Clear();
+        _diskLimitAck = null;
         _adminCams = null; _camEdit = null; _camTestResult = null; _camDeleteConfirm = null;
         _notif = null; _notifStatus = null; _notifPassword = ""; _webhookToken = ""; _telegramToken = "";
         _emailTestStatus = null; _webhookTestStatus = null; _tgConnectStatus = null;
@@ -6059,6 +6132,7 @@
             _adminWriteProblem = cfg.WriteProblem;
             _adminConfigPath = cfg.Path;
             _adminEnc = cfg.Encryption;
+            await FetchAdminStorageAsync();
             _adminHasRecording = cfg.Settings.TryGetProperty("recording", out var r)
                 && r.ValueKind == JsonValueKind.Object;
             _adminHasMqtt = cfg.Settings.TryGetProperty("mqtt", out var m)
@@ -6928,12 +7002,16 @@
         ?? AdminIntError("recording.segmentMinutes", 1, 120)
         ?? AdminIntError("recording.maxSegmentSizeMb", 8, 8192)
         ?? AdminIntError("recording.continuousRetentionDays", 0, 36500)
+        ?? DiskLimitError
         ?? AdminMqttBrokerError() ?? AdminIntError("mqtt.port", 1, 65535)
         ?? AdminIntError("mqtt.keepAlive", 5, 3600)
         ?? AdminIntError("mqtt.maxPacketBytes", 1024, 268_435_455)
-        ?? AdminIntError("mqtt.statsInterval", 5, 86400, alsoAllowed: 0);
+        ?? AdminIntError("mqtt.statsInterval", 5, 86400, alsoAllowed: 0)
+        ?? (DiskLimitWarning != null && _diskLimitAck != DiskLimitStaged
+            ? T["Confirm the footage deletion under Disk limit first"] : null);
 
-    private RenderFragment AdminField(string label, string path, string type, string? error = null) => builder =>
+    private RenderFragment AdminField(string label, string path, string type, string? error = null,
+        bool disabled = false) => builder =>
     {
         // "edited" once the field differs from the saved file: highlights the input
         // and (via AdminPendingCount) drives the header badge + footer note live.
@@ -6952,13 +7030,14 @@
         // oninput (not onchange) so the unsaved signal appears as you type, not on blur.
         builder.AddAttribute(9, "oninput",
             EventCallback.Factory.Create<ChangeEventArgs>(this, e => _adminEdits[path] = e.Value?.ToString() ?? ""));
+        if (disabled) builder.AddAttribute(10, "disabled", true);
         builder.CloseElement();
         builder.CloseElement();
         if (error != null)
         {
-            builder.OpenElement(10, "div");
-            builder.AddAttribute(11, "class", "field-error");
-            builder.AddContent(12, error);
+            builder.OpenElement(11, "div");
+            builder.AddAttribute(12, "class", "field-error");
+            builder.AddContent(13, error);
             builder.CloseElement();
         }
     };
@@ -7133,6 +7212,8 @@
                 case "recording.segmentMinutes": rec["segmentMinutes"] = Int(path); break;
                 // Blank clears the override: -1 asks the server to remove the key.
                 case "recording.continuousRetentionDays": rec["continuousRetentionDays"] = Int(path) ?? -1; break;
+                // Blank removes the limit: -1 asks the server to drop the key.
+                case "recording.diskLimitPercent": rec["diskLimitPercent"] = Int(path) ?? -1; break;
                 case "recording.encrypt": rec["encrypt"] = AdminBool(path); break;
                 case "recording.clipsPath": rec["clipsPath"] = AdminValue(path); break;
                 case "recording.archivePath": rec["archivePath"] = AdminValue(path); break;
@@ -7175,6 +7256,7 @@
                 return false;
             }
             _adminEdits.Clear();
+            _diskLimitAck = null;
             await OpenServerSettingsAsync(); // reload the saved state
             _adminStatus = T["Saved. Restart the service to apply the changes."];
             return true;
@@ -7191,6 +7273,7 @@
     private void DiscardServerSettings()
     {
         _adminEdits.Clear();
+        _diskLimitAck = null;
         _adminError = null;
         _adminStatus = T["Changes discarded."];
     }

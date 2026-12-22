@@ -239,7 +239,14 @@ public sealed record ApiStorageState(string Label, double UsedPercent, bool Full
 /// filling); both null when talking to an older server.</summary>
 public sealed record ApiStorageLocation(string Role, string Label, string Path,
     long TotalBytes, long FreeBytes, double UsedPercent, bool Online, bool Warn, bool Full,
-    string? ForecastState = null, double? ForecastDays = null, bool Rolling = false);
+    string? ForecastState = null, double? ForecastDays = null, bool Rolling = false,
+    int? LimitPercent = null, long? LimitFreeBytes = null, bool LimitUnmet = false, bool LimitPaused = false);
+
+/// <summary>GET /api/storage/cameras: days of footage one camera folder holds
+/// (24/7 and events, live and archive); Camera is null for a folder no configured camera claims.</summary>
+public sealed record ApiCameraFootage(string? Camera, string Folder, int ContinuousDays, string? ContinuousOldest,
+    int ArchiveContinuousDays, string? ArchiveContinuousOldest, int EventDays, string? EventOldest,
+    int ArchiveEventDays, string? ArchiveEventOldest);
 
 /// <summary>GET /api/admin/config, the editable server settings, plus the live
 /// footage-encryption key report (source, one-way fingerprint, never the key).</summary>

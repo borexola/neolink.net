@@ -4637,6 +4637,347 @@ public static class SelfTest
             }
         });
 
+        Test("disk pressure: an optional disk limit frees the oldest footage earlier, never the last two days", () =>
+        {
+            const long GB = 1024L * 1024 * 1024;
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            var main = Path.Combine(dir, "main");
+            void Seg(string root, string cam, string day, string name, int bytes)
+            {
+                var p = Path.Combine(root, cam, day, "continuous", name);
+                Directory.CreateDirectory(Path.GetDirectoryName(p)!);
+                File.WriteAllBytes(p, new byte[bytes]);
+                File.SetLastWriteTimeUtc(p, DateTime.UtcNow.AddHours(-1)); // closed: fair game
+            }
+            var plain = new Recording.EventStore.CameraStoragePolicy(7, 7);
+            Recording.EventStore.CameraStoragePolicy Plain(string _) => plain;
+            var settleWas = Recording.EventStore.LimitSettle;
+            var minWas = Recording.EventStore.LimitCheckMinBytes;
+            Recording.EventStore.LimitSettle = TimeSpan.Zero;
+            Recording.EventStore.LimitCheckMinBytes = 0; // the tests free 1000-byte files
+            try
+            {
+                // Backoff: each failed judgement in a row pauses the limit for longer.
+                AssertEq(Recording.EventStore.LimitPauseLength(1), TimeSpan.FromHours(1));
+                AssertEq(Recording.EventStore.LimitPauseLength(2), TimeSpan.FromHours(2));
+                AssertEq(Recording.EventStore.LimitPauseLength(3), TimeSpan.FromHours(4));
+                AssertEq(Recording.EventStore.LimitPauseLength(5), TimeSpan.FromHours(16));
+                AssertEq(Recording.EventStore.LimitPauseLength(6), TimeSpan.FromHours(24));
+                AssertEq(Recording.EventStore.LimitPauseLength(10), TimeSpan.FromHours(24));
+
+                // Thresholds: the limit raises the main volume's floor to its own
+                // free-space need; the near-full thresholds stay as they were.
+                foreach (long total in new[] { 64 * GB, 1024 * GB, 8192 * GB, 100 * 1024 * GB })
+                {
+                    var bare = new Recording.StorageLocations(
+                        new Config.RecordingConfig { Path = main, DeleteOldestWhenFull = true },
+                        probe: _ => (total, total / 2));
+                    Assert(bare.DiskLimitPercent == null && bare.LimitPressure(main) == null,
+                        "no limit configured: no limit reading");
+                    AssertEq(bare.Pressure(main)!.Value, (total / 2,
+                        Recording.StorageLocations.PressureLowWater(total),
+                        Recording.StorageLocations.PressureTarget(total)));
+                    foreach (int? bad in new int?[] { 40, 100 })
+                    {
+                        var ignored = new Recording.StorageLocations(
+                            new Config.RecordingConfig
+                                { Path = main, DeleteOldestWhenFull = true, DiskLimitPercent = bad },
+                            probe: _ => (total, total / 2));
+                        Assert(ignored.DiskLimitPercent == null && ignored.LimitPressure(main) == null,
+                            $"a {bad}% limit is out of range and ignored");
+                    }
+                    var off = new Recording.StorageLocations(
+                        new Config.RecordingConfig
+                            { Path = main, DeleteOldestWhenFull = false, DiskLimitPercent = 85 },
+                        probe: _ => (total, total / 2));
+                    Assert(off.DiskLimitPercent == null && off.LimitPressure(main) == null,
+                        "the limit only works with delete_oldest_when_full on");
+                    var limited = new Recording.StorageLocations(
+                        new Config.RecordingConfig
+                            { Path = main, DeleteOldestWhenFull = true, DiskLimitPercent = 85 },
+                        probe: _ => (total, total / 2));
+                    long low = Math.Max(total / 100 * 15, Recording.StorageLocations.PressureLowWater(total));
+                    AssertEq(limited.DiskLimitPercent, 85);
+                    AssertEq(limited.LimitPressure(main)!.Value.LowWater, low);
+                    AssertEq(limited.LimitPressure(main)!.Value.Target,
+                        low + Recording.StorageLocations.PressureLowWater(total));
+                    AssertEq(limited.Pressure(main)!.Value, (total / 2,
+                        Recording.StorageLocations.PressureLowWater(total),
+                        Recording.StorageLocations.PressureTarget(total)));
+                    Assert(limited.LimitPressure(main)!.Value.Target - limited.LimitPressure(main)!.Value.LowWater >= minWas,
+                        "a full limit pass is always big enough to be judged");
+                    // Only the main volume rolls to the limit: the other tiers never see it.
+                    var tiers = new Recording.StorageLocations(
+                        new Config.RecordingConfig
+                        {
+                            Path = main, ClipsPath = Path.Combine(dir, "clips"),
+                            ArchivePath = Path.Combine(dir, "arch"),
+                            DeleteOldestWhenFull = true, DiskLimitPercent = 85,
+                        },
+                        probe: _ => (total, total / 2));
+                    Assert(tiers.LimitPressure(Path.Combine(dir, "clips")) == null
+                           && tiers.LimitPressure(Path.Combine(dir, "arch")) == null,
+                        "a clips or archive volume is never limited");
+                }
+
+                // At 90% used with an 85% limit the oldest footage goes; the probe
+                // "returns" a GiB per deleted segment until the limit is met again.
+                var live = Path.Combine(dir, "live");
+                string yesterday = DateTime.Now.AddDays(-1).ToString("yyyy-MM-dd");
+                string today = DateTime.Now.ToString("yyyy-MM-dd");
+                Seg(live, "cam1", "2020-01-01", "00-00-00.mp4", 1000);
+                Seg(live, "cam1", "2020-01-02", "00-00-00.mp4", 1000);
+                Seg(live, "cam1", yesterday, "00-00-00.mp4", 1000);
+                Seg(live, "cam1", today, "00-00-00.mp4", 1000);
+                var store = new Recording.EventStore(live);
+                store.Load();
+                int Gone() => new[] { "2020-01-01", "2020-01-02" }.Count(d =>
+                    !File.Exists(Path.Combine(live, "cam1", d, "continuous", "00-00-00.mp4")));
+                long extra = 0; // what other files give back to the volume
+                var limitLocs = new Recording.StorageLocations(
+                    new Config.RecordingConfig
+                        { Path = live, DeleteOldestWhenFull = true, DiskLimitPercent = 85 },
+                    probe: _ => (100 * GB, 10 * GB + Gone() * GB + extra)); // floor 2 GiB, limit floor 15 GiB
+                Assert(store.RelievePressure(limitLocs, Plain, new HashSet<string>(StringComparer.OrdinalIgnoreCase)),
+                    "the limit frees the oldest footage");
+                if (DateTime.Now.ToString("yyyy-MM-dd") != today) return; // midnight passed mid-test
+                AssertEq(Gone(), 2);
+                Assert(limitLocs.LimitUnmet, "2 KB against a GiB-sized need: the limit is not met");
+                Assert(File.Exists(Path.Combine(live, "cam1", yesterday, "continuous", "00-00-00.mp4"))
+                       && File.Exists(Path.Combine(live, "cam1", today, "continuous", "00-00-00.mp4")),
+                    "the limit never takes the last two days");
+                Assert(!store.RelievePressure(limitLocs, Plain, new HashSet<string>(StringComparer.OrdinalIgnoreCase))
+                       && limitLocs.LimitUnmet,
+                    "with only the last two days left the limit can't be met and nothing more goes");
+                extra = 10 * GB; // room appears from elsewhere: the limit is met again
+                Assert(!store.RelievePressure(limitLocs, Plain, new HashSet<string>(StringComparer.OrdinalIgnoreCase))
+                       && !limitLocs.LimitUnmet,
+                    "the unmet flag clears once the volume is back under the limit");
+
+                // Freed space that never shows up as free space (snapshots on the same
+                // volume): the limit pauses for an hour instead of deleting forever.
+                var snap = Path.Combine(dir, "snap");
+                Seg(snap, "cam1", "2020-01-01", "00-00-00.mp4", 1000);
+                var snapStore = new Recording.EventStore(snap);
+                var snapLocs = new Recording.StorageLocations(
+                    new Config.RecordingConfig
+                        { Path = snap, DeleteOldestWhenFull = true, DiskLimitPercent = 85 },
+                    probe: _ => (100 * GB, 10 * GB)); // constant: the deletions never register
+                Assert(snapStore.RelievePressure(snapLocs, Plain, new HashSet<string>(StringComparer.OrdinalIgnoreCase)),
+                    "the first limit pass frees what it can");
+                Assert(!File.Exists(Path.Combine(snap, "cam1", "2020-01-01", "continuous", "00-00-00.mp4")),
+                    "the first pass freed the old segment");
+                Seg(snap, "cam1", "2020-01-01", "01-00-00.mp4", 1000);
+                Assert(!snapStore.RelievePressure(snapLocs, Plain, new HashSet<string>(StringComparer.OrdinalIgnoreCase))
+                       && File.Exists(Path.Combine(snap, "cam1", "2020-01-01", "continuous", "01-00-00.mp4")),
+                    "while the limit is paused nothing further is deleted");
+                Assert(snapLocs.LimitPaused, "the paused state is reported for the volume");
+                Assert(!snapLocs.LimitUnmet, "a paused limit does not keep claiming it can't be met");
+
+                // Space that shows up late (a filesystem that frees asynchronously) is not
+                // a snapshot: the pass after the settle window judges the earlier one.
+                var lag = Path.Combine(dir, "lag");
+                long reported = 10 * GB;
+                Seg(lag, "cam1", "2020-01-01", "00-00-00.mp4", 1000);
+                Seg(lag, "cam1", "2020-01-02", "00-00-00.mp4", 1000);
+                var lagStore = new Recording.EventStore(lag);
+                var lagLocs = new Recording.StorageLocations(
+                    new Config.RecordingConfig
+                        { Path = lag, DeleteOldestWhenFull = true, DiskLimitPercent = 85 },
+                    probe: _ => (100 * GB, reported));
+                var lagStuck = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                Assert(lagStore.RelievePressure(lagLocs, Plain, lagStuck),
+                    "the first pass frees what it can even while the reading lags");
+                Assert(!File.Exists(Path.Combine(lag, "cam1", "2020-01-01", "continuous", "00-00-00.mp4")),
+                    "the oldest segment went on the first pass");
+                // 2 KB of everything the limit asked for, still under its floor: honestly unmet.
+                Assert(lagLocs.LimitUnmet, "a pass that could not come near the need reports it unmet");
+
+                // Inside the settle window nothing is judged and the limit does not run at all.
+                Recording.EventStore.LimitSettle = TimeSpan.FromHours(1);
+                Seg(lag, "cam1", "2020-01-01", "01-00-00.mp4", 1000);
+                Assert(!lagStore.RelievePressure(lagLocs, Plain, lagStuck) && !lagLocs.LimitPaused,
+                    "while the freed space is still settling the limit waits");
+                Assert(File.Exists(Path.Combine(lag, "cam1", "2020-01-01", "continuous", "01-00-00.mp4")),
+                    "and nothing is freed during the settle window");
+
+                // Judged after the settle window: the space did come back, so no pause.
+                Recording.EventStore.LimitSettle = TimeSpan.Zero;
+                reported = 12 * GB; // the space the first pass freed finally shows up
+                Assert(lagStore.RelievePressure(lagLocs, Plain, lagStuck) && !lagLocs.LimitPaused,
+                    "late-arriving free space does not pause the limit");
+                Assert(!File.Exists(Path.Combine(lag, "cam1", "2020-01-01", "continuous", "01-00-00.mp4")),
+                    "and the next pass keeps freeing while the limit is still short");
+
+                // A pass that freed next to nothing is never judged: new recording would
+                // swamp its "gain" and every small pass would look like a snapshot problem.
+                var small = Path.Combine(dir, "small");
+                Seg(small, "cam1", "2020-01-01", "00-00-00.mp4", 1000);
+                var smallStore = new Recording.EventStore(small);
+                var smallLocs = new Recording.StorageLocations(
+                    new Config.RecordingConfig
+                        { Path = small, DeleteOldestWhenFull = true, DiskLimitPercent = 85 },
+                    probe: _ => (100 * GB, 10 * GB)); // constant: the deletions never register
+                Recording.EventStore.LimitCheckMinBytes = 1L << 30;
+                var smallStuck = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                Assert(smallStore.RelievePressure(smallLocs, Plain, smallStuck),
+                    "a small pass still frees what it can");
+                Seg(small, "cam1", "2020-01-01", "01-00-00.mp4", 1000);
+                Assert(smallStore.RelievePressure(smallLocs, Plain, smallStuck) && !smallLocs.LimitPaused
+                       && !File.Exists(Path.Combine(small, "cam1", "2020-01-01", "continuous", "01-00-00.mp4")),
+                    "a pass under the size guard is never judged, so it never pauses");
+                Recording.EventStore.LimitCheckMinBytes = 0;
+
+                // Settling also holds the limit back when the near-full floor pass ran in
+                // the same pass: only the floor pass frees, the limit adds nothing.
+                var stl = Path.Combine(dir, "settle");
+                var stlSegs = Enumerable.Range(0, 6).Select(i => $"0{i}-00-00.mp4").ToArray();
+                void StlAdd() { foreach (var n in stlSegs) Seg(stl, "cam1", "2020-01-01", n, 1000); }
+                int StlGone() => stlSegs.Count(n => !File.Exists(Path.Combine(stl, "cam1", "2020-01-01", "continuous", n)));
+                StlAdd();
+                var stlStore = new Recording.EventStore(stl);
+                var stlLocs = new Recording.StorageLocations(
+                    new Config.RecordingConfig
+                        { Path = stl, DeleteOldestWhenFull = true, DiskLimitPercent = 85 },
+                    probe: _ => (100 * GB, GB + StlGone() * GB)); // floor 2/target 4 GiB, limit floor 15 GiB
+                var stlStuck = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                Assert(stlStore.RelievePressure(stlLocs, Plain, stlStuck) && StlGone() == 6,
+                    "with nothing settling, floor and limit passes empty the old footage");
+                StlAdd(); // the same shortage again, this time with a pass still settling
+                Recording.EventStore.LimitSettle = TimeSpan.FromHours(1);
+                Assert(stlStore.RelievePressure(stlLocs, Plain, stlStuck) && StlGone() == 3
+                       && !stlLocs.LimitPaused,
+                    "while settling, only the floor pass frees (3 GiB back to its target), the limit adds nothing");
+                Recording.EventStore.LimitSettle = TimeSpan.Zero;
+
+                // The near-full safety net is untouched by a limit: today's footage still
+                // goes when the volume drops under the 2 GiB floor.
+                var net = Path.Combine(dir, "net");
+                Seg(net, "cam1", today, "00-00-00.mp4", 1000);
+                var netStore = new Recording.EventStore(net);
+                var netLocs = new Recording.StorageLocations(
+                    new Config.RecordingConfig
+                        { Path = net, DeleteOldestWhenFull = true, DiskLimitPercent = 85 },
+                    probe: _ => (100 * GB, 3 * GB / 2)); // under the 2 GiB floor
+                Assert(netStore.RelievePressure(netLocs, Plain, new HashSet<string>(StringComparer.OrdinalIgnoreCase)),
+                    "the floor pass still runs under a limit");
+                Assert(!File.Exists(Path.Combine(net, "cam1", today, "continuous", "00-00-00.mp4")),
+                    "the floor pass still takes today's footage");
+
+                // Config: both spellings load; an out-of-range value is no error.
+                var cfgJson = Path.Combine(dir, "c.json");
+                File.WriteAllText(cfgJson, $$"""
+                    { "cameras": [], "recording": { "path": {{System.Text.Json.JsonSerializer.Serialize(dir)}}, "diskLimitPercent": 85 } }
+                    """);
+                AssertEq(Config.NeolinkConfig.Load(cfgJson).Recording!.DiskLimitPercent, 85);
+                var cfgToml = Path.Combine(dir, "c.toml");
+                File.WriteAllText(cfgToml, $"[recording]\npath = \"{dir.Replace("\\", "\\\\")}\"\ndisk_limit_percent = 85\n");
+                AssertEq(Config.NeolinkConfig.Load(cfgToml).Recording!.DiskLimitPercent, 85);
+                File.WriteAllText(cfgJson, $$"""
+                    { "cameras": [], "recording": { "path": {{System.Text.Json.JsonSerializer.Serialize(dir)}}, "diskLimitPercent": 5 } }
+                    """);
+                AssertEq(Config.NeolinkConfig.Load(cfgJson).Recording!.DiskLimitPercent, 5);
+            }
+            finally
+            {
+                Recording.EventStore.LimitSettle = settleWas;
+                Recording.EventStore.LimitCheckMinBytes = minWas;
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
+        Test("footage by camera: days of 24/7 and events per folder, live and archive, and who sees which", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            var main = Path.Combine(dir, "main");
+            var arch = Path.Combine(dir, "archive");
+            try
+            {
+                void Seg(string root, string cam, string day, string name)
+                {
+                    var p = Path.Combine(root, cam, day, "continuous", name);
+                    Directory.CreateDirectory(Path.GetDirectoryName(p)!);
+                    File.WriteAllBytes(p, new byte[10]);
+                }
+                void Ev(string root, string cam, string day, string folder, string startUtc, string labels)
+                {
+                    var p = Path.Combine(root, cam, day, "detections", folder);
+                    Directory.CreateDirectory(p);
+                    File.WriteAllText(Path.Combine(p, "event.json"),
+                        $$"""{"id":"{{cam}}~{{day}}~{{folder}}","camera":"{{cam}}","startUtc":"{{startUtc}}","endUtc":"{{startUtc}}","labels":{{labels}}}""");
+                }
+                // Days are read off the event's own start, in server-local time.
+                string DayOf(int dayOfMonth) => new DateTime(2026, 1, dayOfMonth, 12, 0, 0, DateTimeKind.Utc)
+                    .ToLocalTime().ToString("yyyy-MM-dd");
+
+                // cam1: 24/7 on three live days + one archive day, events on two live
+                // days + one archive day, plus a wake-only event that must not count.
+                const string c1 = "2026-01-01", c2 = "2026-01-02", c5 = "2026-01-05";
+                Seg(main, "cam1", c1, "00-00-00.mp4");
+                Seg(main, "cam1", c2, "00-00-00.mp4");
+                Seg(main, "cam1", c5, "00-00-00.mp4");
+                Seg(arch, "cam1", "2026-02-01", "00-00-00.mp4");
+                Ev(main, "cam1", DayOf(1), "010000-aaaa", "2026-01-01T12:00:00Z", """["person"]""");
+                Ev(main, "cam1", DayOf(2), "010000-bbbb", "2026-01-02T12:00:00Z", """["person"]""");
+                Ev(arch, "cam1", DayOf(3), "010000-cccc", "2026-01-03T12:00:00Z", """["vehicle"]""");
+                Ev(main, "cam1", DayOf(4), "010000-dddd", "2026-01-04T12:00:00Z", """["wake"]""");
+                // A folder no configured camera claims (a renamed or removed camera).
+                Seg(main, "old cam", c1, "00-00-00.mp4");
+                Seg(main, "old cam", c2, "00-00-00.mp4");
+
+                var store = new Recording.EventStore(main, archiveRoot: arch);
+                store.Load();
+                var all = store.FootageByFolder();
+                AssertEq(string.Join(",", all.Select(f => f.Folder)), "cam1,old cam");
+                var cam1 = all.First(f => f.Folder == "cam1");
+                AssertEq(cam1.Continuous, new Recording.EventStore.FootageSpan(3, c1));
+                AssertEq(cam1.ArchiveContinuous, new Recording.EventStore.FootageSpan(1, "2026-02-01"));
+                AssertEq(cam1.Events, new Recording.EventStore.FootageSpan(2, DayOf(1)));
+                AssertEq(cam1.ArchiveEvents, new Recording.EventStore.FootageSpan(1, DayOf(3)));
+                AssertEq(all.First(f => f.Folder == "old cam").Continuous.Days, 2);
+
+                // A second instance (a restart) re-walks the same roots: equal content,
+                // not the cached object.
+                var again = store.FootageByFolder();
+                Assert(ReferenceEquals(all, again), "a second call inside the cache window is the same list");
+                var fresh = new Recording.EventStore(main, archiveRoot: arch);
+                fresh.Load();
+                var freshAll = fresh.FootageByFolder();
+                Assert(!ReferenceEquals(all, freshAll) && freshAll.SequenceEqual(all),
+                    "a new store computes its own copy");
+
+                // An archive_path equal to the main path is not a separate tier: nothing
+                // counts as archive, everything stays live.
+                var sameRoot = new Recording.EventStore(main, archiveRoot: main);
+                sameRoot.Load();
+                var same1 = sameRoot.FootageByFolder().First(f => f.Folder == "cam1");
+                Assert(same1.Continuous.Days > 0 && same1.Events.Days > 0
+                       && same1.ArchiveContinuous.Days == 0 && same1.ArchiveEvents.Days == 0,
+                    "an archive on the main root counts no day as archived");
+
+                var rows = Recording.EventStore.FootageForCameras(all, new[] { "cam1", "cam2" },
+                    _ => true, showUnclaimed: true);
+                AssertEq(string.Join(",", rows.Select(r => r.Camera ?? "unclaimed:" + r.Footage.Folder)),
+                    "cam1,cam2,unclaimed:old cam");
+                var cam2 = rows[1].Footage;
+                AssertEq(cam2.Folder, "cam2");
+                Assert(cam2.Continuous.Days == 0 && cam2.Continuous.Oldest == null
+                       && cam2.ArchiveContinuous.Days == 0 && cam2.ArchiveEvents.Days == 0
+                       && cam2.Events.Days == 0, "a camera with no footage gets an all-empty row");
+                Assert(rows[2].Camera == null && rows[2].Footage.Folder == "old cam",
+                    "an unclaimed folder arrives with no camera");
+
+                var limited = Recording.EventStore.FootageForCameras(all, new[] { "cam1", "cam2" },
+                    name => name == "cam1", showUnclaimed: false);
+                AssertEq(limited.Count, 1);
+                AssertEq(limited[0].Camera, "cam1");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
         Test("storage forecast: fill projection, steady state, persistence", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
@@ -4689,6 +5030,35 @@ public static class SelfTest
 
                 // Unknown path (or a location with no samples) stays "measuring".
                 AssertEq(fc.Forecast(Path.Combine(dir, "nope")).State, "measuring");
+
+                // With a disk limit the projection counts down to the limit's floor,
+                // or to FULL once already past it.
+                var dir3 = Path.Combine(dir, "state3");
+                Directory.CreateDirectory(dir3);
+                long limFree = 40 * GB;
+                var limLocs = new Recording.StorageLocations(
+                    new Config.RecordingConfig
+                        { Path = Path.Combine(dir, "rec3"), DeleteOldestWhenFull = true, DiskLimitPercent = 85 },
+                    probe: _ => (100 * GB, limFree)); // limit floor 15 GB of the 100 GB volume
+                var limFc = new Recording.StorageForecast(limLocs, dir3, () => now);
+                var limPath = limLocs.MainRoot;
+                limFc.SampleNow(); // 40 GB free
+                foreach (var (endFree, hours) in new (long, double)[] { (35, 12), (30, 12), (25, 12), (20, 12) })
+                {
+                    now = now.AddHours(hours);
+                    limFree = endFree * GB; // a steady 10 GB/day
+                    limFc.SampleNow();
+                }
+                var (limState, limDays) = limFc.Forecast(limPath);
+                AssertEq(limState, "filling");
+                Assert(limDays is > 0.45 and < 0.55, $"projected {limDays:0.00} days to the limit floor, expected ≈0.5");
+                now = now.AddHours(12); limFree = 15 * GB;
+                limFc.SampleNow();
+                now = now.AddHours(7.2); limFree = 12 * GB; // past the limit
+                limFc.SampleNow();
+                var (limState2, limDays2) = limFc.Forecast(limPath);
+                AssertEq(limState2, "filling");
+                Assert(limDays2 is > 1.0 and < 1.2, $"projected {limDays2:0.00} days to the full threshold, expected ≈1.1");
             }
             finally
             {
@@ -13237,6 +13607,18 @@ public static class SelfTest
                 AdminPut("""{"recording":{"continuousRetentionDays":-1}}""", 200);
                 Assert(!File.ReadAllText(Path.Combine(dir, "config.json")).Contains("continuous_retention_days"),
                     "-1 removes the continuous retention override");
+                // Disk limit: 50-99 or removed by a negative value.
+                AdminPut("""{"recording":{"diskLimitPercent":85}}""", 200);
+                Assert(File.ReadAllText(Path.Combine(dir, "config.json")).Contains("disk_limit_percent"),
+                    "the disk limit is stored");
+                AdminPut("""{"recording":{"diskLimitPercent":40}}""", 400);
+                AdminPut("""{"recording":{"diskLimitPercent":49}}""", 400);
+                AdminPut("""{"recording":{"diskLimitPercent":50}}""", 200);
+                AdminPut("""{"recording":{"diskLimitPercent":99}}""", 200);
+                AdminPut("""{"recording":{"diskLimitPercent":100}}""", 400);
+                AdminPut("""{"recording":{"diskLimitPercent":-1}}""", 200);
+                Assert(!File.ReadAllText(Path.Combine(dir, "config.json")).Contains("disk_limit_percent"),
+                    "-1 removes the disk limit");
 
                 // Camera connection test: a UDP camera must be tested the way the
                 // server actually connects to it. These models never listen on TCP,

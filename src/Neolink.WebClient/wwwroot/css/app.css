@@ -5220,6 +5220,8 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
 
 .admin-field input:focus { border-color: var(--accent); }
 
+.admin-field input:disabled { opacity: 0.5; cursor: not-allowed; }
+
 /* Dropdown variant (constrained config values, e.g. record stream): matches the
    text inputs so the row reads consistently. */
 .admin-select {
@@ -5345,6 +5347,9 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
     overflow: hidden;
     text-overflow: ellipsis;
 }
+
+/* Sub lines that must stay readable in a narrow card wrap instead of cutting off. */
+.mon-card-sub.wrap { white-space: normal; overflow: visible; }
 
 .mon-grid {
     display: grid;

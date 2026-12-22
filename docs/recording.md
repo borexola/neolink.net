@@ -48,6 +48,7 @@ config file (in Docker: the `/config` mount), so they survive restarts:
 | `max_segment_size_mb` | `256` | Continuous recording: size limit for one segment file, a new file starts at the next keyframe once the segment reaches this size *or* `segment_minutes`, whichever comes first (keeps high-bitrate streams from producing huge files) |
 | `continuous_retention_days` | = `retention_days` | Days to keep continuous footage (`0` = forever) |
 | `delete_oldest_when_full` | `false` | When a recording disk runs low (under 2% free, between 2 and 20 GB), the oldest day of footage goes first, 24/7 segments before event clips, across all cameras, until there is room again, so recording never stops. Cameras with the Archive switch on have theirs moved to the archive instead, while the archive is a separate drive with room; the archive itself is never rolled. Retention by age still applies; with retention `0` (forever) this keeps footage for as long as the disk allows |
+| `disk_limit_percent` | unset | With `delete_oldest_when_full` on: start freeing the oldest footage once the recordings volume is this full (50 to 99, for example `85`), instead of only when it is nearly full. It counts every file on that volume, not just footage. It applies to the main recordings volume only (never the archive or a separate clips drive), and the limit itself never frees today's or yesterday's footage (the near-full rule above still can). Set retention to `0` to let the limit alone decide how much is kept. In the web UI, saving a limit that would delete footage at the next restart asks you to confirm and estimates how much. Turning it on, or lowering it, on a disk that is already fuller frees the whole excess at the next pass, which can be a lot of footage. At 99 on drives up to about 2 TB (98 up to about 1 TB) it acts no earlier than the near-full rule. On a volume with snapshots the freed space may not come back; the limit then pauses, for longer each time, so it is not a good fit there |
 | `encrypt` | `false` | Encrypt new footage at rest (AES-256-GCM): see [Encrypting footage](#encrypting-footage) |
 
 Everything is fragmented MP4 (H.264/H.265 passthrough, video-only) playable in
@@ -99,9 +100,12 @@ far: once a disk is under 2% free (between 2 and 20 GB), the oldest day of
 footage makes room, 24/7 segments before event clips, across all cameras, or a
 move to the archive for cameras with the Archive switch on, while the archive
 has room, and the amber banner stays off for that disk, since nearly full is
-then its normal state. The archive is never rolled: when it fills, footage is
-deleted from the recording disk instead, and its own banner still warns. When split
-storage is configured, the 📈 Monitor page grows a STORAGE section showing every
+then its normal state. With `disk_limit_percent` set, it starts earlier, once
+the recordings volume is that full; the DISK FREE card then shows the limit,
+and says so when it is paused or can't be met. The archive is never rolled:
+when it fills, footage is deleted from the recording disk instead, and its own
+banner still warns. When split storage is configured, the 📈 Monitor page
+grows a STORAGE section showing every
 location's free space live.
 
 The Monitor also **forecasts when each disk fills**: free space is sampled
@@ -112,6 +116,11 @@ retention starts deleting as fast as the cameras record, it honestly says
 *"not filling at the current rate"* instead of inventing a fill date. A fresh
 install says nothing for the first ~6 hours while it gathers data
 (`GET /api/storage` carries the same numbers: `forecastState`/`forecastDays`).
+
+The Monitor's **FOOTAGE BY CAMERA** section shows how many days each camera
+has on disk: days with 24/7 footage and days with events, each with its oldest
+day, and the archive apart. Users limited to some cameras see only theirs
+(`GET /api/storage/cameras`, refreshed every few minutes).
 
 ## Encrypting footage
 

@@ -71,6 +71,10 @@
                     <span class="mon-card-label">@T["DISK FREE"]</span>
                     <span class="mon-card-value" style="color:@DiskColor()">@(Last is { DTot: > 0 } s3 ? Bytes(s3.DFree) : "-")</span>
                     <span class="mon-card-sub">@(_info?.Disk ?? T["volume"])@(Last is { DTot: > 0 } su ? " · " + T.F("{0}% used", $"{(su.DTot - su.DFree) * 100.0 / su.DTot:0}") : "")@ForecastText(_storage.FirstOrDefault(l => l.Role == "main"))</span>
+                    @if (LimitLine(_storage.FirstOrDefault(l => l.Role == "main")) is { } llMain)
+                    {
+                        <span class="mon-card-sub wrap" title="@llMain">@llMain</span>
+                    }
                 </div>
                 @if (Last is { Rec: >= 0 })
                 {
@@ -203,6 +207,52 @@
                                 @(loc.Online ? T.F("{0} free", Bytes(loc.FreeBytes)) : T["offline"])
                             </span>
                             <span class="mon-card-sub">@loc.Path@(loc.Online && loc.TotalBytes > 0 ? " · " + T.F("{0}% of {1} used", $"{loc.UsedPercent:0}", Bytes(loc.TotalBytes)) : "")@(loc.Full ? " · " + T["FULL: recording halted"] : loc.Warn ? " · " + T["getting full"] : "")@(loc.Full ? "" : ForecastText(loc))</span>
+                            @if (LimitLine(loc) is { } llLoc)
+                            {
+                                <span class="mon-card-sub wrap" title="@llLoc">@llLoc</span>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+
+            @* ---------------- footage by camera ---------------- *@
+            @if (_footage.Count > 0)
+            {
+                <div class="mon-section">
+                    <span class="mon-section-title">@T["FOOTAGE BY CAMERA"]</span>
+                    <span class="mon-section-sub">@T["days of footage kept on disk"]</span>
+                </div>
+
+                <div class="mon-cards">
+                    @foreach (var f in _footage)
+                    {
+                        var cont = f.ContinuousDays > 0
+                            ? T.F("24/7: {0}, oldest {1}", DaysText(f.ContinuousDays), Day(f.ContinuousOldest)) : null;
+                        var evs = f.EventDays > 0
+                            ? T.F("events: {0}, oldest {1}", DaysText(f.EventDays), Day(f.EventOldest)) : null;
+                        var arch = f.ArchiveContinuousDays > 0 || f.ArchiveEventDays > 0
+                            ? T.F("archive: 24/7 {0}, events {1}", DaysText(f.ArchiveContinuousDays), DaysText(f.ArchiveEventDays))
+                            : null;
+                        int days = Math.Max(f.ContinuousDays, f.EventDays) > 0
+                            ? Math.Max(f.ContinuousDays, f.EventDays)
+                            : Math.Max(f.ArchiveContinuousDays, f.ArchiveEventDays);
+                        <div class="mon-card">
+                            <span class="mon-card-label">@((f.Camera ?? f.Folder).ToUpperInvariant())@(f.Camera == null ? T[" (not in the config)"] : "")</span>
+                            <span class="mon-card-value">@(days > 0 ? DaysText(days) : T["no footage"])</span>
+                            @* One line per part; long parts wrap. *@
+                            @if (cont is { } contText)
+                            {
+                                <span class="mon-card-sub wrap" title="@contText">@contText</span>
+                            }
+                            @if (evs is { } evsText)
+                            {
+                                <span class="mon-card-sub wrap" title="@evsText">@evsText</span>
+                            }
+                            @if (arch is { } archText)
+                            {
+                                <span class="mon-card-sub wrap" title="@archText">@archText</span>
+                            }
                         </div>
                     }
                 </div>
@@ -332,6 +382,8 @@
     private List<ApiCamAvail> _avail = new();
     private List<ApiStorageLocation> _storage = new();
     private DateTime _storageNext = DateTime.MinValue;
+    private List<ApiCameraFootage> _footage = new();
+    private DateTime _footageNext = DateTime.MinValue;
     private readonly List<ApiSystemSample> _samples = new();
     private readonly List<BrowserSample> _browser = new();
     private PeriodicTimer? _timer;
@@ -443,6 +495,7 @@
             _error = _samples.Count == 0 ? T.F("Cannot reach {0}: {1}", ApiBase, ex.Message) : _error;
         }
         await FetchStorageAsync();
+        await FetchFootageAsync();
         await FetchViewersAsync();
     }
 
@@ -499,6 +552,24 @@
             using var res = await Http.SendAsync(req);
             if (!res.IsSuccessStatusCode) return; // older server or recording off
             _storage = await res.Content.ReadFromJsonAsync<List<ApiStorageLocation>>() ?? new();
+        }
+        catch { /* the section just stays hidden */ }
+    }
+
+    /// <summary>Days of footage per camera, refreshed every ~60 s. An older server
+    /// answers 404, which hides the section.</summary>
+    private async Task FetchFootageAsync()
+    {
+        if (DateTime.UtcNow < _footageNext) return;
+        _footageNext = DateTime.UtcNow.AddSeconds(60);
+        try
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, $"{ApiBase}/api/storage/cameras");
+            if (!string.IsNullOrEmpty(_token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+            using var res = await Http.SendAsync(req);
+            if (!res.IsSuccessStatusCode) return; // older server or recording off
+            _footage = await res.Content.ReadFromJsonAsync<List<ApiCameraFootage>>() ?? new();
         }
         catch { /* the section just stays hidden */ }
     }
@@ -712,6 +783,25 @@
         "steady" => " · " + T["not filling at the current rate"],
         _ => "",
     };
+
+    /// <summary>The disk limit as its own card-sub line: its percentage, then a
+    /// paused or unmet flag; null when no limit is configured.</summary>
+    private string? LimitLine(ApiStorageLocation? loc) => loc?.LimitPercent is not { } pct
+        ? null
+        : T.F("limit {0}%", pct)
+          + (loc.LimitPaused ? " · " + T["limit paused"]
+              : loc.LimitUnmet ? " · " + T["limit can't be met"] : "");
+
+    /// <summary>Days as text, singular for one: the card value and its sub lines.</summary>
+    private string DaysText(int n) => n == 1 ? T["1 day"] : T.F("{0} days", n);
+
+    /// <summary>A "yyyy-MM-dd" day as the compact date the other pages use; the text
+    /// as it is when missing or unparsable.</summary>
+    private string Day(string? day) =>
+        DateTime.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var d)
+            ? T.DateShort(d)
+            : day ?? "-";
 
     public async ValueTask DisposeAsync()
     {

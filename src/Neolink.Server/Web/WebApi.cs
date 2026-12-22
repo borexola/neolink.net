@@ -449,7 +449,7 @@ public static class WebApi
     private sealed record AdminRecordingSettings(string? Path, int? RetentionDays, int? PreSeconds,
         int? PostSeconds, int? MaxClipSeconds, string? Stream, int? SegmentMinutes, int? ContinuousRetentionDays,
         bool? Encrypt = null, string? ClipsPath = null, string? ArchivePath = null, int? MaxSegmentSizeMb = null,
-        bool? DeleteOldestWhenFull = null);
+        bool? DeleteOldestWhenFull = null, int? DiskLimitPercent = null);
     /// <summary>Password is write-only: null keeps the stored one, a value sets it,
     /// "" removes it. Broker may create the section (that's how MQTT is enabled).</summary>
     private sealed record AdminMqttSettings(int? StatsInterval, string? Broker = null, int? Port = null,
@@ -1260,6 +1260,13 @@ public static class WebApi
                         if (r.Encrypt != null) ConfigEditor.Set(rec, "encrypt", r.Encrypt);
                         if (r.DeleteOldestWhenFull != null)
                             ConfigEditor.Set(rec, "delete_oldest_when_full", r.DeleteOldestWhenFull);
+                        // A negative value removes the limit; otherwise 50 to 99.
+                        if (r.DiskLimitPercent is { } lim)
+                        {
+                            if (lim >= 0 && lim is < 50 or > 99)
+                                throw new FormatException("the disk limit must be a whole number from 50 to 99");
+                            ConfigEditor.Set(rec, "disk_limit_percent", lim < 0 ? null : lim);
+                        }
                     }
 
                     if (req.Mqtt is { } m)
@@ -2709,6 +2716,7 @@ public static class WebApi
                     // measuring (no verdict yet) / steady (retention keeping up) /
                     // filling with the projected days remaining.
                     var (state, days) = o.Forecast?.Forecast(s.Path) ?? ("measuring", null);
+                    var lim = o.Storage.LimitPressure(s.Path);
                     return new
                     {
                         role = s.Role.ToString().ToLowerInvariant(),
@@ -2721,10 +2729,31 @@ public static class WebApi
                         warn = s.Warn,
                         full = s.Full,
                         rolling = s.Rolling,
+                        limitPercent = lim != null ? o.Storage.DiskLimitPercent : null,
+                        limitFreeBytes = lim?.LowWater,
+                        limitUnmet = lim != null && o.Storage.LimitUnmet,
+                        limitPaused = lim != null && o.Storage.LimitPaused,
                         forecastState = state,
                         forecastDays = days is { } d ? Math.Round(d, 1) : (double?)null,
                     };
                 })));
+
+        // Days of footage per camera (24/7 and events, live and archive), for the Monitor page.
+        app.MapGet("/api/storage/cameras", (HttpContext ctx) =>
+        {
+            if (o.Events is not { } ev) return Results.Json(new { error = "recording is not configured" }, statusCode: 404);
+            var rows = EventStore.FootageForCameras(ev.FootageByFolder(), cameras.Select(c => c.Name),
+                name => CanSee(ctx, name), showUnclaimed: CameraLimit(ctx) == null);
+            return Results.Json(rows.Select(r => new
+            {
+                camera = r.Camera,
+                folder = r.Footage.Folder,
+                continuousDays = r.Footage.Continuous.Days, continuousOldest = r.Footage.Continuous.Oldest,
+                archiveContinuousDays = r.Footage.ArchiveContinuous.Days, archiveContinuousOldest = r.Footage.ArchiveContinuous.Oldest,
+                eventDays = r.Footage.Events.Days, eventOldest = r.Footage.Events.Oldest,
+                archiveEventDays = r.Footage.ArchiveEvents.Days, archiveEventOldest = r.Footage.ArchiveEvents.Oldest,
+            }));
+        });
 
         app.MapGet("/api/cameras", (HttpContext ctx) =>
         {

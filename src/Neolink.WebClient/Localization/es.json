@@ -1680,5 +1680,20 @@
  "The GIF file itself still goes along as before.": "El archivo GIF se sigue enviando como antes.",
  "As a link": "Como enlace",
  "Message and link": "Mensaje y enlace",
- "In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "En este formato el enlace aparece solo donde escriba {animationUrl} en una cabecera (en Mostrar avanzado). El GIF se guarda entonces con el evento, y el enlace se abre sin iniciar sesión durante 24 horas."
+ "In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "En este formato el enlace aparece solo donde escriba {animationUrl} en una cabecera (en Mostrar avanzado). El GIF se guarda entonces con el evento, y el enlace se abre sin iniciar sesión durante 24 horas.",
+ "FOOTAGE BY CAMERA": "GRABACIONES POR CÁMARA",
+ "days of footage kept on disk": "días de grabación guardados en el disco",
+ " (not in the config)": " (no está en la configuración)",
+ "no footage": "sin grabaciones",
+ "24/7: {0}, oldest {1}": "24/7: {0}, el más antiguo {1}",
+ "events: {0}, oldest {1}": "eventos: {0}, el más antiguo {1}",
+ "archive: 24/7 {0}, events {1}": "archivo: 24/7 {0}, eventos {1}",
+ "limit {0}%": "límite {0} %",
+ "limit paused": "límite en pausa",
+ "limit can't be met": "límite inalcanzable",
+ "Disk limit (% of the recordings volume used, blank = only when nearly full)": "Límite de disco (porcentaje del volumen de grabaciones usado, vacío = solo cuando está casi lleno)",
+ "With the switch above on, the oldest footage starts to go once the recordings volume is this full, counting every file on it. It covers the main storage path only, never the archive or the fast tier, and never deletes today's or yesterday's footage. Set the retention values to 0 to let the limit alone decide how much is kept. Takes effect after a restart.": "Con el interruptor de arriba activado, las grabaciones más antiguas empiezan a borrarse cuando el volumen de grabaciones alcanza este nivel de llenado, contando todos sus archivos. Solo afecta a la ruta de almacenamiento principal, nunca al archivo ni al nivel rápido, y nunca borra las grabaciones de hoy ni de ayer. Ponga los valores de retención en 0 para que solo el límite decida cuánto se conserva. Se aplica tras un reinicio.",
+ "The recordings volume is {0}% used. After the restart, about {1} of the oldest footage will be deleted to bring it under {2}% (today's and yesterday's footage is kept).": "El volumen de grabaciones está al {0} % de uso. Tras el reinicio se borrarán unos {1} de las grabaciones más antiguas para dejarlo por debajo del {2} % (las grabaciones de hoy y de ayer se conservan).",
+ "I understand, free it": "Lo entiendo, que lo libere",
+ "Confirm the footage deletion under Disk limit first": "Confirme antes el borrado de grabaciones del Límite de disco"
 }

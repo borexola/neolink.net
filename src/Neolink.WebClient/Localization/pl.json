@@ -1680,5 +1680,20 @@
  "The GIF file itself still goes along as before.": "Sam plik GIF jest nadal wysyłany tak jak wcześniej.",
  "As a link": "Jako link",
  "Message and link": "Wiadomość i link",
- "In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "W tym formacie link pojawia się tylko tam, gdzie wpiszesz {animationUrl} w nagłówku (w sekcji Pokaż zaawansowane). GIF jest wtedy zapisywany razem ze zdarzeniem, a link otwiera się bez logowania przez 24 godziny."
+ "In this format the link appears only where you write {animationUrl} in a header (under Show advanced). The GIF is then saved with the event, and the link opens without signing in for 24 hours.": "W tym formacie link pojawia się tylko tam, gdzie wpiszesz {animationUrl} w nagłówku (w sekcji Pokaż zaawansowane). GIF jest wtedy zapisywany razem ze zdarzeniem, a link otwiera się bez logowania przez 24 godziny.",
+ "FOOTAGE BY CAMERA": "NAGRANIA WG KAMER",
+ "days of footage kept on disk": "dni nagrań przechowywanych na dysku",
+ " (not in the config)": " (spoza konfiguracji)",
+ "no footage": "brak nagrań",
+ "24/7: {0}, oldest {1}": "24/7: {0}, najstarszy {1}",
+ "events: {0}, oldest {1}": "zdarzenia: {0}, najstarszy {1}",
+ "archive: 24/7 {0}, events {1}": "archiwum: 24/7 {0}, zdarzenia {1}",
+ "limit {0}%": "limit {0}%",
+ "limit paused": "limit wstrzymany",
+ "limit can't be met": "limit nie do osiągnięcia",
+ "Disk limit (% of the recordings volume used, blank = only when nearly full)": "Limit dysku (procent zajętego woluminu nagrań, puste = tylko gdy prawie pełny)",
+ "With the switch above on, the oldest footage starts to go once the recordings volume is this full, counting every file on it. It covers the main storage path only, never the archive or the fast tier, and never deletes today's or yesterday's footage. Set the retention values to 0 to let the limit alone decide how much is kept. Takes effect after a restart.": "Przy włączonym przełączniku powyżej najstarsze nagrania zaczynają znikać, gdy wolumin nagrań jest tak pełny; liczą się wszystkie pliki na nim. Dotyczy to tylko głównej ścieżki magazynu, nigdy archiwum ani szybkiej warstwy, a dzisiejsze i wczorajsze nagrania nigdy nie są usuwane. Ustaw wartości przechowywania na 0, aby tylko limit decydował, ile zostaje. Działa po restarcie.",
+ "The recordings volume is {0}% used. After the restart, about {1} of the oldest footage will be deleted to bring it under {2}% (today's and yesterday's footage is kept).": "Wolumin nagrań jest zajęty w {0}%. Po restarcie około {1} najstarszych nagrań zostanie usuniętych, żeby zejść poniżej {2}% (dzisiejsze i wczorajsze nagrania zostają).",
+ "I understand, free it": "Rozumiem, zwolnij miejsce",
+ "Confirm the footage deletion under Disk limit first": "Najpierw potwierdź usuwanie nagrań w Limicie dysku"
 }

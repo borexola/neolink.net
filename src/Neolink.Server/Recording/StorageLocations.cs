@@ -74,6 +74,15 @@ public sealed class StorageLocations
     /// <summary>recording.delete_oldest_when_full: the oldest footage makes room instead of recording halting.</summary>
     public bool DeleteOldestWhenFull { get; }
 
+    /// <summary>recording.disk_limit_percent when it applies (switch on, 50-99), else null.</summary>
+    public int? DiskLimitPercent { get; }
+
+    /// <summary>Set by the pressure pass while the limit can't be met (other files fill the volume).</summary>
+    public bool LimitUnmet { get; set; }
+
+    /// <summary>Set while the disk limit is paused because freed space did not come back.</summary>
+    public bool LimitPaused { get; set; }
+
     /// <param name="probe">Volume sampler for a path (total, free), or null when the
     /// volume can't be read; defaults to <see cref="DriveInfo"/>.</param>
     public StorageLocations(RecordingConfig cfg, Func<string, (long, long)?>? probe = null)
@@ -83,6 +92,7 @@ public sealed class StorageLocations
         _archive = string.IsNullOrWhiteSpace(cfg.ArchivePath) ? "" : Full(cfg.ArchivePath);
         _probe = probe ?? DefaultProbe;
         DeleteOldestWhenFull = cfg.DeleteOldestWhenFull;
+        DiskLimitPercent = cfg.DeleteOldestWhenFull && cfg.DiskLimitPercent is >= 50 and <= 99 ? cfg.DiskLimitPercent : null;
 
         // Create every distinct tier up front so writers never race on mkdir.
         foreach (var loc in Locations)
@@ -186,6 +196,15 @@ public sealed class StorageLocations
     {
         if (SafeProbe(root) is not { } v || v.Total <= 0) return null;
         return (v.Free, PressureLowWater(v.Total), PressureTarget(v.Total));
+    }
+
+    /// <summary>The main root's free space against the disk limit; null when no limit applies or for any other root.</summary>
+    public (long Free, long LowWater, long Target)? LimitPressure(string root)
+    {
+        if (DiskLimitPercent is not { } pct || !PathEquals(Full(root), _main)) return null;
+        if (SafeProbe(root) is not { } v || v.Total <= 0) return null;
+        long low = Math.Max(v.Total / 100 * (100 - pct), PressureLowWater(v.Total));
+        return (v.Free, low, low + PressureLowWater(v.Total));
     }
 
     /// <summary>Two paths that look like one filesystem (the <see cref="SharedVolumeWarnings"/> fingerprint).</summary>

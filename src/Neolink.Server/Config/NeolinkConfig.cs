@@ -319,6 +319,7 @@ public sealed class NeolinkConfig
                 case "continuousretentiondays": rec.ContinuousRetentionDays = prop.Value.GetInt32(); break;
                 case "encrypt": rec.Encrypt = prop.Value.GetBoolean(); break;
                 case "deleteoldestwhenfull": rec.DeleteOldestWhenFull = prop.Value.GetBoolean(); break;
+                case "disklimitpercent": rec.DiskLimitPercent = prop.Value.GetInt32(); break;
                 default:
                     Log.Warn($"Config: ignoring unknown recording option '{prop.Name}'");
                     break;
@@ -505,6 +506,7 @@ public sealed class NeolinkConfig
                 ContinuousRetentionDays = (int?)MiniToml.GetInt(rec, "continuous_retention_days"),
                 Encrypt = MiniToml.GetBool(rec, "encrypt") ?? false,
                 DeleteOldestWhenFull = MiniToml.GetBool(rec, "delete_oldest_when_full") ?? false,
+                DiskLimitPercent = (int?)MiniToml.GetInt(rec, "disk_limit_percent"),
             };
         }
 
@@ -1068,6 +1070,9 @@ public sealed class RecordingConfig
     /// <summary>When a recording volume runs low, free the oldest footage instead of
     /// halting recording (see <see cref="Neolink.Recording.StorageLocations.PressureLowWater"/>).</summary>
     public bool DeleteOldestWhenFull { get; set; }
+
+    /// <summary>With delete_oldest_when_full: start freeing the oldest footage once the main recordings volume is this % used (50-99); null = only when nearly full.</summary>
+    public int? DiskLimitPercent { get; set; }
 
     public int EffectiveContinuousRetentionDays => ContinuousRetentionDays ?? RetentionDays;
 }

@@ -340,10 +340,16 @@ if (config.Recording is { } recCfg)
                 ArchiveDeleteDays: s.ArchiveRetentionDays ?? 0);
         }
         tasks.Add(Task.Run(() => store.RunRetentionAsync(PolicyFor, shutdown.Token)));
+        if (recCfg.DiskLimitPercent is { } pct && storage.DiskLimitPercent == null)
+            Log.Warn(recCfg.DeleteOldestWhenFull
+                ? $"Recording: disk_limit_percent {pct} is ignored: use a whole number from 50 to 99"
+                : $"Recording: disk_limit_percent {pct} is ignored: it only works with delete_oldest_when_full on");
         if (recCfg.DeleteOldestWhenFull)
         {
             StorageLocations locations = storage;
             Log.Info("Recording: when a disk runs low, the oldest footage makes room (recording.delete_oldest_when_full)");
+            if (storage.DiskLimitPercent is { } limit)
+                Log.Info($"Recording: the oldest footage makes room once the recordings volume is {limit}% used (recording.disk_limit_percent)");
             tasks.Add(Task.Run(() => store.RunDiskPressureAsync(locations, PolicyFor, shutdown.Token)));
         }
     }

@@ -106,6 +106,7 @@ public static class ConfigEditor
                     continuousRetentionDays = cfg.Recording.ContinuousRetentionDays,
                     encrypt = cfg.Recording.Encrypt,
                     deleteOldestWhenFull = cfg.Recording.DeleteOldestWhenFull,
+                    diskLimitPercent = cfg.Recording.DiskLimitPercent,
                 },
                 // Passwords never leave the server; hasPassword drives the
                 // "stored: blank keeps it" placeholder client-side.

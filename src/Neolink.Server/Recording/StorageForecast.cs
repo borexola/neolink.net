@@ -107,8 +107,10 @@ public sealed class StorageForecast
         double bytesPerDay = (n * sxy - sx * sy) / denom;
         if (bytesPerDay >= 0)
             return ("steady", null);
-        // Days until the FULL threshold (recording halts there, not at zero bytes).
-        double usable = Math.Max(0, pts[^1].Free - StorageLocations.MinFreeBytes);
+        // Days until the disk limit (the oldest footage then goes), else until recording halts at the full threshold.
+        var lim = _storage.LimitPressure(path);
+        long floor = lim is { } l && pts[^1].Free > l.LowWater ? l.LowWater : StorageLocations.MinFreeBytes;
+        double usable = Math.Max(0, pts[^1].Free - floor);
         double days = usable / -bytesPerDay;
         return days > SteadyDays ? ("steady", null) : ("filling", days);
     }
