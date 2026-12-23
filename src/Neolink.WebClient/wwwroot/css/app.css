@@ -3325,9 +3325,9 @@ body.is-fullscreen .fs-exit { display: inline-flex; }
     position: fixed;
     inset: 0;
     margin: auto;
-    /* 1440px, or on taller screens the 16:9 width that fills 92% of the height
+    /* 1440px, or on taller screens the 16:9 width that fills 82% of the height
        (151px: everything above and below the video; 26px: side padding and border). */
-    width: min(max(1440px, calc((92vh - 151px) * 16 / 9 + 26px)), calc(100vw - 32px));
+    width: min(max(1440px, calc((82vh - 151px) * 16 / 9 + 26px)), calc(100vw - 32px));
     height: fit-content;
     max-height: calc(100vh - 32px);
     max-height: calc(100dvh - 32px);
