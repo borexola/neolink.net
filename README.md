@@ -1,8 +1,15 @@
+<div align="center">
+
+<img src="unraid/logo.svg" width="128" alt="Neolink.NET logo">
+
 # Neolink.NET
+
+**RTSP bridge, web viewer and NVR for Reolink cameras.**<br>
+For models that speak the proprietary Baichuan protocol, and for any other camera that serves RTSP.
 
 **English** · [Français](docs/translations/README.fr.md) · [Deutsch](docs/translations/README.de.md) · [Español](docs/translations/README.es.md) · [Nederlands](docs/translations/README.nl.md) · [Polski](docs/translations/README.pl.md) · [Português](docs/translations/README.pt.md)
 
-**RTSP bridge, web viewer and NVR for Reolink cameras that speak the proprietary Baichuan protocol, and for any other camera that serves RTSP.**
+</div>
 
 Neolink.NET is built for Reolink IP cameras that talk the proprietary "Baichuan" protocol on
 TCP port 9000 instead of standard RTSP/ONVIF (B800/D800, B400/D400, E1, Lumus, 510A,
