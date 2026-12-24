@@ -6,6 +6,8 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ## 1.2.9
 
+An optional disk limit for recordings, days of footage per camera on the Monitor page, a bigger event player on large screens, and a round of reliability fixes.
+
 ### Added
 
 - **An optional disk limit for recordings (#93).** With "Delete the oldest footage when a disk runs low" on, set *Disk limit* in Server settings → Recording (or `recording.disk_limit_percent`, 50 to 99) and the oldest footage starts to go once the recordings volume is that full, never today's or yesterday's. Off by default; on a disk already past the limit, everything above it goes after the next restart, and the web UI estimates how much and asks first.

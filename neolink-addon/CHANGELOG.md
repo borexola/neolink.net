@@ -3,6 +3,36 @@
 Release notes for the Neolink.NET Home Assistant add-on. Home Assistant shows
 the sections between your installed version and the update on offer.
 
+## 1.2.9
+
+An optional disk limit for recordings, days of footage per camera on the Monitor page, a bigger event player on large screens, and a round of reliability fixes.
+
+### Added
+
+- **An optional disk limit for recordings (#93).** With "Delete the oldest footage when a disk runs low" on, set *Disk limit* in Server settings → Recording (or `recording.disk_limit_percent`, 50 to 99) and the oldest footage starts to go once the recordings volume is that full, never today's or yesterday's. Off by default; on a disk already past the limit, everything above it goes after the next restart, and the web UI estimates how much and asks first.
+- **Days of footage per camera on the Monitor page (#93),** 24/7 and events apart, with the oldest day of each and the archive shown separately.
+- **A bigger event player on large screens.** The popup opened from the camera wall now grows with the browser window instead of stopping at 1440 pixels wide; phones and smaller windows are unchanged.
+
+### Fixed
+
+- **A camera that puts an empty or non-numeric value in a reply stays connected,** instead of dropping its video, motion and controls and reconnecting.
+- **A blank storage path is refused when saving server settings,** instead of being saved and turning recording off at the next start.
+- **A refused event delete keeps the dialog open and says why,** instead of closing as if it had worked.
+- **H.265 cameras added as generic RTSP get the right video size,** so the browser player works for them.
+- **"Continuous retention" in server settings can be cleared again,** back to following the event retention.
+- **Cancel on a retention change puts the stored number back in the box,** instead of leaving the rejected one.
+- **RTSP clients that reconnect or pause often no longer grow the server's memory over time.**
+- **Home Assistant detection sensors no longer miss or repeat an ON/OFF** when a camera's detections arrive close together, or when a battery camera falls asleep right after one.
+- **Stopping the container or service now shuts the whole server down cleanly,** instead of closing only the web page until it was killed.
+
+### Changed
+
+- **A stop or restart waits at most 5 seconds for open downloads, down from 30,** so it fits inside Docker's 10 second limit; a download still running after that is cut off.
+
+### Security
+
+- **Saving settings in the web UI no longer widens config.json's file permissions,** so a file only its owner can read stays that way.
+
 ## 1.2.8
 
 Telegram notifications through your own bot, notification types per camera, animated previews as a link, HD recordings through Home Assistant ingress, and sign-in hardening.
