@@ -1684,6 +1684,8 @@
  "FOOTAGE BY CAMERA": "ENREGISTREMENTS PAR CAMÉRA",
  "days of footage kept on disk": "jours d'enregistrements conservés sur le disque",
  " (not in the config)": " (absent de la configuration)",
+ "+ {0} archived": "+ {0} archivés",
+ "24/7": "24h/24",
  "no footage": "aucun enregistrement",
  "24/7: {0}, oldest {1}": "24h/24 : {0}, le plus ancien {1}",
  "events: {0}, oldest {1}": "événements : {0}, le plus ancien {1}",

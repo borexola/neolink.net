@@ -118,8 +118,8 @@ install says nothing for the first ~6 hours while it gathers data
 (`GET /api/storage` carries the same numbers: `forecastState`/`forecastDays`).
 
 The Monitor's **FOOTAGE BY CAMERA** section shows how many days each camera
-has on disk: days with 24/7 footage and days with events, each with its oldest
-day, and the archive apart. Users limited to some cameras see only theirs
+has on disk since its oldest day, with a bar each for 24/7 footage and events;
+the lighter part is archived days. Hover a card for each part's oldest day. Users limited to some cameras see only theirs
 (`GET /api/storage/cameras`, refreshed every few minutes).
 
 ## Encrypting footage

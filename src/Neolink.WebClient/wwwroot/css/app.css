@@ -5353,6 +5353,52 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
 /* Sub lines that must stay readable in a narrow card wrap instead of cutting off. */
 .mon-card-sub.wrap { white-space: normal; overflow: visible; }
 
+/* Footage by camera: days on disk (solid) and archived (faded) */
+.mon-keep { gap: 8px; padding: 12px 14px; }
+
+.mon-keep-name {
+    font-size: 13px;
+    font-weight: 650;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.mon-keep-text {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0 8px;
+}
+
+.mon-keep-since, .mon-keep-text {
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.mon-keep-since { margin-top: -6px; }
+
+/* As tall as the day count and its date, so the bars line up across cards. */
+.mon-keep-none { min-height: 42px; color: var(--muted); }
+
+.mon-keep-text b { color: var(--text); font-size: 12px; }
+
+.mon-keep-bar {
+    display: flex;
+    gap: 2px;
+    height: 6px;
+    margin-top: 4px;
+    border-radius: 3px;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--line) 60%, transparent);
+}
+
+.mon-keep-bar span { min-width: 3px; background: var(--accent); }
+.mon-keep-bar.ev span { background: var(--ok); }
+.mon-keep-bar .arch { opacity: 0.38; }
+
 .mon-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));

@@ -1684,6 +1684,7 @@
  "FOOTAGE BY CAMERA": "AUFNAHMEN PRO KAMERA",
  "days of footage kept on disk": "aufbewahrte Aufnahmetage auf der Festplatte",
  " (not in the config)": " (nicht in der Konfiguration)",
+ "+ {0} archived": "+ {0} im Archiv",
  "no footage": "keine Aufnahmen",
  "24/7: {0}, oldest {1}": "24/7: {0}, ältester {1}",
  "events: {0}, oldest {1}": "Ereignisse: {0}, ältester {1}",

@@ -224,35 +224,32 @@
                     <span class="mon-section-sub">@T["days of footage kept on disk"]</span>
                 </div>
 
+                @* Bars share one scale, so cameras compare at a glance. *@
+                int footageMax = _footage.Max(f => Math.Max(f.ContinuousDays + f.ArchiveContinuousDays, f.EventDays + f.ArchiveEventDays));
                 <div class="mon-cards">
                     @foreach (var f in _footage)
                     {
-                        var cont = f.ContinuousDays > 0
-                            ? T.F("24/7: {0}, oldest {1}", DaysText(f.ContinuousDays), Day(f.ContinuousOldest)) : null;
-                        var evs = f.EventDays > 0
-                            ? T.F("events: {0}, oldest {1}", DaysText(f.EventDays), Day(f.EventOldest)) : null;
-                        var arch = f.ArchiveContinuousDays > 0 || f.ArchiveEventDays > 0
-                            ? T.F("archive: 24/7 {0}, events {1}", DaysText(f.ArchiveContinuousDays), DaysText(f.ArchiveEventDays))
-                            : null;
-                        int days = Math.Max(f.ContinuousDays, f.EventDays) > 0
+                        bool onDisk = f.ContinuousDays > 0 || f.EventDays > 0;
+                        int days = onDisk
                             ? Math.Max(f.ContinuousDays, f.EventDays)
                             : Math.Max(f.ArchiveContinuousDays, f.ArchiveEventDays);
-                        <div class="mon-card">
-                            <span class="mon-card-label">@((f.Camera ?? f.Folder).ToUpperInvariant())@(f.Camera == null ? T[" (not in the config)"] : "")</span>
-                            <span class="mon-card-value">@(days > 0 ? DaysText(days) : T["no footage"])</span>
-                            @* One line per part; long parts wrap. *@
-                            @if (cont is { } contText)
+                        var oldest = onDisk
+                            ? OlderDay(f.ContinuousOldest, f.EventOldest)
+                            : OlderDay(f.ArchiveContinuousOldest, f.ArchiveEventOldest);
+                        var name = (f.Camera ?? f.Folder) + (f.Camera == null ? T[" (not in the config)"] : "");
+                        <div class="mon-card mon-keep" title="@FootageTitle(f)">
+                            <span class="mon-keep-name" title="@name">@name</span>
+                            @if (days > 0)
                             {
-                                <span class="mon-card-sub wrap" title="@contText">@contText</span>
+                                <span class="mon-card-value">@DaysText(days)</span>
+                                <span class="mon-keep-since">@(oldest != null ? T.F("since {0}", Day(oldest)) : "")</span>
                             }
-                            @if (evs is { } evsText)
+                            else
                             {
-                                <span class="mon-card-sub wrap" title="@evsText">@evsText</span>
+                                <span class="mon-keep-none">@T["no footage"]</span>
                             }
-                            @if (arch is { } archText)
-                            {
-                                <span class="mon-card-sub wrap" title="@archText">@archText</span>
-                            }
+                            @FootageBar(T["24/7"], "cont", f.ContinuousDays, f.ArchiveContinuousDays, footageMax)
+                            @FootageBar(T["Events"], "ev", f.EventDays, f.ArchiveEventDays, footageMax)
                         </div>
                     }
                 </div>
@@ -794,6 +791,45 @@
 
     /// <summary>Days as text, singular for one: the card value and its sub lines.</summary>
     private string DaysText(int n) => n == 1 ? T["1 day"] : T.F("{0} days", n);
+
+    /// <summary>One footage row: days on disk, days archived, and both as a bar.</summary>
+    private RenderFragment FootageBar(string label, string kind, int days, int archived, int max) => __builder =>
+    {
+        <div class="mon-keep-row">
+            <div class="mon-keep-text">
+                <span>@label</span>
+                <span><b>@days</b>@(archived > 0 ? " " + T.F("+ {0} archived", archived) : "")</span>
+            </div>
+            <div class="mon-keep-bar @kind" aria-hidden="true">
+                @if (days > 0)
+                {
+                    <span style="width:@BarWidth(days, max)"></span>
+                }
+                @if (archived > 0)
+                {
+                    <span class="arch" style="width:@BarWidth(archived, max)"></span>
+                }
+            </div>
+        </div>
+    };
+
+    private static string BarWidth(int days, int max) =>
+        (days * 100.0 / Math.Max(1, max)).ToString("0.##", CultureInfo.InvariantCulture) + "%";
+
+    /// <summary>The older of two "yyyy-MM-dd" days; null when neither is set.</summary>
+    private static string? OlderDay(string? a, string? b) =>
+        a == null ? b : b == null || string.CompareOrdinal(a, b) <= 0 ? a : b;
+
+    /// <summary>The card's hover text: each part with its own oldest day.</summary>
+    private string FootageTitle(ApiCameraFootage f)
+    {
+        var lines = new List<string>();
+        if (f.ContinuousDays > 0) lines.Add(T.F("24/7: {0}, oldest {1}", DaysText(f.ContinuousDays), Day(f.ContinuousOldest)));
+        if (f.EventDays > 0) lines.Add(T.F("events: {0}, oldest {1}", DaysText(f.EventDays), Day(f.EventOldest)));
+        if (f.ArchiveContinuousDays > 0 || f.ArchiveEventDays > 0)
+            lines.Add(T.F("archive: 24/7 {0}, events {1}", DaysText(f.ArchiveContinuousDays), DaysText(f.ArchiveEventDays)));
+        return string.Join("\n", lines);
+    }
 
     /// <summary>A "yyyy-MM-dd" day as the compact date the other pages use; the text
     /// as it is when missing or unparsable.</summary>

@@ -1684,6 +1684,7 @@
  "FOOTAGE BY CAMERA": "NAGRANIA WG KAMER",
  "days of footage kept on disk": "dni nagrań przechowywanych na dysku",
  " (not in the config)": " (spoza konfiguracji)",
+ "+ {0} archived": "+ {0} w archiwum",
  "no footage": "brak nagrań",
  "24/7: {0}, oldest {1}": "24/7: {0}, najstarszy {1}",
  "events: {0}, oldest {1}": "zdarzenia: {0}, najstarszy {1}",

@@ -1684,6 +1684,7 @@
  "FOOTAGE BY CAMERA": "BEELDEN PER CAMERA",
  "days of footage kept on disk": "dagen aan beelden op schijf",
  " (not in the config)": " (niet in de instellingen)",
+ "+ {0} archived": "+ {0} in archief",
  "no footage": "geen beelden",
  "24/7: {0}, oldest {1}": "24/7: {0}, oudste {1}",
  "events: {0}, oldest {1}": "gebeurtenissen: {0}, oudste {1}",

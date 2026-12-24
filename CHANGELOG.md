@@ -4,6 +4,12 @@ Release notes for Neolink.NET. Releasing works by tagging `vX.Y.Z`: the docker
 workflow bakes the tag into the app as its version (see "Versioning & releases"
 in docs/development.md). Paste the matching section below into the GitHub release.
 
+## 1.2.10
+
+### Changed
+
+- **Clearer footage cards on the Monitor page.** Each camera shows its days of 24/7 footage and events as bars, with archived days in a lighter shade, so cameras are easy to compare.
+
 ## 1.2.9
 
 An optional disk limit for recordings, days of footage per camera on the Monitor page, a bigger event player on large screens, and a round of reliability fixes.
