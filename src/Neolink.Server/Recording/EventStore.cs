@@ -1725,6 +1725,9 @@ public sealed class EventStore
     /// <summary>Camera name → its storage-directory name (invalid filename chars replaced).</summary>
     public static string SafeName(string name)
     {
+        // "." and ".." are folders of their own; Windows also drops trailing dots and spaces.
+        if (name is "." or ".." || (OperatingSystem.IsWindows() && name.All(c => c is '.' or ' ')))
+            return new string('_', name.Length);
         var invalid = Path.GetInvalidFileNameChars();
         return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
     }

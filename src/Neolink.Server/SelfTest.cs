@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Text;
 using System.Threading.Channels;
 using Neolink.Bc;
+using Neolink.Bc.Xml;
 using Neolink.Config;
 using Neolink.WebClient;
 using Neolink.Demo;
@@ -1572,6 +1573,82 @@ public static class SelfTest
             var rf = Bc.Xml.ExtensionXml.TryParse(Encoding.UTF8.GetBytes("<Extension version=\"1.1\"><rfId>?</rfId></Extension>"));
             Assert(rf != null && rf.RfId == null, "a junk rfId is absent");
             AssertEq(Bc.Xml.XmlUtil.UInt(new System.Xml.Linq.XElement("n", " 42 ")), (uint?)42);
+        });
+
+        Test("config: an RTSP user listed twice does not stop the start; the web UI's editor refuses it", () =>
+        {
+            var file = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}.json");
+            try
+            {
+                File.WriteAllText(file, """
+                    { "cameras": [], "users": [ {"name":"me","pass":"one"}, {"name":"Me","pass":"x"}, {"name":"me","pass":"two"} ] }
+                    """);
+                var cfg = NeolinkConfig.Load(file);
+                AssertEq(string.Join(",", cfg.Users.Select(u => $"{u.Name}={u.Pass}")), "me=one,Me=x"); // the first one wins
+                AssertEq(cfg.Users.ToDictionary(u => u.Name, u => u.Pass).Count, 2);
+                string? refused = null;
+                try { NeolinkConfig.Load(file, strict: true); } catch (FormatException ex) { refused = ex.Message; }
+                Assert(refused?.Contains("listed twice") == true, "strict loading names the duplicate");
+                // Deleting the name takes both entries, or the second password would start working.
+                ConfigEditor.Apply(file, root => Assert(ConfigEditor.RemoveRtspUser(ConfigEditor.RtspUsers(root), "me"), "found"));
+                AssertEq(string.Join(",", NeolinkConfig.Load(file, strict: true).Users.Select(u => u.Name)), "Me");
+            }
+            finally { File.Delete(file); File.Delete(file + ".bak"); }
+        });
+
+        Test("camera folder names never leave the recordings folder", () =>
+        {
+            AssertEq(Recording.EventStore.SafeName(".."), "__");
+            AssertEq(Recording.EventStore.SafeName("."), "_");
+            AssertEq(Recording.EventStore.SafeName("a..b"), "a..b");
+            AssertEq(Recording.EventStore.SafeName("Front Door"), "Front Door");
+        });
+
+        Test("files holding secrets are owner-only, also over a leftover temp file", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var file = Path.Combine(dir, "x.json");
+                File.WriteAllText(file, "old");
+                File.WriteAllText(file + ".tmp", "a longer leftover from an interrupted save");
+                Config.PrivateFile.Write(file, "new é");
+                AssertEq(File.ReadAllText(file), "new é");
+                Assert(!File.Exists(file + ".tmp"), "the temp file was renamed");
+                Assert(File.ReadAllBytes(file)[0] == (byte)'n', "no byte order mark");
+                if (!OperatingSystem.IsWindows())
+                    AssertEq(File.GetUnixFileMode(file), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        });
+
+        Test("base href: only a plain path from X-Ingress-Path is used", () =>
+        {
+            static string Href(string? p) => Neolink.WebClient.Components.App.BaseHrefFor(p);
+            AssertEq(Href(null), "/");
+            AssertEq(Href("/api/hassio_ingress/abc-_123"), "/api/hassio_ingress/abc-_123/");
+            AssertEq(Href("/cams/"), "/cams/");
+            foreach (var bad in new[] { "//evil.example", "/\\evil.example", "/\t/evil.example", "https://evil.example", "evil", "/a\r\nb" })
+                AssertEq(Href(bad), "/");
+        });
+
+        Test("camera number fields: odd values count as absent instead of throwing", () =>
+        {
+            static long? L(string v) => XmlUtil.Long(new System.Xml.Linq.XElement("v", v));
+            Assert(L("") == null && L("abc") == null && L("1.5") == null && XmlUtil.Long(null) == null, "not whole numbers");
+            Assert(L(" 42\n") == 42 && L("-7") == -7 && L("5000000000") == 5000000000, "whole numbers");
+            static System.Xml.Linq.XElement Task(string max) => new("FloodlightTask", new System.Xml.Linq.XElement("brightness_max", max));
+            Assert(Streaming.CameraControl.HasLightRange(Task("100")), "a real range");
+            Assert(!Streaming.CameraControl.HasLightRange(Task("")) && !Streaming.CameraControl.HasLightRange(Task("n/a"))
+                && !Streaming.CameraControl.HasLightRange(null), "no range");
+        });
+
+        Test("camera HTTP API: a system proxy is never used", () =>
+        {
+            using var api = new ReolinkHttpApi("10.0.0.5", "admin", "pw", 0);
+            using var handler = api.NewHandler();
+            Assert(!handler.UseProxy, "camera logins go straight to the camera");
         });
 
         Test("config editor: a save keeps config.json's file mode", () =>
@@ -3496,6 +3573,12 @@ public static class SelfTest
             var au = Adts.Split(((AacFrame)frames[1]).Data);
             Assert(au is [{ SampleRate: 16000, Channels: 1, Data.Length: 6 }], "the payload is one ADTS frame");
             Assert(frames[2] is VideoFrame { Keyframe: false } v2 && v2.Data.All(b => b == 0xA2), "second video frame");
+
+            // A damaged header with a reserved sample-rate index (15) is skipped; the good frame after it still counts.
+            var damaged = adts.ToArray();
+            damaged[2] = 0x7C;
+            AssertEq(Adts.Split(damaged).Count, 0);
+            Assert(Adts.Split(damaged.Concat(adts).ToArray()) is [{ SampleRate: 16000 }], "only the good frame");
         });
 
         Test("media reader: an unknown \"NNwb\" packet is skipped whole and warned about once", () =>
@@ -13419,6 +13502,14 @@ public static class SelfTest
                     using var res = http.Send(req);
                     AssertEq((int)res.StatusCode, 404); // creds accepted, no clip staged
                 }
+                // The camera's own copy of the event is footage too: same rule, both ways.
+                foreach (var (pass, expect) in new[] { ("rtsp pass", 404), ("wrong pass", 401) })
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, $"/api/events/{Uri.EscapeDataString(evId)}/camera");
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", BasicHdr("rtspuser", pass));
+                    using var res = http.Send(req);
+                    AssertEq((int)res.StatusCode, expect);
+                }
 
                 // Behind Home Assistant ingress a file too large for the proxy to buffer is
                 // answered in ranged slices that fit; a small one, and direct access, are as before.
@@ -13600,6 +13691,17 @@ public static class SelfTest
                 // A blank storage path is refused: it would turn recording off at the next start.
                 AdminPut("""{"recording":{"path":""}}""", 400);
                 AdminPut("""{"recording":{"path":"   "}}""", 400);
+                // Spaces only in an optional folder means "none", as an empty field does.
+                AdminPut("""{"ui":{"stateDir":"  "},"recording":{"clipsPath":"   ","archivePath":" "}}""", 200);
+                var savedPaths = File.ReadAllText(Path.Combine(dir, "config.json"));
+                Assert(!savedPaths.Contains("clips_path") && !savedPaths.Contains("archive_path") && !savedPaths.Contains("state_dir"),
+                    "blank folders are not stored");
+                using (var dots = PostRaw(http, $"/api/admin/cameras{tokenQ}",
+                           """{"name":"..","type":"rtsp","rtspMain":"rtsp://10.0.0.9/a"}"""))
+                {
+                    AssertEq((int)dots.StatusCode, 400);
+                    Assert(dots.Content.ReadAsStringAsync().Result.Contains("only dots"), "a camera named .. is refused by name");
+                }
                 // Continuous retention: a negative value removes the override, so a blank field can clear it.
                 AdminPut("""{"recording":{"continuousRetentionDays":5}}""", 200);
                 Assert(File.ReadAllText(Path.Combine(dir, "config.json")).Contains("continuous_retention_days"),

@@ -973,7 +973,7 @@
             StateHasChanged();
             await day;
             StateHasChanged();
-            _detect = await GetJsonAsync<ApiDetect>("/api/detect");
+            try { _detect = await GetJsonAsync<ApiDetect>("/api/detect"); } catch { } // no object boxes, but the page stays
             await LoadBookmarksAsync();
 
             _selfRef = DotNetObjectReference.Create(this);

@@ -10,6 +10,17 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 - **Clearer footage cards on the Monitor page.** Each camera shows its days of 24/7 footage and events as bars, with archived days in a lighter shade, so cameras are easy to compare.
 
+### Fixed
+
+- **An RTSP user listed twice in the config no longer stops the server from starting.** The first entry is used and the log names the other.
+- **A damaged audio frame can no longer leave a camera without sound until a restart.**
+- **Home Assistant add-on: automatic MQTT turns TLS off again for a plain broker.** A TLS setting left over from another broker stopped the connection.
+- **The Events page shows a message when the server can't be reached,** instead of hanging on "Loading...", and recovers on the next refresh.
+- **Deleted events no longer stay in search results** when a large delete is only partly accepted.
+- **Reolink camera logins never go through a system proxy.**
+- **Settings files with tokens and keys are private from the first byte written,** and still save on storage that refuses file permissions.
+- **Smaller fixes:** cameras can't be named `.` or `..`, folder fields holding only spaces count as empty, a camera's own event clips accept the RTSP login like other clips, odd numbers from a camera no longer fail a request, and the ingress path check is stricter.
+
 ## 1.2.9
 
 An optional disk limit for recordings, days of footage per camera on the Monitor page, a bigger event player on large screens, and a round of reliability fixes.

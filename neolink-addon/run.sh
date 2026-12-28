@@ -130,8 +130,8 @@ build_config() {
       base=$(jq --argjson m "$(jq '.data' <<<"$svc")" \
         '.mqtt = ((.mqtt // {})
                   + {broker: $m.host, port: ($m.port // 1883),
-                     username: ($m.username // ""), password: ($m.password // "")}
-                  + (if $m.ssl == true then {tls: true} else {} end))' <<<"$base")
+                     username: ($m.username // ""), password: ($m.password // ""),
+                     tls: ($m.ssl == true)})' <<<"$base")
       log "MQTT wired to the Home Assistant broker at $(jq -r '.data.host' <<<"$svc"): entities appear automatically"
     else
       log "no MQTT broker service found: install the 'Mosquitto broker' add-on to get Home Assistant entities"

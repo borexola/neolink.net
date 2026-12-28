@@ -414,6 +414,11 @@ internal static class XmlUtil
         e != null && uint.TryParse(e.Value.Trim(), System.Globalization.NumberStyles.None,
             System.Globalization.NumberFormatInfo.InvariantInfo, out var v) ? v : null;
 
+    /// <summary>As <see cref="UInt"/>, for values that may be negative or larger.</summary>
+    public static long? Long(XElement? e) =>
+        e != null && long.TryParse(e.Value.Trim(), System.Globalization.NumberStyles.AllowLeadingSign,
+            System.Globalization.NumberFormatInfo.InvariantInfo, out var v) ? v : null;
+
     /// <summary>Parses an XML document from raw bytes, tolerating trailing NULs/garbage.</summary>
     public static XElement? TryParseRoot(byte[] plaintext)
     {

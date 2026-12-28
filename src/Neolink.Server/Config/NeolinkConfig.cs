@@ -715,6 +715,13 @@ public sealed class NeolinkConfig
             if (string.IsNullOrWhiteSpace(u.Name) || ReservedNames.Contains(u.Name))
                 throw new FormatException($"Invalid or reserved username \"{u.Name}\"");
         }
+        // As with cameras, the first entry of a name wins; the web UI's editor refuses a second one.
+        foreach (var dupe in Users.GroupBy(u => u.Name).SelectMany(g => g.Skip(1)).ToList())
+        {
+            if (strict) throw new FormatException($"RTSP user \"{dupe.Name}\" is listed twice");
+            Users.Remove(dupe);
+            Log.Warn($"RTSP user \"{dupe.Name}\" is listed twice in the config: using the first entry, ignoring the other");
+        }
 
         foreach (var cam in Cameras.ToList())
         {

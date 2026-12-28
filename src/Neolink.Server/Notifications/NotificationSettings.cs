@@ -307,11 +307,7 @@ public sealed class NotificationStore
     {
         try
         {
-            var tmp = _file + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(_settings, JsonOpts));
-            if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            File.Move(tmp, _file, overwrite: true);
+            Neolink.Config.PrivateFile.Write(_file, JsonSerializer.Serialize(_settings, JsonOpts));
         }
         catch (Exception ex)
         {

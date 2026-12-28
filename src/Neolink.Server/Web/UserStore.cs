@@ -630,19 +630,7 @@ public sealed class UserStore
             Users = _users,
             RevokedSessions = _revoked.Count > 0 ? _revoked.Values.ToList() : null,
         };
-        var tmp = _file + ".tmp";
-        // The file holds the token-signing secret and every password hash, so it is
-        // made owner-only while still EMPTY: writing first and tightening after
-        // leaves both readable for the window in between.
-        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(tmp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            using var w = new StreamWriter(fs);
-            w.Write(JsonSerializer.Serialize(model, JsonOpts));
-            w.Flush();
-            fs.Flush(flushToDisk: true); // on disk before the rename, so a crash leaves the old file or the new one
-        }
-        File.Move(tmp, _file, overwrite: true);
+        // The file holds the token-signing secret and every password hash.
+        Neolink.Config.PrivateFile.Write(_file, JsonSerializer.Serialize(model, JsonOpts));
     }
 }

@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Neolink.Bc.Xml;
 using Neolink.Config;
 using Neolink.Media;
 using Neolink.Protocol;
@@ -1210,7 +1211,7 @@ public static class WebApi
                         if (u.Talk != null) ConfigEditor.Set(ui, "talk", u.Talk);
                         if (u.ShowBackgroundTasks != null) ConfigEditor.Set(ui, "show_background_tasks", u.ShowBackgroundTasks);
                         if (u.StateDir != null)
-                            ConfigEditor.Set(ui, "state_dir", u.StateDir.Length == 0 ? null : u.StateDir);
+                            ConfigEditor.Set(ui, "state_dir", string.IsNullOrWhiteSpace(u.StateDir) ? null : u.StateDir);
                         if (u.ResetAdminPassword != null)
                         {
                             ConfigEditor.Set(ui, "reset_admin_password", u.ResetAdminPassword);
@@ -1256,9 +1257,9 @@ public static class WebApi
                         // Optional tiers: blank means "no such tier": drop the key
                         // rather than storing an empty string.
                         if (r.ClipsPath != null)
-                            ConfigEditor.Set(rec, "clips_path", r.ClipsPath.Length == 0 ? null : r.ClipsPath);
+                            ConfigEditor.Set(rec, "clips_path", string.IsNullOrWhiteSpace(r.ClipsPath) ? null : r.ClipsPath);
                         if (r.ArchivePath != null)
-                            ConfigEditor.Set(rec, "archive_path", r.ArchivePath.Length == 0 ? null : r.ArchivePath);
+                            ConfigEditor.Set(rec, "archive_path", string.IsNullOrWhiteSpace(r.ArchivePath) ? null : r.ArchivePath);
                         if (r.Encrypt != null) ConfigEditor.Set(rec, "encrypt", r.Encrypt);
                         if (r.DeleteOldestWhenFull != null)
                             ConfigEditor.Set(rec, "delete_oldest_when_full", r.DeleteOldestWhenFull);
@@ -1415,6 +1416,8 @@ public static class WebApi
             // The name becomes RTSP mount paths and recording directories.
             if (name.Any(ch => char.IsControl(ch) || "/\\:*?\"<>|".Contains(ch)))
                 return Results.Json(new { error = "name must not contain / \\ : * ? \" < > |" }, statusCode: 400);
+            if (name.All(ch => ch is '.' or ' '))
+                return Results.Json(new { error = "name must not be only dots" }, statusCode: 400);
             bool isRtsp = req.Type == "rtsp";
             if (!isRtsp && req.Type != "reolink")
                 return Results.Json(new { error = "type must be reolink or rtsp" }, statusCode: 400);
@@ -1867,8 +1870,9 @@ public static class WebApi
                     error = $"\"{name}\" is in permitted_users of {string.Join(", ", listedOn)}: remove it there first",
                 }, statusCode: 400);
             return EditRtspUsers(ctx, $"\"{name}\" deleted", list =>
-                list.Remove(ConfigEditor.FindRtspUser(list, name)
-                    ?? throw new FormatException($"unknown RTSP user \"{name}\"")));
+            {
+                if (!ConfigEditor.RemoveRtspUser(list, name)) throw new FormatException($"unknown RTSP user \"{name}\"");
+            });
         });
 
         // Connectivity test WITHOUT saving. Reolink: full Baichuan connect + login
@@ -3437,9 +3441,9 @@ public static class WebApi
                     return Results.Json(new { error = "no zoom/focus on this camera" }, statusCode: 404);
                 static object? Pos(XElement? el) => el == null ? null : new
                 {
-                    cur = (long?)el.Element("curPos") ?? 0,
-                    min = (long?)el.Element("minPos") ?? 0,
-                    max = (long?)el.Element("maxPos") ?? 0,
+                    cur = XmlUtil.Long(el.Element("curPos")) ?? 0,
+                    min = XmlUtil.Long(el.Element("minPos")) ?? 0,
+                    max = XmlUtil.Long(el.Element("maxPos")) ?? 0,
                 };
                 return Results.Json(new { zoom = Pos(zf.Element("zoom")), focus = Pos(zf.Element("focus")) });
             }));
@@ -3580,9 +3584,9 @@ public static class WebApi
                     return Results.Json(new { error = "no floodlight tasks on this camera" }, statusCode: 404);
                 if (req.Brightness is { } b)
                 {
-                    long min = (long?)task.Element("brightness_min") ?? 1;
-                    long max = (long?)task.Element("brightness_max") ?? 100;
-                    task.SetElementValue("brightness_cur", Math.Clamp(b, min, max));
+                    long min = XmlUtil.Long(task.Element("brightness_min")) ?? 1;
+                    long max = XmlUtil.Long(task.Element("brightness_max")) ?? 100;
+                    task.SetElementValue("brightness_cur", Math.Clamp(b, min, Math.Max(min, max)));
                 }
                 if (req.Auto is { } auto)
                     task.SetElementValue("enable", auto ? 1 : 0);
@@ -5502,11 +5506,12 @@ public static class WebApi
         return null;
     }
 
-    /// <summary>True for /api/events/{id}/clip|thumb|preview: event footage, whose
+    /// <summary>True for /api/events/{id}/clip|camera|thumb|preview|animation: event footage, whose
     /// auth (like snapshots') additionally accepts RTSP Basic credentials.</summary>
     private static bool IsEventMediaPath(PathString path) =>
         path.StartsWithSegments("/api/events")
         && (path.Value!.EndsWith("/clip", StringComparison.OrdinalIgnoreCase)
+            || path.Value.EndsWith("/camera", StringComparison.OrdinalIgnoreCase)
             || path.Value.EndsWith("/thumb", StringComparison.OrdinalIgnoreCase)
             || path.Value.EndsWith("/preview", StringComparison.OrdinalIgnoreCase)
             || path.Value.EndsWith("/animation", StringComparison.OrdinalIgnoreCase));
@@ -5560,11 +5565,11 @@ public static class WebApi
     /// (much larger) FloodlightTask XML. Field names follow the wire format.</summary>
     private static object ShapeFloodlight(XElement task) => new
     {
-        brightness = (long?)task.Element("brightness_cur") ?? 0,
-        brightnessMin = (long?)task.Element("brightness_min") ?? 1,
-        brightnessMax = (long?)task.Element("brightness_max") ?? 100,
+        brightness = XmlUtil.Long(task.Element("brightness_cur")) ?? 0,
+        brightnessMin = XmlUtil.Long(task.Element("brightness_min")) ?? 1,
+        brightnessMax = XmlUtil.Long(task.Element("brightness_max")) ?? 100,
         // "enable" arms the camera's own turn-on-with-motion-at-night behavior.
-        auto = ((long?)task.Element("enable") ?? 0) == 1,
+        auto = (XmlUtil.Long(task.Element("enable")) ?? 0) == 1,
     };
 
     private static object? XmlToJson(XElement el)

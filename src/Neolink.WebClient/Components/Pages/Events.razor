@@ -904,33 +904,37 @@
 
             await LoadCamPrefsAsync();
             await LoadCamerasAsync();
-            _detect = await GetJsonAsync<ApiDetect>("/api/detect");
+            try { _detect = await GetJsonAsync<ApiDetect>("/api/detect"); } catch { } // the banner below says why
             await LoadSearchInfoAsync();
             await RefreshAsync();
 
             // Deep link to one exact event (?event={id}): open and play it, even
             // when it is older than the rolling 24h window.
-            if (!string.IsNullOrWhiteSpace(EventId))
-                await OpenEventByIdAsync(EventId);
-
-            // The push-notification flow: land straight on the newest event for
-            // the deep-linked camera so the tap shows the clip immediately. A
-            // quiet last-24h falls back to the camera's most recent stored event,
-            // however old: a per-camera link must always land on footage.
-            if (!string.IsNullOrWhiteSpace(Camera) && _selected == null)
+            try
             {
-                var newest = Filtered.FirstOrDefault();
-                if (newest != null)
+                if (!string.IsNullOrWhiteSpace(EventId))
+                    await OpenEventByIdAsync(EventId);
+
+                // The push-notification flow: land straight on the newest event for
+                // the deep-linked camera so the tap shows the clip immediately. A
+                // quiet last-24h falls back to the camera's most recent stored event,
+                // however old: a per-camera link must always land on footage.
+                if (!string.IsNullOrWhiteSpace(Camera) && _selected == null)
                 {
-                    await SelectAsync(newest);
-                }
-                else
-                {
-                    var latest = await GetJsonAsync<List<ApiEvent>>(
-                        $"/api/events?camera={Uri.EscapeDataString(Camera)}&limit=1");
-                    if (latest is [{ } ev]) await OpenEventAsync(ev);
+                    var newest = Filtered.FirstOrDefault();
+                    if (newest != null)
+                    {
+                        await SelectAsync(newest);
+                    }
+                    else
+                    {
+                        var latest = await GetJsonAsync<List<ApiEvent>>(
+                            $"/api/events?camera={Uri.EscapeDataString(Camera)}&limit=1");
+                        if (latest is [{ } ev]) await OpenEventAsync(ev);
+                    }
                 }
             }
+            catch (Exception ex) when (IsLoadFailure(ex)) { _error = T.F("Cannot reach {0}: {1}", _server, ex.Message); }
 
             _ = PollEventsAsync();
             StateHasChanged();
@@ -1060,6 +1064,10 @@
             r.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
         return r;
     }
+
+    /// <summary>What <see cref="GetJsonAsync"/> throws when the server is unreachable, too slow or answers nonsense.</summary>
+    private static bool IsLoadFailure(Exception ex) =>
+        ex is HttpRequestException or OperationCanceledException or JsonException or IOException;
 
     /// <summary>The shared client's timeout is only a cap: each call brings its
     /// own budget. Server-state reads are fast (20s is generous); the SD-card
@@ -1404,6 +1412,7 @@
             _supported = features?.Events == true;
             if (!_supported) { _loading = false; return; }
 
+            if (_cameras.Count == 0) await LoadCamerasAsync(); // the first load may have failed
             var list = await GetJsonAsync<List<ApiEvent>>("/api/events?limit=500");
             if (list != null)
             {
@@ -1411,6 +1420,7 @@
                 _events.AddRange(list);
             }
             if (Dated) await LoadRangeAsync();
+            if (list != null) _error = null; // reachable again
 
             // Keep the open player's metadata fresh (an ongoing clip finalizes).
             if (_selected != null)
@@ -1459,11 +1469,17 @@
         if (!Dated)
         {
             _eventsForDate = new List<ApiEvent>();
+            if (_error != null) await RefreshAsync(); // clears it only once the server answers
             return;
         }
         _loading = true;
-        await LoadRangeAsync();
-        _loading = false;
+        try { await LoadRangeAsync(); _error = null; }
+        catch (Exception ex) when (IsLoadFailure(ex))
+        {
+            _eventsForDate = new List<ApiEvent>(); // never another range's events under these dates
+            _error = T.F("Cannot reach {0}: {1}", _server, ex.Message);
+        }
+        finally { _loading = false; }
     }
 
     private async Task ClearRangeAsync()
@@ -1471,7 +1487,7 @@
         ResetPaging();
         _from = _to = null;
         _eventsForDate = new List<ApiEvent>();
-        await Task.CompletedTask;
+        if (_error != null) await RefreshAsync(); // clears it only once the server answers
     }
 
     // ------------------------------------------------------------ camera SD card
@@ -1570,7 +1586,10 @@
     {
         _sdSelected = r;
         _sdNote = null;
-        _sdPlaying = await SdTwinAsync(r, _sdSub) ?? r;
+        ApiSdRecording? copy = null;
+        try { copy = await SdTwinAsync(r, _sdSub); } catch (Exception ex) when (IsLoadFailure(ex)) { }
+        if (!ReferenceEquals(_sdSelected, r)) return; // another recording was picked meanwhile
+        _sdPlaying = copy ?? r;
         _sdPartial = true; // 1x until the whole clip is in
         _pendingVideoUrl = SdUrl(_sdPlaying); // attach after the <video> renders
         _ = PollSdStatusAsync(_sdPlaying);
@@ -1649,7 +1668,15 @@
             _sdSub = sub;
             return;
         }
-        var twin = await SdTwinAsync(r, sub);
+        ApiSdRecording? twin;
+        try { twin = await SdTwinAsync(r, sub); }
+        catch (Exception ex) when (IsLoadFailure(ex))
+        {
+            if (!ReferenceEquals(_sdSelected, r)) return;
+            _sdNote = T["The camera is taking too long to answer the SD-card search; it is likely busy recording or streaming. Hit refresh to retry."];
+            return;
+        }
+        if (!ReferenceEquals(_sdSelected, r)) return; // another recording was picked meanwhile
         if (twin == null)
         {
             _sdNote = sub ? T["The card holds no low-res copy of this recording."]
@@ -2116,13 +2143,6 @@
             }
             int deleted = res is { ValueKind: JsonValueKind.Object } o
                 && o.TryGetProperty("deleted", out var d) ? d.GetInt32() : 0;
-            // Drop the deleted events from the local lists so the UI updates without
-            // a full round-trip; a refresh reconciles anything unexpected.
-            var gone = _selectedIds.ToHashSet();
-            _events.RemoveAll(e => gone.Contains(e.Id));
-            _eventsForDate.RemoveAll(e => gone.Contains(e.Id));
-            _searchResults?.RemoveAll(e => gone.Contains(e.Id));
-            if (_selected != null && gone.Contains(_selected.Id)) _selected = null;
             _selectedIds.Clear();
             _showDelete = false;
             _deleting = false;
@@ -2135,6 +2155,18 @@
             _delError = T["The deletion failed; nothing may have been removed. Try again."];
         }
         StateHasChanged();
+    }
+
+    /// <summary>Drops deleted events from the local lists, search results included, so the UI updates
+    /// without a full round-trip; a refresh reconciles anything unexpected.</summary>
+    private void DropLocal(IReadOnlyCollection<string> ids)
+    {
+        var gone = ids.ToHashSet();
+        _events.RemoveAll(e => gone.Contains(e.Id));
+        _eventsForDate.RemoveAll(e => gone.Contains(e.Id));
+        _searchResults?.RemoveAll(e => gone.Contains(e.Id));
+        if (_selected != null && gone.Contains(_selected.Id)) _selected = null;
+        _selectedIds.ExceptWith(gone);
     }
 
     /// <summary>The server caps one delete request at <see cref="DeleteBatch"/> ids
@@ -2184,6 +2216,7 @@
                         _delServerError, deleted);
                 return null;
             }
+            if (!estimate) DropLocal(batch); // per batch: a later one may be refused
             var part = await res.Content.ReadFromJsonAsync<JsonElement>();
             if (part.ValueKind != JsonValueKind.Object) return null;
             any = true;

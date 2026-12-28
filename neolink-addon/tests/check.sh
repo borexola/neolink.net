@@ -288,6 +288,24 @@ jq -e '.recording.path == "/media/neolink" and .recording.retention_days == 30' 
   || fail "the override must never touch an existing config.json (copied settings keep their folder)"
 echo "ok: fresh-install recordings folder applies on first start only"
 
+# --- 12. Automatic MQTT: TLS follows the broker Home Assistant reports, both ways
+cat > "$work/options.json" <<'JSON'
+{"cameras": [], "auto_mqtt": true, "log_verbose": false}
+JSON
+mqtt_boot() { # $1 = the broker's ssl value
+  printf '#!/bin/sh\necho '"'"'{"result":"ok","data":{"host":"core-mosquitto","port":1883,"ssl":%s,"username":"u","password":"p"}}'"'"'\n' "$1" > "$work/bin/curl"
+  chmod +x "$work/bin/curl"
+  SUPERVISOR_TOKEN=x launch "$work/options.json"
+}
+printf '{"mqtt": {"broker": "old", "tls": true, "base_topic": "mine"}, "cameras": []}\n' > "$work/config.json"
+mqtt_boot false
+jq -e '.mqtt | .tls == false and .broker == "core-mosquitto" and .base_topic == "mine"' "$work/config.json" > /dev/null \
+  || fail "a leftover tls: true must not survive onto a plain broker"
+mqtt_boot true
+jq -e '.mqtt.tls == true' "$work/config.json" > /dev/null || fail "a TLS broker must get tls: true"
+rm -f "$work/bin/curl"
+echo "ok: automatic MQTT sets TLS to match the broker"
+
 # --- Changelog: Home Assistant reads CHANGELOG.md from THIS folder (not the
 # repo root) and slices the notes it shows by an exact "## <version>" heading.
 # A version bump without a matching section ships an empty update dialog, and

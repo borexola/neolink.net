@@ -321,6 +321,14 @@ public static class ConfigEditor
     public static JsonObject? FindRtspUser(JsonArray users, string name) =>
         users.OfType<JsonObject>().FirstOrDefault(u => (GetString(u, "name") ?? GetString(u, "username")) == name);
 
+    /// <summary>Removes every entry of that name: one left behind would bring the login back with its own password.</summary>
+    public static bool RemoveRtspUser(JsonArray users, string name)
+    {
+        bool found = false;
+        while (FindRtspUser(users, name) is { } u) found |= users.Remove(u);
+        return found;
+    }
+
     /// <summary>Stores the password as "pass", dropping the "password" spelling the loader also reads.</summary>
     public static void SetRtspPassword(JsonObject user, string password)
     {

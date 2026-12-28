@@ -88,12 +88,13 @@ public sealed class ReolinkHttpApi : IDisposable
     /// fresh TCP, which costs ~1ms on a LAN, and connects get their own 5s
     /// bound so a dropped SYN fails fast instead of masquerading as a slow
     /// reply for the full cap.</summary>
-    private HttpMessageHandler NewHandler()
+    internal SocketsHttpHandler NewHandler()
     {
         var handler = new SocketsHttpHandler
         {
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
             ConnectTimeout = TimeSpan.FromSeconds(5),
+            UseProxy = false, // cameras are on the LAN: a system proxy must not see their logins
         };
         if (_apiUrl.StartsWith("https:", StringComparison.OrdinalIgnoreCase))
         {

@@ -108,20 +108,20 @@
     // Absent the header we serve from the root, unchanged.
     [CascadingParameter] public Microsoft.AspNetCore.Http.HttpContext? HttpContext { get; set; }
 
-    private string BaseHref
+    private string BaseHref => BaseHrefFor(HttpContext?.Request.Headers["X-Ingress-Path"].ToString());
+
+    /// <summary>The base href for an X-Ingress-Path value; "/" when it is absent or not a plain path.</summary>
+    public static string BaseHrefFor(string? prefix)
     {
-        get
-        {
-            var prefix = HttpContext?.Request.Headers["X-Ingress-Path"].ToString();
-            // Only trust a plain absolute path (HA ingress sends /api/hassio_ingress/<token>).
-            // Reject anything that could retarget <base> to another origin, a
-            // protocol-relative //host, a scheme (contains ':'), or CR/LF, and fall
-            // back to the root, so a spoofed header on a directly-exposed instance
-            // can't hijack where the browser loads assets and the API from.
-            if (string.IsNullOrEmpty(prefix) || prefix[0] != '/' || prefix.StartsWith("//")
-                || prefix.Contains(':') || prefix.Contains('\r') || prefix.Contains('\n'))
-                return "/";
-            return $"{prefix.TrimEnd('/')}/";
-        }
+        // Only trust a plain absolute path (HA ingress sends /api/hassio_ingress/<token>).
+        // Reject anything that could retarget <base> to another origin, a
+        // protocol-relative //host, a scheme (contains ':'), a backslash (browsers
+        // read it as '/') or a control character (they drop tabs), and fall
+        // back to the root, so a spoofed header on a directly-exposed instance
+        // can't hijack where the browser loads assets and the API from.
+        if (string.IsNullOrEmpty(prefix) || prefix[0] != '/' || prefix.StartsWith("//")
+            || prefix.Any(c => c is ':' or '\\' || char.IsControl(c)))
+            return "/";
+        return $"{prefix.TrimEnd('/')}/";
     }
 }

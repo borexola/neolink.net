@@ -1101,7 +1101,7 @@ public sealed class CameraControl : ICameraControl
 
     /// <summary>A FloodlightTask that describes a real light: 289 lives in every IPC firmware,
     /// so only a reply with a brightness range counts as an answer.</summary>
-    internal static bool HasLightRange(XElement? task) => (long?)task?.Element("brightness_max") > 0;
+    internal static bool HasLightRange(XElement? task) => XmlUtil.Long(task?.Element("brightness_max")) > 0;
 
     /// <summary>438 wins when answered, else 289. A 289 answer makes a floodlight only without
     /// the spotlight bit, so spotlights keep their Home Assistant entities.</summary>

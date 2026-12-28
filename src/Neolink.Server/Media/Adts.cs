@@ -40,7 +40,8 @@ public static class Adts
                 break;
 
             int headerLen = crcAbsent ? 7 : 9;
-            if (frameLen <= headerLen) { i += frameLen; continue; }
+            // Indexes 13 to 15 are reserved: a damaged header, and 0 Hz would stick as the stream's audio track.
+            if (frameLen <= headerLen || SampleRates[freqIdx] == 0) { i += frameLen; continue; }
 
             var payload = data.Slice(i + headerLen, frameLen - headerLen).ToArray();
             int sampleRate = SampleRates[freqIdx];
