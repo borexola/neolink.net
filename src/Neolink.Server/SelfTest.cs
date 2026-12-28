@@ -12559,6 +12559,15 @@ public static class SelfTest
                 Thread.Sleep(1100);
                 Assert(Poll(() => { Frames(); return recorder.IsWriting; }), "recording resumes after the gap");
                 AssertEq(Segments().Length, 2);
+
+                // Midnight passes while frames flow: one new segment, in the new day's folder.
+                var today = recorder.ActiveSegment!.Value.Date;
+                recorder.LocalNow = () => DateTime.Now.AddDays(1);
+                Assert(Poll(() => { Frames(); return recorder.ActiveSegment is { } a && string.CompareOrdinal(a.Date, today) > 0; }),
+                    "the first keyframe of a new day starts a new segment");
+                recorder.LocalNow = () => DateTime.Now; // a clock set back must not roll again and again
+                for (int i = 0; i < 5; i++) { Frames(); Thread.Sleep(30); }
+                AssertEq(Segments().Length, 3);
                 Assert(new FileInfo(first).Length > 200, "first segment untouched by the resume");
 
                 cts.Cancel();

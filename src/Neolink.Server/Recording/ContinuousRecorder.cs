@@ -122,6 +122,12 @@ public sealed class ContinuousRecorder
     /// for the selftest only.</summary>
     internal static TimeSpan SilenceRoll = TimeSpan.FromSeconds(15);
 
+    /// <summary>The local time segments are filed under; replaced by the selftest only.</summary>
+    internal Func<DateTime> LocalNow = () => DateTime.Now;
+
+    /// <summary>The open segment belongs to an earlier day: footage after midnight goes in the new day's folder.</summary>
+    private bool DayOver => _active is { } a && string.CompareOrdinal($"{LocalNow():yyyy-MM-dd}", a.Date) > 0;
+
     private async Task PumpAsync(CancellationToken ct)
     {
         var hub = RecordHub();
@@ -212,11 +218,11 @@ public sealed class ContinuousRecorder
                     wasOn = true;
                 }
 
-                // Roll to a new file at the first keyframe once the segment reaches
-                // either limit: time OR size, whichever comes first (a size cap keeps
+                // Roll to a new file at the first keyframe of a new day, or once the segment
+                // reaches either limit: time OR size, whichever comes first (a size cap keeps
                 // high-bitrate main streams from producing enormous files).
                 if (writer != null && v.Keyframe
-                    && (writer.DurationSeconds >= _segmentSeconds || writer.ApproxBytes >= _maxSegmentBytes))
+                    && (writer.DurationSeconds >= _segmentSeconds || writer.ApproxBytes >= _maxSegmentBytes || DayOver))
                 {
                     writer.Dispose();
                     writer = null;
@@ -251,7 +257,7 @@ public sealed class ContinuousRecorder
                     {
                         // Never blocks on disk: the file is opened and written by the
                         // writer's own background thread.
-                        path = _store.NewSegmentPath(_camera, DateTime.Now);
+                        path = _store.NewSegmentPath(_camera, LocalNow());
                         writer = ClipWriter.TryCreate(path, hub);
                     }
                     catch (Exception ex)

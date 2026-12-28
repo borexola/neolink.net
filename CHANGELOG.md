@@ -19,6 +19,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **The Events page shows a message when the server can't be reached,** instead of hanging on "Loading...", and recovers by itself.
 - **The Timeline shows the right picture in the recording still being written.** The last minutes of today always played from the start of that file, and playback fell behind.
 - **New events appear on an open Timeline within a minute,** without a reload.
+- **Today's Timeline has footage right after midnight.** 24/7 recording starts a new file when the day changes, instead of finishing the old one under yesterday.
 - **Short recordings can be skipped through in the Home Assistant sidebar.** Finished videos under 4 MB always played from the start there.
 - **Deleted events no longer stay in search results** when a large delete is only partly accepted, and events the server kept stay visible.
 - **Reolink camera logins never go through a system proxy.**

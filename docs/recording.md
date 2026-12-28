@@ -44,7 +44,7 @@ config file (in Docker: the `/config` mount), so they survive restarts:
 | `post_seconds` | `8` | Quiet time after the last detection before the event closes |
 | `max_clip_seconds` | `120` | Hard cap per event; continued activity starts a new event |
 | `stream` | `auto` | Stream to record: `auto` (main if served), `mainStream`, `subStream` |
-| `segment_minutes` | `10` | Continuous recording: time limit for one segment file |
+| `segment_minutes` | `10` | Continuous recording: time limit for one segment file (a new file also starts at midnight) |
 | `max_segment_size_mb` | `256` | Continuous recording: size limit for one segment file, a new file starts at the next keyframe once the segment reaches this size *or* `segment_minutes`, whichever comes first (keeps high-bitrate streams from producing huge files) |
 | `continuous_retention_days` | = `retention_days` | Days to keep continuous footage (`0` = forever) |
 | `delete_oldest_when_full` | `false` | When a recording disk runs low (under 2% free, between 2 and 20 GB), the oldest day of footage goes first, 24/7 segments before event clips, across all cameras, until there is room again, so recording never stops. Cameras with the Archive switch on have theirs moved to the archive instead, while the archive is a separate drive with room; the archive itself is never rolled. Retention by age still applies; with retention `0` (forever) this keeps footage for as long as the disk allows |
