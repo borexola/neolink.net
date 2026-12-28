@@ -1086,6 +1086,7 @@
         }
         if (!res.IsSuccessStatusCode)
         {
+            _lastStatus = $"{(int)res.StatusCode} {res.ReasonPhrase}";
             // The server's own reason, for banners that would otherwise only say "failed".
             try
             {
@@ -1099,6 +1100,7 @@
     }
 
     private string? _lastApiError;
+    private string? _lastStatus;
 
     // ------------------------------------------------------------ paging
 
@@ -1353,6 +1355,9 @@
         catch (Exception ex) { _error = T.F("Cannot reach {0}: {1}", _server, ex.Message); }
     }
 
+    private string? _pendingEventId; // a deep link the server has not answered yet
+    private string EventGoneText => T["That event no longer exists; it may have been cleaned up."];
+
     /// <summary>A new event must land in the sidebar by itself: same polling
     /// cadence as the live view's strip (the page has no push channel). Paused
     /// while the SD browser or the delete dialog owns the view; search results
@@ -1368,6 +1373,18 @@
                 bool hidden = false;
                 try { hidden = await JS.InvokeAsync<bool>("neolink.pageHidden"); } catch { }
                 if (hidden) continue; // nobody is looking; the first visible tick catches up
+                // The server was away: load everything again, which clears the message once it answers.
+                if (_pendingEventId != null || (_error != null && _error != EventGoneText))
+                {
+                    await InvokeAsync(async () =>
+                    {
+                        await RefreshAsync();
+                        try { if (_error == null && _selected == null && _pendingEventId is { } id) await OpenEventByIdAsync(id); }
+                        catch (Exception ex) when (IsLoadFailure(ex)) { _error = T.F("Cannot reach {0}: {1}", _server, ex.Message); }
+                        StateHasChanged();
+                    });
+                    continue;
+                }
                 List<ApiEvent>? list;
                 List<ApiEvent>? day = null;
                 try
@@ -1403,14 +1420,27 @@
         catch (OperationCanceledException) { }
     }
 
+    /// <summary>The error message replaces the whole page: once it clears, the open event's new player needs its video again.</summary>
+    private void ReattachPlayer(bool wasHidden)
+    {
+        if (wasHidden && _error == null && !_sdMode && _selected is { } s && (s.HasClip || s.HasCameraClip))
+            _pendingVideoUrl = PlayerUrl(s);
+    }
+
     private async Task RefreshAsync()
     {
+        bool wasHidden = _error != null;
         _loading = _events.Count == 0 && _eventsForDate.Count == 0;
         try
         {
             var features = await GetJsonAsync<ApiFeaturesInfo>("/api/features");
-            _supported = features?.Events == true;
-            if (!_supported) { _loading = false; return; }
+            if (features == null)
+            {
+                if (!_authRedirected) _error = T.F("Cannot reach {0}: {1}", _server, _lastApiError ?? _lastStatus);
+                return;
+            }
+            _supported = features.Events;
+            if (!_supported) { _error = null; _loading = false; return; }
 
             if (_cameras.Count == 0) await LoadCamerasAsync(); // the first load may have failed
             var list = await GetJsonAsync<List<ApiEvent>>("/api/events?limit=500");
@@ -1421,10 +1451,12 @@
             }
             if (Dated) await LoadRangeAsync();
             if (list != null) _error = null; // reachable again
+            else if (!_authRedirected) _error = T.F("Cannot reach {0}: {1}", _server, _lastApiError ?? _lastStatus);
 
             // Keep the open player's metadata fresh (an ongoing clip finalizes).
             if (_selected != null)
                 _selected = Source().FirstOrDefault(e => e.Id == _selected.Id) ?? _selected;
+            ReattachPlayer(wasHidden);
         }
         catch (Exception ex) { _error = T.F("Cannot reach {0}: {1}", _server, ex.Message); }
         finally { _loading = false; }
@@ -1448,7 +1480,9 @@
     private async Task LoadRangeAsync()
     {
         if (!Dated) return;
-        _eventsForDate = await GetJsonAsync<List<ApiEvent>>(RangeQuery()) ?? new List<ApiEvent>();
+        var list = await GetJsonAsync<List<ApiEvent>>(RangeQuery());
+        if (list == null && !_authRedirected) throw new HttpRequestException(_lastApiError ?? _lastStatus); // refused, not empty
+        _eventsForDate = list ?? new List<ApiEvent>();
     }
 
     private static DateTime? ParseDay(string? raw) =>
@@ -1473,7 +1507,8 @@
             return;
         }
         _loading = true;
-        try { await LoadRangeAsync(); _error = null; }
+        bool wasHidden = _error != null;
+        try { await LoadRangeAsync(); _error = null; ReattachPlayer(wasHidden); }
         catch (Exception ex) when (IsLoadFailure(ex))
         {
             _eventsForDate = new List<ApiEvent>(); // never another range's events under these dates
@@ -1948,11 +1983,19 @@
     /// direct lookup for older ones), bring its day into the list, and play it.</summary>
     private async Task OpenEventByIdAsync(string id)
     {
+        _pendingEventId = id;
         var ev = Source().FirstOrDefault(e => e.Id == id)
                  ?? await GetJsonAsync<ApiEvent>($"/api/events/{Uri.EscapeDataString(id)}");
+        if (_pendingEventId != id) return; // the user opened another event meanwhile
+        if (ev == null && _lastStatus?.StartsWith("404") != true)
+        {
+            if (!_authRedirected) _error = T.F("Cannot reach {0}: {1}", _server, _lastApiError ?? _lastStatus);
+            return; // refused, not gone: the poll tries the link again
+        }
+        _pendingEventId = null;
         if (ev == null)
         {
-            _error = T["That event no longer exists; it may have been cleaned up."];
+            _error = EventGoneText;
             return;
         }
         await OpenEventAsync(ev);
@@ -1972,13 +2015,19 @@
         if (!Source().Any(e => e.Id == ev.Id))
         {
             _from = _to = ev.Start.ToLocalTime().Date;
-            await LoadRangeAsync();
+            try { await LoadRangeAsync(); }
+            catch (Exception ex) when (IsLoadFailure(ex))
+            {
+                _eventsForDate = new List<ApiEvent>(); // the linked event still opens
+                _error = T.F("Cannot reach {0}: {1}", _server, ex.Message);
+            }
         }
         await SelectAsync(ev);
     }
 
     private async Task SelectAsync(ApiEvent ev)
     {
+        _pendingEventId = null;
         _cameraCopy = true; // the camera's own copy, when the event has one, plays first
         // _speed deliberately survives: the user's last pick applies to every event.
         _selected = ev;
@@ -2216,8 +2265,10 @@
                         _delServerError, deleted);
                 return null;
             }
-            if (!estimate) DropLocal(batch); // per batch: a later one may be refused
             var part = await res.Content.ReadFromJsonAsync<JsonElement>();
+            if (!estimate) // per batch: a later one may be refused; "kept" = still recording, or could not be deleted
+                DropLocal(part.ValueKind == JsonValueKind.Object && part.TryGetProperty("kept", out var kept)
+                    ? batch.Except(kept.EnumerateArray().Select(k => k.GetString()!)).ToList() : batch);
             if (part.ValueKind != JsonValueKind.Object) return null;
             any = true;
             if (part.TryGetProperty("count", out var c)) count += c.GetInt32();

@@ -1592,6 +1592,12 @@ public static class SelfTest
                 // Deleting the name takes both entries, or the second password would start working.
                 ConfigEditor.Apply(file, root => Assert(ConfigEditor.RemoveRtspUser(ConfigEditor.RtspUsers(root), "me"), "found"));
                 AssertEq(string.Join(",", NeolinkConfig.Load(file, strict: true).Users.Select(u => u.Name)), "Me");
+                // Also when an entry has both name spellings, or the list is there twice.
+                File.WriteAllText(file, """
+                    { "users": [ {"name":"old","username":"me","pass":"a"} ], "cameras": [], "Users": [ {"name":"me","pass":"b"}, {"name":"you","pass":"c"} ] }
+                    """);
+                ConfigEditor.Apply(file, root => Assert(ConfigEditor.RemoveRtspUser(ConfigEditor.RtspUsers(root), "me"), "found"));
+                AssertEq(string.Join(",", NeolinkConfig.Load(file, strict: true).Users.Select(u => u.Name)), "you");
             }
             finally { File.Delete(file); File.Delete(file + ".bak"); }
         });
@@ -1615,7 +1621,7 @@ public static class SelfTest
                 File.WriteAllText(file + ".tmp", "a longer leftover from an interrupted save");
                 Config.PrivateFile.Write(file, "new é");
                 AssertEq(File.ReadAllText(file), "new é");
-                Assert(!File.Exists(file + ".tmp"), "the temp file was renamed");
+                AssertEq(Directory.GetFiles(dir).Length, 1); // no temp file stays
                 Assert(File.ReadAllBytes(file)[0] == (byte)'n', "no byte order mark");
                 if (!OperatingSystem.IsWindows())
                     AssertEq(File.GetUnixFileMode(file), UnixFileMode.UserRead | UnixFileMode.UserWrite);

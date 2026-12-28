@@ -1833,7 +1833,7 @@ public static class WebApi
             {
                 // Names match case-sensitively at login; two differing only in case would just confuse.
                 if (list.OfType<JsonObject>().Any(u => string.Equals(
-                        ConfigEditor.GetString(u, "name") ?? ConfigEditor.GetString(u, "username"), name,
+                        ConfigEditor.RtspUserName(u), name,
                         StringComparison.OrdinalIgnoreCase)))
                     throw new FormatException($"an RTSP user named \"{name}\" already exists");
                 list.Add(new JsonObject { ["name"] = name, ["pass"] = req.Password });
@@ -4746,15 +4746,16 @@ public static class WebApi
 
                 long freed = 0;
                 int deleted = 0, failed = 0;
+                var kept = found.Where(r => r.Ongoing).Select(r => r.Id).ToList(); // still there: the page keeps showing them
                 foreach (var rec in deletable)
                 {
                     long size = events.EventSize(rec.Id);
                     if (events.DeleteEvent(rec.Id)) { deleted++; freed += size; }
-                    else failed++;
+                    else { failed++; kept.Add(rec.Id); }
                 }
                 if (deleted > 0)
                     Log.Info($"Events: deleted {deleted} event(s) on request ({FormatBytes(freed)} freed)");
-                return Results.Json(new { deleted, freed, failed, ongoing, unknown });
+                return Results.Json(new { deleted, freed, failed, ongoing, unknown, kept });
             });
 
             // ------------------------------------------------------------ timeline bookmarks

@@ -314,12 +314,33 @@ public static class ConfigEditor
 
     // ------------------------------------------------------------------ RTSP users
 
-    /// <summary>The top-level RTSP "users" array (any key spelling), created on demand.</summary>
-    public static JsonArray RtspUsers(JsonObject root) => TopLevelArray(root, "users");
+    /// <summary>The top-level RTSP "users" array (any key spelling), created on demand. The loader reads
+    /// every spelling, so further arrays are moved into the first.</summary>
+    public static JsonArray RtspUsers(JsonObject root)
+    {
+        var users = TopLevelArray(root, "users");
+        foreach (var (key, value) in root.ToList())
+        {
+            if (value is not JsonArray more || ReferenceEquals(more, users)
+                || key.Replace("_", "").Replace("-", "").ToLowerInvariant() != "users") continue;
+            foreach (var u in more.ToList())
+            {
+                more.Remove(u);
+                users.Add(u);
+            }
+            root.Remove(key);
+        }
+        return users;
+    }
 
-    /// <summary>One RTSP user entry by exact name; the loader reads "name" or "username".</summary>
+    /// <summary>An entry's login name as the loader reads it: "name" or "username", the last one in the entry.</summary>
+    public static string? RtspUserName(JsonObject user) =>
+        user.Where(kv => kv.Key.Replace("_", "").Replace("-", "").ToLowerInvariant() is "name" or "username")
+            .Select(kv => kv.Value is JsonValue v && v.TryGetValue<string>(out var s) ? s : null).LastOrDefault();
+
+    /// <summary>One RTSP user entry by exact name.</summary>
     public static JsonObject? FindRtspUser(JsonArray users, string name) =>
-        users.OfType<JsonObject>().FirstOrDefault(u => (GetString(u, "name") ?? GetString(u, "username")) == name);
+        users.OfType<JsonObject>().FirstOrDefault(u => RtspUserName(u) == name);
 
     /// <summary>Removes every entry of that name: one left behind would bring the login back with its own password.</summary>
     public static bool RemoveRtspUser(JsonArray users, string name)
