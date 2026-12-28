@@ -1525,7 +1525,7 @@
         tlSyncAll(entries) {
             let maxLag = 0;
             for (const e of entries || []) {
-                const lag = this.tlSync(e.id, e.url, e.offset, e.playing, e.rate, e.muted);
+                const lag = this.tlSync(e.id, e.url, e.offset, e.playing, e.rate, e.muted, e.live);
                 if (lag > maxLag) maxLag = lag;
             }
             return maxLag;
@@ -1535,9 +1535,11 @@
         // timeline cursor (0 = keeping up / paused, -1 = broken media). Blazor
         // uses the worst healthy lag as feedback to slow the cursor down when
         // the server or the decoder can't sustain the chosen speed.
-        tlSync(videoId, url, offset, playing, rate, muted) {
+        tlSync(videoId, url, offset, playing, rate, muted, live) {
             const v = document.getElementById(videoId);
             if (!v) return 0;
+            clearTimeout(v._tlRetry);
+            v._tlArgs = [videoId, url, offset, playing, rate, muted, live];
             // Busy veil: while the player has no decodable picture under the
             // cursor (first load, a seek into an unbuffered range, a stalled
             // fetch), the tile carries .tl-loading and CSS shows a spinner,
@@ -1559,6 +1561,18 @@
                 };
                 for (const ev of ['seeking', 'waiting', 'seeked', 'canplay', 'playing', 'loadeddata'])
                     v.addEventListener(ev, settle);
+                const recheck = () => {
+                    if (v.dataset.tlPlaying === '0' && v.dataset.tlLive === '1' && v.dataset.tlUrl
+                        && document.getElementById(v._tlArgs[0]) === v)
+                        this.tlSync(...v._tlArgs);
+                };
+                v.addEventListener('error', recheck);
+                // Paused on a file still being written: check whether the new snapshot reaches the cursor.
+                // It stops after two that brought nothing new, so an ended recording is not asked for again and again.
+                v.addEventListener('loadedmetadata', () => {
+                    v._tlStill = v.duration > Number(v.dataset.tlDur) + 0.5 ? 0 : (v._tlStill || 0) + 1;
+                    if (v._tlStill <= 2) recheck();
+                });
             }
             v.dataset.tlPlaying = playing ? '1' : '0';
             // Solo audio: Blazor sends muted=false for the one camera the user
@@ -1581,9 +1595,31 @@
             // to a crawl ("catching up…") over footage that does not exist.
             const dur = v.dataset.tlUrl === url ? v.duration : NaN;
             const pastEnd = Number.isFinite(dur) && dur > 0 && offset >= dur - 0.3;
-            if (v.dataset.tlUrl !== url) {
+            // A file still being written is loaded as a fixed snapshot (snap=); past its end or on an error a newer one
+            // is loaded once it can reach the cursor. The earliest time found counts: a playing cursor moves on too.
+            const spent = (pastEnd || !!v.error) && v.dataset.tlUrl === url && v.dataset.tlLive === '1';
+            const fails = Number(v.dataset.tlFails) || 0;
+            const loaded = Number(v.dataset.tlLoaded);
+            const due = v.error ? loaded + Math.min(60000, 5000 * 2 ** fails)
+                : Math.min(v._tlDue ?? Infinity,
+                    loaded + Math.max(dur <= Number(v.dataset.tlDur) + 0.5 ? 30000 : 5000, (offset - dur) * 1000));
+            if (spent && !v.error) v._tlDue = due;
+            const stale = spent && performance.now() > due;
+            // Paused there is no next tick: come back once the newer snapshot is due.
+            if (spent && !stale && !playing && !(v.error && fails >= 4))
+                v._tlRetry = setTimeout(() => {
+                    if (document.getElementById(videoId) === v)
+                        this.tlSync(videoId, url, offset, playing, rate, muted, live);
+                }, due - performance.now() + 50);
+            if (v.dataset.tlUrl !== url || stale) {
+                v.dataset.tlDur = stale && dur > 0 ? dur : 0;
+                v.dataset.tlFails = stale && v.error ? fails + 1 : 0;
+                v.dataset.tlPlayer ||= Math.random().toString(36).slice(2, 10);
                 v.dataset.tlUrl = url;
-                v.src = url;
+                v.dataset.tlLive = live ? '1' : '';
+                v.dataset.tlLoaded = performance.now();
+                v._tlDue = undefined;
+                v.src = live ? `${url}${url.includes('?') ? '&' : '?'}snap=${v.dataset.tlPlayer}-${Date.now().toString(36)}` : url;
                 try { v.load(); } catch { }
                 v.currentTime = offset;
             } else if (!pastEnd) {

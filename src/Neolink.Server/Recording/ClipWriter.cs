@@ -517,7 +517,11 @@ public sealed class ClipWriter : IDisposable
     /// reads on a cold spinning disk, which is where terabyte archives live,
     /// reading straight through goes at full disk streaming speed instead.
     /// </summary>
-    internal static FragmentedScan ScanFragmented(Stream file)
+    internal static FragmentedScan ScanFragmented(Stream file) => ScanFragmented(file, null);
+
+    /// <summary>As above; <paramref name="from"/>, an earlier scan of the same file, is continued: only what was added
+    /// since is read, and its sample list grows in place.</summary>
+    internal static FragmentedScan ScanFragmented(Stream file, FragmentedScan? from)
     {
         long end = file.Length;
         long pos = 0; // bytes consumed so far: the stream never seeks backwards
@@ -536,30 +540,41 @@ public sealed class ClipWriter : IDisposable
         }
 
         var boxHead = new byte[8];
-        file.ReadExactly(boxHead);
-        pos += 8;
-        uint ftypLen = BinaryPrimitives.ReadUInt32BigEndian(boxHead);
-        if (!boxHead.AsSpan(4).SequenceEqual("ftyp"u8)) throw new InvalidOperationException("not an MP4");
+        byte[] init;
+        InitLayout layout;
+        int audioRate;
+        if (from is { } f)
+        {
+            (init, layout, audioRate) = (f.Init, f.Layout, f.AudioRate);
+            pos = file.Seek(f.FragEnd, SeekOrigin.Begin);
+        }
+        else
+        {
+            file.ReadExactly(boxHead);
+            pos += 8;
+            uint ftypLen = BinaryPrimitives.ReadUInt32BigEndian(boxHead);
+            if (!boxHead.AsSpan(4).SequenceEqual("ftyp"u8)) throw new InvalidOperationException("not an MP4");
 
-        // The init segment (ftyp + live moov) is reused verbatim by the builder.
-        var ftypRest = new byte[ftypLen - 8];
-        file.ReadExactly(ftypRest);
-        pos += ftypRest.Length;
-        file.ReadExactly(boxHead);
-        pos += 8;
-        uint moovLen = BinaryPrimitives.ReadUInt32BigEndian(boxHead);
-        var init = new byte[ftypLen + moovLen];
-        BinaryPrimitives.WriteUInt32BigEndian(init, ftypLen);
-        "ftyp"u8.CopyTo(init.AsSpan(4));
-        ftypRest.CopyTo(init.AsSpan(8));
-        boxHead.CopyTo(init.AsSpan((int)ftypLen));
-        file.ReadExactly(init.AsSpan((int)ftypLen + 8));
-        pos += moovLen - 8;
+            // The init segment (ftyp + live moov) is reused verbatim by the builder.
+            var ftypRest = new byte[ftypLen - 8];
+            file.ReadExactly(ftypRest);
+            pos += ftypRest.Length;
+            file.ReadExactly(boxHead);
+            pos += 8;
+            uint moovLen = BinaryPrimitives.ReadUInt32BigEndian(boxHead);
+            init = new byte[ftypLen + moovLen];
+            BinaryPrimitives.WriteUInt32BigEndian(init, ftypLen);
+            "ftyp"u8.CopyTo(init.AsSpan(4));
+            ftypRest.CopyTo(init.AsSpan(8));
+            boxHead.CopyTo(init.AsSpan((int)ftypLen));
+            file.ReadExactly(init.AsSpan((int)ftypLen + 8));
+            pos += moovLen - 8;
 
-        var layout = AnalyzeInit(init);
-        int audioRate = layout.Traks.Count > 1
-            ? (int)BinaryPrimitives.ReadUInt32BigEndian(init.AsSpan(layout.Traks[1].MdhdOff + 20))
-            : 0;
+            layout = AnalyzeInit(init);
+            audioRate = layout.Traks.Count > 1
+                ? (int)BinaryPrimitives.ReadUInt32BigEndian(init.AsSpan(layout.Traks[1].MdhdOff + 20))
+                : 0;
+        }
 
         // A big segment holds tens of thousands of fragments, so the per-moof walk
         // below allocates nothing: the buffer is reused (its bytes are consumed
@@ -568,7 +583,7 @@ public sealed class ClipWriter : IDisposable
         static bool IsBox(byte[] head, ReadOnlySpan<byte> type) => head.AsSpan(4, 4).SequenceEqual(type);
         byte[] moofBuf = Array.Empty<byte>();
 
-        var samples = new List<SampleRec>();
+        var samples = from?.Samples ?? new List<SampleRec>();
         while (pos + 8 <= end)
         {
             long boxStart = pos;

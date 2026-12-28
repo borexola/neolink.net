@@ -1639,6 +1639,23 @@ public static class SelfTest
                 AssertEq(Href(bad), "/");
         });
 
+        Test("timeline: past today's last event, next goes to the newest footage", () =>
+        {
+            static double? To(double now, double cursor, params (double Start, double End)[] f) => NewestFootage.Target(f, now, cursor);
+            Assert(To(1000, 500) == null, "no footage, no move");
+            AssertEq(To(1000, 500, (0, 600), (600, 1075)), 980); // a file being written is drawn past now
+            AssertEq(To(1000, 990, (0, 1075)), 990); // never back from inside the footage
+            AssertEq(To(1000, 4000, (0, 1075)), 980); // back from the empty part of the day
+            AssertEq(To(1000, 100, (0, 700)), 680); // recording stopped a while ago
+            AssertEq(To(1000, 100, (0, 700), (995, 1075)), 995); // just back: not the gap before it
+            AssertEq(To(1000, 100, (0, 990), (990, 1075)), 980); // a file that just rolled over
+            AssertEq(To(1000, 100, (0, 300), (0, 1075)), 980); // the camera with the newest footage decides
+            AssertEq(To(5, 1, (0, 80)), 1);
+            AssertEq(To(1000, 999.5, (0, 1075)), 980); // at the very end of what is being written
+            Assert(To(1000, 999.5, (0, 700)) == null && To(1000, 900, (0, 700)) == null, "never back to footage that ended before the cursor");
+            AssertEq(To(1000, 990, (0, 985), (995, 1000)), 995); // out of a gap, not left in it
+        });
+
         Test("camera number fields: odd values count as absent instead of throwing", () =>
         {
             static long? L(string v) => XmlUtil.Long(new System.Xml.Linq.XElement("v", v));
@@ -11935,6 +11952,65 @@ public static class SelfTest
             }
         });
 
+        Test("a pinned snapshot of a growing recording never changes, also once the file closes", () =>
+        {
+            var path = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}.mp4");
+            try
+            {
+                ulong dt = 0;
+                void Append(int frames)
+                {
+                    using var fs = new FileStream(path, FileMode.Append);
+                    for (int i = 0; i < frames; i++, dt += 3000)
+                    {
+                        var sample = new byte[24];
+                        sample[3] = 20;
+                        sample[4] = dt % 15000 == 0 ? (byte)0x65 : (byte)0x41;
+                        fs.Write(FMp4.BuildFragment((uint)(dt / 3000 + 1), dt, 3000, sample, dt % 15000 == 0));
+                    }
+                }
+                (byte[] Bytes, long Len, DateTime Time) Pin(string id)
+                {
+                    using var s = Recording.VirtualMp4.OpenPinned(path, id, out var len, out var time);
+                    var all = new byte[s!.Length];
+                    s.ReadExactly(all);
+                    return (all, len, time);
+                }
+                File.WriteAllBytes(path, FMp4.BuildInit(VideoCodec.H264,
+                    new byte[] { 0x67, 0x42, 0xE0, 0x1F, 0xA0 }, new byte[] { 0x68, 0xCE, 0x38, 0x80 }, null, 640, 360));
+                Append(10);
+                var first = Pin("p-1");
+                Append(20);
+                var later = Pin("q-1");
+                Assert(later.Bytes.Length > first.Bytes.Length, "a new id sees the new frames");
+                void Same(string when)
+                {
+                    var again = Pin("p-1");
+                    Assert(again.Bytes.AsSpan().SequenceEqual(first.Bytes) && again.Len == first.Len && again.Time == first.Time,
+                        $"the first snapshot is unchanged {when}");
+                }
+                // Reading on from an earlier scan gives the same index as reading the whole file.
+                using (var whole = Recording.VirtualMp4.Open(path))
+                {
+                    var all = new byte[whole.Length];
+                    whole.ReadExactly(all);
+                    Assert(all.AsSpan().SequenceEqual(later.Bytes), "a continued scan equals a full one");
+                }
+                Same("after more frames");
+                Append(5);
+                var third = Pin("q-2");
+                Append(5);
+                Pin("q-3"); // the player's third snapshot drops its first
+                Assert(Pin("q-2").Bytes.AsSpan().SequenceEqual(third.Bytes), "the one before the newest is kept");
+                Assert(Pin("q-1").Bytes.Length > third.Bytes.Length, "an older one is not");
+                Same("after another player's reloads");
+                Assert(Recording.ClipWriter.RefinalizeClassic(path), "the recording closes");
+                Same("after the file closed");
+                Assert(Recording.VirtualMp4.OpenPinned(path, "r-1", out _, out _) == null, "a closed file needs no snapshot");
+            }
+            finally { File.Delete(path); }
+        });
+
         Test("virtual classic index clamps a torn tail fragment", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
@@ -13891,6 +13967,50 @@ public static class SelfTest
                     Assert(asAdmin == 200 && asViewer == 404, $"{hidden}: admin {asAdmin}, limited viewer {asViewer}");
                 }
                 AssertEq((int)http.GetAsync($"/api/recordings/apicam{viewerQ}").Result.StatusCode, 404);
+                // A recording still being written: snap= gives one player a fixed copy it can seek in; without it, one plain reply.
+                {
+                    var segDir = Path.Combine(dir, "recordings", "apicam", "2026-01-05", "continuous");
+                    Directory.CreateDirectory(segDir);
+                    var segPath = Path.Combine(segDir, "10-00-00.mp4");
+                    File.WriteAllBytes(segPath, FMp4.BuildInit(VideoCodec.H264,
+                        new byte[] { 0x67, 0x42, 0xE0, 0x1F, 0xA0 }, new byte[] { 0x68, 0xCE, 0x38, 0x80 }, null, 640, 360));
+                    uint seq = 0;
+                    void Grow(int bytes)
+                    {
+                        var sample = new byte[bytes];
+                        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(sample, (uint)bytes - 4);
+                        sample[4] = 0x65;
+                        using var fs = new FileStream(segPath, FileMode.Append);
+                        fs.Write(FMp4.BuildFragment(++seq, (seq - 1) * 3000, 3000, sample, true));
+                    }
+                    (int Status, long? Total, string? Tag, bool NoStore, long? Sent) Seg(string query, bool ingress = false)
+                    {
+                        using var req = new HttpRequestMessage(HttpMethod.Get, $"/api/recordings/apicam/2026-01-05/10-00-00.mp4{query}");
+                        req.Headers.TryAddWithoutValidation("Range", "bytes=0-");
+                        if (ingress) req.Headers.TryAddWithoutValidation("X-Ingress-Path", "/api/hassio_ingress/selftest");
+                        using var res = http.Send(req);
+                        return ((int)res.StatusCode, res.Content.Headers.ContentRange?.Length, res.Headers.ETag?.Tag,
+                            res.Headers.CacheControl?.NoStore == true, res.Content.Headers.ContentLength);
+                    }
+                    Grow(1000);
+                    AssertEq(Seg(tokenQ).Status, 200);
+                    var snap1 = Seg($"{tokenQ}&snap=p-1");
+                    Assert(snap1 is { Status: 206, Total: > 1000, NoStore: true }, $"a snapshot is served in ranges: {snap1}");
+                    AssertEq(Seg($"{tokenQ}&snap=p-1", ingress: true), snap1); // also when small enough for the ingress proxy to buffer
+                    Grow((int)Web.WebApi.IngressBufferedMax);
+                    AssertEq(Seg($"{tokenQ}&snap=p-1"), snap1);
+                    var snap2 = Seg($"{tokenQ}&snap=p-2", ingress: true);
+                    Assert(snap2.Status == 206 && snap2.Total > snap1.Total && snap2.Tag != snap1.Tag, "a new snapshot has the new footage");
+                    AssertEq(snap2.Sent, (long?)Web.WebApi.IngressBufferedMax); // sliced for the ingress proxy, as other files
+                    AssertEq(Seg($"{viewerQ}&snap=p-3").Status, 404);
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, $"/api/recordings/apicam/2026-01-05/10-00-00.mp4{tokenQ}&snap=p-4"))
+                    {
+                        req.Headers.TryAddWithoutValidation("Range", "bytes=500-");
+                        using var res = http.Send(req);
+                        AssertEq((int)res.StatusCode, 410); // the middle of a snapshot that was dropped: never another one's bytes
+                    }
+                    File.Delete(segPath);
+                }
                 using (var req = new HttpRequestMessage(HttpMethod.Post, $"{evPath}/review{viewerQ}")
                        { Content = new StringContent("""{"reviewed":true}""", Encoding.UTF8, "application/json") })
                     AssertEq((int)http.Send(req).StatusCode, 404);

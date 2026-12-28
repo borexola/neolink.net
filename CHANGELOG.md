@@ -9,6 +9,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 ### Changed
 
 - **Clearer footage cards on the Monitor page.** Each camera shows its days of 24/7 footage and events as bars, with archived days in a lighter shade, so cameras are easy to compare.
+- **Timeline: Next event goes on to the newest footage after today's last event (#94),** about 20 seconds behind live.
 
 ### Fixed
 
@@ -16,6 +17,8 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **A damaged audio frame can no longer leave a camera without sound until a restart.**
 - **Home Assistant add-on: automatic MQTT turns TLS off again for a plain broker.** A TLS setting left over from another broker stopped the connection.
 - **The Events page shows a message when the server can't be reached,** instead of hanging on "Loading...", and recovers by itself.
+- **The Timeline shows the right picture in the recording still being written.** The last minutes of today always played from the start of that file, and playback fell behind.
+- **New events appear on an open Timeline within a minute,** without a reload.
 - **Short recordings can be skipped through in the Home Assistant sidebar.** Finished videos under 4 MB always played from the start there.
 - **Deleted events no longer stay in search results** when a large delete is only partly accepted, and events the server kept stay visible.
 - **Reolink camera logins never go through a system proxy.**

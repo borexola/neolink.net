@@ -117,6 +117,8 @@ Switching to another type over changes that are not applied asks first.
   video-editor arrangement (monitors on top, tracks docked below); the
   divider between monitors and tracks drags to taste, and every tile's
   camera button (or `S`) saves the frame under the cursor as a PNG.
+  With 24/7 recording on and Events only off, Next event (`]`) goes on to
+  the newest footage after today's last event.
 - **Events only** (beta), on the timeline's toolbar, plays the day as just
   its incidents: from wherever the cursor stands, playback hops to the next
   event, plays through it, hops again, and pauses after the day's last

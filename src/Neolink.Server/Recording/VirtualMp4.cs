@@ -38,6 +38,12 @@ public static class VirtualMp4
     /// per request makes If-Range restarts chase the writer forever.</summary>
     private const long SnapshotTtlMs = 8000;
 
+    /// <summary>Snapshots a player asked to keep (<see cref="OpenPinned"/>), by path and the player's own id.</summary>
+    private static readonly ConcurrentDictionary<(string Path, string Id), CacheEntry> Pinned = new();
+    private const int PinnedLimit = 96;
+    private static long _pinCount;
+    private static readonly Timer PinnedSweep = new(_ => TrimPinned(""), null, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10));
+
     private sealed record CacheEntry(long Length, DateTime MTime, byte[] Moov, long FragEnd, long MoovOff)
     {
         public long LastUse;
@@ -101,6 +107,92 @@ public static class VirtualMp4
             file.Dispose();
             throw;
         }
+    }
+
+    /// <summary>How far each growing file has been read, so the next snapshot reads only what was added since.</summary>
+    private static readonly ConcurrentDictionary<string, GrowingScan> Scans = new();
+    private sealed class GrowingScan
+    {
+        public ClipWriter.FragmentedScan? Scan;
+        public long LastUse = Environment.TickCount64;
+    }
+
+    /// <summary>Opens a growing recording as it was when this <paramref name="id"/> ("player-number") first asked, so the
+    /// player can seek in it. Null when the file is already closed: serve it as usual.</summary>
+    public static Stream? OpenPinned(string path, string id, out long snapshotLength, out DateTime snapshotMTime)
+    {
+        // Frames are only ever added behind the snapshot, and closing the file leaves them in place, so it stays valid.
+        var file = FootageVault.OpenRead(path);
+        try
+        {
+            (snapshotLength, snapshotMTime) = (0, default);
+            if (!Pinned.TryGetValue((path, id), out var entry))
+            {
+                if (!ClipWriter.IsFragmented(file))
+                {
+                    file.Dispose();
+                    return null;
+                }
+                var growing = Scans.GetOrAdd(path, _ => new GrowingScan());
+                lock (growing) // requests that race on a new id agree on one snapshot
+                {
+                    if (!Pinned.TryGetValue((path, id), out entry))
+                    {
+                        var scan = ClipWriter.ScanFragmented(file,
+                            growing.Scan is { } known && known.FragEnd <= file.Length ? known : null);
+                        growing.Scan = scan;
+                        growing.LastUse = Environment.TickCount64;
+                        entry = new CacheEntry(scan.FragEnd, File.GetLastWriteTimeUtc(path),
+                            ClipWriter.BuildClassicMoov(scan.Init, scan.Layout, scan.Samples, scan.AudioRate),
+                            scan.FragEnd, scan.Layout.MoovOff)
+                        {
+                            Created = Interlocked.Increment(ref _pinCount), LastUse = Environment.TickCount64,
+                        };
+                        Pinned[(path, id)] = entry;
+                    }
+                }
+                TrimPinned(id);
+            }
+            entry.LastUse = Environment.TickCount64;
+            snapshotLength = entry.Length;
+            snapshotMTime = entry.MTime;
+            // An encrypted file's length is fixed when it is opened, which may be just before the snapshot was made.
+            if (file.Length < entry.FragEnd)
+            {
+                file.Dispose();
+                file = FootageVault.OpenRead(path);
+            }
+            return new VirtualClassicStream(file, entry.MoovOff, entry.FragEnd, entry.Moov);
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>This player's snapshot was dropped and the file is still growing: a new one would not match what it already read.</summary>
+    public static bool SnapshotGone(string path, string id)
+    {
+        if (Pinned.ContainsKey((path, id))) return false;
+        using var file = FootageVault.OpenReadUnbuffered(path);
+        return ClipWriter.IsFragmented(file);
+    }
+
+    /// <summary>Drops what is no longer needed: a player keeps its new snapshot and the one before, and idle ones go.</summary>
+    private static void TrimPinned(string id)
+    {
+        long idle = Environment.TickCount64 - 60 * 60_000;
+        string player = id[..(id.LastIndexOf('-') + 1)];
+        // ToArray first: sorting the live dictionary can throw while another player adds to it.
+        var byUse = Pinned.ToArray().OrderByDescending(kv => kv.Value.LastUse).ToList();
+        var own = player.Length == 0 ? new() : byUse.Where(kv => kv.Key.Id.StartsWith(player, StringComparison.Ordinal))
+            .OrderByDescending(kv => kv.Value.Created).ToList();
+        foreach (var old in byUse.Where((kv, i) => i >= PinnedLimit || kv.Value.LastUse < idle).Concat(own.Skip(2)))
+            Pinned.TryRemove(old.Key, out _);
+        foreach (var old in Scans.ToArray().OrderByDescending(kv => kv.Value.LastUse)
+                     .Where((kv, i) => i >= PinnedLimit || kv.Value.LastUse < Environment.TickCount64 - 10 * 60_000).ToList())
+            Scans.TryRemove(old.Key, out _);
     }
 
     /// <summary>Where a classic file's overstated H.264 level sits, by path; AvcCPos -1 = nothing to fix.</summary>

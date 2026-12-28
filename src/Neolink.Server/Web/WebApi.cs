@@ -387,7 +387,11 @@ public static class WebApi
             : null;
     }
 
-    private static IResult ServeMp4(HttpContext ctx, string path, string? downloadName = null)
+    /// <summary>The request has no usable range, or one that begins with the file's first byte.</summary>
+    internal static bool FromStart(string? range) =>
+        !System.Net.Http.Headers.RangeHeaderValue.TryParse(range, out var parsed) || parsed.Ranges.Any(r => r.From == 0);
+
+    private static IResult ServeMp4(HttpContext ctx, string path, string? downloadName = null, string? snap = null)
     {
         // Home Assistant's ingress proxy forwards a small reply intact, ranged or not. A larger one loses its
         // Content-Length there and browsers fail to load it, so it is answered in ranged slices that fit.
@@ -404,13 +408,27 @@ public static class WebApi
         }
         try
         {
-            var stream = VirtualMp4.Open(path, out var snapLen, out var snapTime, out var growing);
+            bool growing = false;
+            long snapLen = 0;
+            DateTime snapTime = default;
+            if (snap is not { Length: > 0 and <= 32 }) snap = null;
+            // A player reads the start first, so a later part of an unknown snapshot means it was dropped: it loads a new one.
+            if (snap != null && !FromStart(ctx.Request.Headers.Range) && VirtualMp4.SnapshotGone(path, snap))
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                return Results.StatusCode(410);
+            }
+            var stream = snap != null ? VirtualMp4.OpenPinned(path, snap, out snapLen, out snapTime) : null;
+            if (stream != null)
+                ctx.Response.Headers.CacheControl = "no-store"; // one player's own copy, never asked for again
+            else
+                stream = VirtualMp4.Open(path, out snapLen, out snapTime, out growing);
             // A still-growing file is one plain 200 whatever its size:
             // Chrome resumes a ranged stream with If-Range long after
             // any snapshot of a growing file has rolled, and a mismatched
             // resume is a FATAL media error, not a clean restart. One
             // connection, one representation, nothing to mismatch.
-            bool ranges = Ranged(stream.Length, growing);
+            bool ranges = Ranged(stream!.Length, growing);
             if (!ranges)
                 ctx.Response.Headers.AcceptRanges = "none";
             return Results.Stream(stream, "video/mp4",
@@ -5073,7 +5091,7 @@ public static class WebApi
                 var path = cam == null ? null : events.SegmentPath(cam.Name, date, file);
                 return path == null
                     ? Results.Json(new { error = "no such recording" }, statusCode: 404)
-                    : ServeMp4(ctx, path);
+                    : ServeMp4(ctx, path, snap: ctx.Request.Query["snap"]); // the timeline's id for a file still being written
             });
 
             // Bulk export: every segment overlapping [from, to] of one day (so at

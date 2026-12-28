@@ -55,7 +55,7 @@
             </button>
             <button class="tool-btn tl-step" title="@T["Forward 1 second · →   (Ctrl+→ or . for 0.1 s)"]" @onclick="() => StepAsync(1)">+1s</button>
             <button class="tool-btn tl-step" title="@T["Forward 10 seconds · L or Shift+→"]" @onclick="() => StepAsync(10)">+10s</button>
-            <button class="tool-btn tl-step" title="@T["Next event · ]"]" @onclick="() => JumpEventAsync(1)">@UiIcon.Render("skip-fwd", 13)</button>
+            <button class="tool-btn tl-step" title="@(NextReachesNewest ? T["Next event, then the newest footage · ]"] : T["Next event · ]"])" @onclick="() => JumpEventAsync(1)">@UiIcon.Render("skip-fwd", 13)</button>
         </div>
 
         @* --- Events-only playback (beta): the day plays as just its incidents. --- *@
@@ -685,6 +685,7 @@
     private DotNetObjectReference<Timeline>? _selfRef;
     private PeriodicTimer? _clock;
     private DateTime _covRefreshed = DateTime.UtcNow; // last periodic coverage reload (today only)
+    private DateTime _marksRefreshed = DateTime.UtcNow; // the same for the day's events
     private DateTime _lastTick;
     private bool _scrubInit;
     private bool _railInit; // rail-divider drag hooked (focused studio only)
@@ -706,7 +707,7 @@
     private readonly HashSet<DateTime> _contentDays = new();
 
     /// <summary>One recording segment: seconds-of-day start, span and playback URL.</summary>
-    private sealed record Seg(double Start, double Span, string Url);
+    private sealed record Seg(double Start, double Span, string Url, bool Live = false);
     /// <summary>One event as a colored lane mark (seconds of day). Kind is the
     /// legend category the EVENTS filter switches on and off.</summary>
     /// <summary>CamStart: where the camera's own card copy begins (equals Start when there is none).</summary>
@@ -1207,49 +1208,7 @@
                 _supported = false;
                 return;
             }
-            foreach (var ev in events)
-            {
-                var start = ev.Start.ToLocalTime();
-                if (start.Date != _date) continue; // guards a day rollover mid-request
-                double s = (start - _date).TotalSeconds;
-                double dur = Math.Max(ev.Duration.TotalSeconds, 1);
-                double e = Math.Min(DaySeconds, s + dur);
-                if (!_marks.TryGetValue(ev.Camera, out var list))
-                    _marks[ev.Camera] = list = new List<Mark>();
-                var evKind = EventKind(ev.Labels);
-                double camStart = ev.HasCameraClip && ev.CameraClipStart is { } ccs
-                    ? Math.Clamp((ccs.ToLocalTime() - _date).TotalSeconds, 0, s) : s;
-                list.Add(new Mark(s, e, KindColor(evKind), $"{ev.LocalTitle(k => T[k])} · {start:HH:mm:ss}", evKind, camStart));
-
-                // The clip (full main-stream) is what plays; the sub-stream preview
-                // is a lighter fallback. Offset into the file = cursor − event start.
-                if (ev.HasClip || ev.HasPreview)
-                {
-                    var kind = ev.HasClip ? "clip" : "preview";
-                    if (!_eventSegs.TryGetValue(ev.Camera, out var segs))
-                        _eventSegs[ev.Camera] = segs = new List<Seg>();
-                    var url = $"{Base}/api/events/{Uri.EscapeDataString(ev.Id)}/{kind}{TokenQuery('?')}";
-                    // The clip can be shorter than the event when the stream died mid-way.
-                    double clipDur = ev.ClipSeconds is { } written && written > 0 ? Math.Min(written, dur) : dur;
-                    segs.Add(new Seg(s, clipDur,
-                        $"{url}{(url.Contains('?') ? '&' : '?')}v={ev.VideoVersion}"));
-                }
-                // The camera's own copy from its SD card covers only the gap before Neolink's
-                // own recording began (the seconds a battery camera spent waking up).
-                if (ev.HasCameraClip && ev.CameraClipStart is { } camStartUtc)
-                {
-                    double cs = (camStartUtc.ToLocalTime() - _date).TotalSeconds;
-                    double lead = Math.Min(s, cs + (ev.CameraClipSeconds ?? dur)) - cs;
-                    if (cs >= 0 && lead >= 1)
-                    {
-                        if (!_sdSegs.TryGetValue(ev.Camera, out var sdSegs))
-                            _sdSegs[ev.Camera] = sdSegs = new List<Seg>();
-                        var camUrl = $"{Base}/api/events/{Uri.EscapeDataString(ev.Id)}/camera{TokenQuery('?')}";
-                        sdSegs.Add(new Seg(cs, lead,
-                            $"{camUrl}{(camUrl.Contains('?') ? '&' : '?')}v={ev.VideoVersion}"));
-                    }
-                }
-            }
+            ApplyEvents(events);
         }
         catch
         {
@@ -1270,7 +1229,7 @@
             }));
             if (gen != _dayGen) return;
         }
-        _covRefreshed = DateTime.UtcNow; // the periodic refresh restarts from here
+        _covRefreshed = _marksRefreshed = DateTime.UtcNow; // the periodic refresh restarts from here
         if (_sdCard) _ = LoadSdStripAsync();
 
         // Autoplay: the day starts rolling as soon as it loads (first visit and
@@ -1280,27 +1239,89 @@
         await SyncVideosAsync();
     }
 
+    /// <summary>Today's events again, so new ones get their marks while the page stays open. A failed read keeps the old ones.</summary>
+    private async Task RefreshEventsAsync()
+    {
+        int gen = _dayGen;
+        try
+        {
+            var events = await GetJsonAsync<List<ApiEvent>>($"/api/events?limit=10000&date={_date:yyyy-MM-dd}");
+            if (events != null && gen == _dayGen) ApplyEvents(events);
+        }
+        catch { }
+    }
+
+    /// <summary>Rebuilds the lane marks and the playable event clips of the day.</summary>
+    private void ApplyEvents(List<ApiEvent> events)
+    {
+        _marks.Clear();
+        _eventSegs.Clear();
+        _sdSegs.Clear();
+        foreach (var ev in events)
+        {
+            var start = ev.Start.ToLocalTime();
+            if (start.Date != _date) continue; // guards a day rollover mid-request
+            double s = (start - _date).TotalSeconds;
+            double dur = Math.Max(ev.Duration.TotalSeconds, 1);
+            double e = Math.Min(DaySeconds, s + dur);
+            if (!_marks.TryGetValue(ev.Camera, out var list))
+                _marks[ev.Camera] = list = new List<Mark>();
+            var evKind = EventKind(ev.Labels);
+            double camStart = ev.HasCameraClip && ev.CameraClipStart is { } ccs
+                ? Math.Clamp((ccs.ToLocalTime() - _date).TotalSeconds, 0, s) : s;
+            list.Add(new Mark(s, e, KindColor(evKind), $"{ev.LocalTitle(k => T[k])} · {start:HH:mm:ss}", evKind, camStart));
+
+            // The clip (full main-stream) is what plays; the sub-stream preview
+            // is a lighter fallback. Offset into the file = cursor − event start.
+            if (ev.HasClip || ev.HasPreview)
+            {
+                var kind = ev.HasClip ? "clip" : "preview";
+                if (!_eventSegs.TryGetValue(ev.Camera, out var segs))
+                    _eventSegs[ev.Camera] = segs = new List<Seg>();
+                var url = $"{Base}/api/events/{Uri.EscapeDataString(ev.Id)}/{kind}{TokenQuery('?')}";
+                // The clip can be shorter than the event when the stream died mid-way.
+                double clipDur = ev.ClipSeconds is { } written && written > 0 ? Math.Min(written, dur) : dur;
+                segs.Add(new Seg(s, clipDur,
+                    $"{url}{(url.Contains('?') ? '&' : '?')}v={ev.VideoVersion}"));
+            }
+            // The camera's own copy from its SD card covers only the gap before Neolink's
+            // own recording began (the seconds a battery camera spent waking up).
+            if (ev.HasCameraClip && ev.CameraClipStart is { } camStartUtc)
+            {
+                double cs = (camStartUtc.ToLocalTime() - _date).TotalSeconds;
+                double lead = Math.Min(s, cs + (ev.CameraClipSeconds ?? dur)) - cs;
+                if (cs >= 0 && lead >= 1)
+                {
+                    if (!_sdSegs.TryGetValue(ev.Camera, out var sdSegs))
+                        _sdSegs[ev.Camera] = sdSegs = new List<Seg>();
+                    var camUrl = $"{Base}/api/events/{Uri.EscapeDataString(ev.Id)}/camera{TokenQuery('?')}";
+                    sdSegs.Add(new Seg(cs, lead,
+                        $"{camUrl}{(camUrl.Contains('?') ? '&' : '?')}v={ev.VideoVersion}"));
+                }
+            }
+        }
+    }
+
     private async Task LoadCoverageAsync(string camera)
     {
         var day = _date;
         var date = day.ToString("yyyy-MM-dd");
-        List<Seg> segs;
+        List<Seg>? segs = null;
         _covLoading.Add(camera);
         try
         {
             var files = await GetJsonAsync<List<ApiSegment>>(
                 $"/api/recordings/{Uri.EscapeDataString(camera)}/{date}");
-            segs = BuildSegs(files ?? new List<ApiSegment>(), camera, date);
+            if (files != null) segs = BuildSegs(files, camera, date);
         }
-        catch
-        {
-            segs = new List<Seg>();
-        }
+        catch { }
         finally
         {
             _covLoading.Remove(camera);
         }
-        if (day == _date) _cov[camera] = segs; // the day changed meanwhile: this answer is stale
+        if (day != _date) return; // the day changed meanwhile: this answer is stale
+        if (segs != null) _cov[camera] = segs;
+        else _cov.TryAdd(camera, new List<Seg>()); // a failed read keeps what is already shown
     }
 
     /// <summary>
@@ -1332,6 +1353,7 @@
             double start = parsed[i].Start;
             double dur = parsed[i].Seconds > 0.5 ? parsed[i].Seconds : typical;
             double span = dur;
+            bool live = false;
             if (i + 1 < parsed.Count)
             {
                 double gap = parsed[i + 1].Start - start;
@@ -1359,10 +1381,11 @@
                 // segment into the future.
                 span = Math.Max(Math.Max(0, parsed[i].Seconds),
                     (DateTime.Now - DateTime.Today).TotalSeconds - start + 75);
+                live = true;
             }
             span = Math.Min(span, DaySeconds - start);
             segs.Add(new Seg(start, span,
-                $"{Base}/api/recordings/{Uri.EscapeDataString(camera)}/{date}/{parsed[i].File}{TokenQuery('?')}"));
+                $"{Base}/api/recordings/{Uri.EscapeDataString(camera)}/{date}/{parsed[i].File}{TokenQuery('?')}", live));
         }
         return segs;
     }
@@ -1684,6 +1707,9 @@
         StateHasChanged();
     }
 
+    /// <summary>Past today's last event, Next goes on to the newest 24/7 footage. Not in Events only, which plays just events.</summary>
+    private bool NextReachesNewest => _date == DateTime.Today && _continuous && !_skipEvents;
+
     /// <summary>Snap to the previous/next detection across the included cameras:
     /// the fastest way to review a day: [ and ] hop from incident to incident.</summary>
     private async Task JumpEventAsync(int dir)
@@ -1697,6 +1723,16 @@
         double? target = dir > 0
             ? starts.Where(s => s > _t + 0.25).Cast<double?>().FirstOrDefault()
             : starts.Where(s => s < _t - 0.25).Cast<double?>().LastOrDefault();
+        if (target == null && dir > 0 && NextReachesNewest && !DayLoading) // while loading, the events may still be missing
+        {
+            int gen = _dayGen;
+            await Task.WhenAll(Included.Select(c => LoadCoverageAsync(c.Name)).ToList());
+            if (gen != _dayGen) return;
+            target = NewestFootage.Target(Included
+                    .SelectMany(c => _cov.TryGetValue(c.Name, out var segs) ? segs : new List<Seg>())
+                    .Select(s => (s.Start, s.Start + s.Span)).ToList(),
+                (DateTime.Now - _date).TotalSeconds, _t);
+        }
         if (target == null) return;
         _t = target.Value;
         EnsureCursorVisible(center: true);
@@ -1826,16 +1862,31 @@
                 // Without this a suspend/resume (or any recording that starts
                 // after the day loaded) records to disk but the lanes stay
                 // blank until a manual reload: REC on, timeline empty.
-                if (_date == DateTime.Today && _continuous && Included.Any()
-                    && now - _covRefreshed > TimeSpan.FromSeconds(60))
+                // Playing close to live needs the next file sooner: within NewestFootage.Margin of its start.
+                bool nearLive = _playing && _t > (DateTime.Now - _date).TotalSeconds - 60;
+                bool marksDue = now - _marksRefreshed > TimeSpan.FromSeconds(60);
+                bool covDue = _continuous && now - _covRefreshed > TimeSpan.FromSeconds(nearLive ? 15 : 60);
+                if (_date == DateTime.Today && _supported && Included.Any() && (marksDue || covDue))
                 {
-                    _covRefreshed = now;
+                    if (marksDue) _marksRefreshed = now;
+                    if (covDue) _covRefreshed = now;
+                    var (at, speed) = (_t, _speed);
                     await InvokeAsync(async () =>
                     {
-                        foreach (var cam in Included)
-                            await LoadCoverageAsync(cam.Name);
+                        if (marksDue) await RefreshEventsAsync();
+                        if (covDue)
+                            foreach (var cam in Included.ToList())
+                                await LoadCoverageAsync(cam.Name);
+                        // Paused, an empty tile gets the footage that has arrived under the cursor.
+                        if (!_playing && Included.Any(c => _noFootage.Contains(c.Name) && SegmentAt(c.Name) != null))
+                            await SyncVideosAsync();
                         StateHasChanged();
                     });
+                    // The videos played on while this was read: count that time now, or they jump back and then forward.
+                    // Not after a jump, a new speed or a press of Play meanwhile: they did not play from here all along.
+                    var after = DateTime.UtcNow;
+                    elapsed = _t != at || _speed != speed || _lastTick != now ? 0 : elapsed + (after - now).TotalSeconds;
+                    _lastTick = after;
                 }
 
                 if (!_playing) continue;
@@ -1916,6 +1967,7 @@
                     playing = _playing,
                     rate = _speed,
                     muted = !IsAudio(cam.Name),
+                    live = seg.Live,
                 });
             }
         }
