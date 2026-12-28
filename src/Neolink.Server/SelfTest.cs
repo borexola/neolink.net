@@ -13512,7 +13512,7 @@ public static class SelfTest
                 }
 
                 // Behind Home Assistant ingress a file too large for the proxy to buffer is
-                // answered in ranged slices that fit; a small one, and direct access, are as before.
+                // answered in ranged slices that fit; a small one, and direct access, take ranges as asked.
                 {
                     var bigPath = Path.Combine(evDir, "preview.mp4");
                     HttpResponseMessage Preview(string? range, bool ingress)
@@ -13571,10 +13571,14 @@ public static class SelfTest
                             File.WriteAllBytes(bigPath, big.AsSpan(0, 1000).ToArray());
                             using (var res = Preview("bytes=0-", ingress: true))
                             {
-                                AssertEq((int)res.StatusCode, 200); // fits the proxy's buffer: one plain response
-                                AssertEq(res.Headers.AcceptRanges.Single(), "none");
-                                AssertEq(res.Content.Headers.ContentLength, (long?)1000);
+                                AssertEq((int)res.StatusCode, 206); // fits the proxy's buffer: whole, but the player can seek
+                                AssertEq(res.Content.Headers.ContentRange!.ToString(), "bytes 0-999/1000");
+                                Assert(!res.Headers.CacheControl!.NoStore, "a small file keeps its caching");
                             }
+                            using (var res = Preview("bytes=600-", ingress: true))
+                                Assert(res.Content.ReadAsByteArrayAsync().Result.SequenceEqual(big[600..1000]), "a seek gets the rest");
+                            using (var res = Preview(null, ingress: true))
+                                AssertEq((int)res.StatusCode, 200); // no Range: the whole file
                         }
                         finally { File.Delete(bigPath); }
                     }

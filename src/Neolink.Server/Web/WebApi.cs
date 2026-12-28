@@ -389,13 +389,13 @@ public static class WebApi
 
     private static IResult ServeMp4(HttpContext ctx, string path, string? downloadName = null)
     {
-        // Behind Home Assistant ingress a file the proxy buffers is one plain 200. A larger one loses its
+        // Home Assistant's ingress proxy forwards a small reply intact, ranged or not. A larger one loses its
         // Content-Length there and browsers fail to load it, so it is answered in ranged slices that fit.
         bool ingress = ctx.Request.Headers.ContainsKey("X-Ingress-Path");
         bool Ranged(long length, bool growing)
         {
-            if (growing || ingress && length <= IngressBufferedMax) return false;
-            if (!ingress || downloadName != null) return true;
+            if (growing) return false;
+            if (!ingress || downloadName != null || length <= IngressBufferedMax) return true;
             if (CapRange(ctx.Request.Headers.Range, length, IngressBufferedMax) is { } slice)
                 ctx.Request.Headers.Range = slice;
             // A browser cache holding parts of the file asks for ranges with an end, which cannot be capped.

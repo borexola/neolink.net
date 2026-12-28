@@ -16,6 +16,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **A damaged audio frame can no longer leave a camera without sound until a restart.**
 - **Home Assistant add-on: automatic MQTT turns TLS off again for a plain broker.** A TLS setting left over from another broker stopped the connection.
 - **The Events page shows a message when the server can't be reached,** instead of hanging on "Loading...", and recovers on the next refresh.
+- **Short recordings can be skipped through in the Home Assistant sidebar.** Finished videos under 4 MB always played from the start there.
 - **Deleted events no longer stay in search results** when a large delete is only partly accepted.
 - **Reolink camera logins never go through a system proxy.**
 - **Settings files with tokens and keys are private from the first byte written,** and still save on storage that refuses file permissions.
