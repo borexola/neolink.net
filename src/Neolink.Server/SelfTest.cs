@@ -17749,6 +17749,7 @@ public static class SelfTest
                 using (var live = Socket("/api/stream?path=/yard/mainStream", viewer, out int no)) AssertEq(no, 0);
                 foreach (var path in new[] { "/api/talk?camera=yard", "/api/system/logs?x=1", "/api/features?x=1" }) // a socket goes both ways, on any route
                     using (var ws = Socket(path, viewer, out int no)) AssertEq(no, 403);
+                using (var scrub = Socket("/api/timeline/scrub?x=1", viewer, out int no)) AssertEq(no, 404); // let through; no scrub store here
 
                 // Once accounts exist the scene note for the AI is the admin's alone, and nobody else can blank it.
                 AssertEq(Note(admin), note);
@@ -18329,6 +18330,99 @@ public static class SelfTest
             AssertEq(File.ReadAllText(Path.Combine(dir2, "push.json")), before);
             foreach (var d in new[] { dir, dir2 }) try { Directory.Delete(d, recursive: true); } catch { }
             Assert(cams.Distinct().Count() == 5, $"healthy device lost alerts: got [{string.Join(",", cams)}]");
+        });
+
+        Test("web API: a viewer scrubs the Timeline of its own cameras only", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            try
+            {
+                int port = FreeTcpPort();
+                var store = new Recording.EventStore(dir);
+                var scrubStore = new Recording.ScrubTrackStore(store);
+                var hub = new Streaming.StreamHub("apicam");
+                var sps = new byte[] { 0x67, 0x42, 0xE0, 0x1F, 0xA0 };
+                var pps = new byte[] { 0x68, 0xCE, 0x38, 0x80 };
+                var idr = new byte[44]; Array.Fill(idr, (byte)0x7E); idr[0] = 0x65; idr[1] = 0x80;
+                byte[] Au(params byte[][] nals)
+                {
+                    var ms = new MemoryStream();
+                    foreach (var n in nals) { ms.Write(new byte[] { 0, 0, 0, 1 }); ms.Write(n); }
+                    return ms.ToArray();
+                }
+                hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null, Au(sps, pps, idr)));
+                using (var sw = new Recording.ScrubTrackWriter("apicam", store, scrubStore, minIntervalMs: 0))
+                {
+                    sw.Enqueue(new Streaming.HubVideo(1, Au(sps, pps, idr), true, 0), hub, new DateTime(2026, 12, 5, 10, 0, 0));
+                    var dl = DateTime.UtcNow.AddSeconds(5);
+                    while (DateTime.UtcNow < dl && scrubStore.TryGetFrame("apicam", "2026-12-05", 36000) == null)
+                        Thread.Sleep(20);
+                }
+                Web.WebCameraInfo Cam(string name, Streaming.StreamHub h) => new(name,
+                    new List<Web.WebStreamInfo> { new("mainStream", $"/{name}/mainStream", h) },
+                    new StubCameraControl(name), PermittedUsers: null);
+                var recSettings = new Recording.RecordingSettings(dir);
+                foreach (var c in new[] { "apicam", "hidecam" })
+                    recSettings.Update(c, events: true, continuous: true, eventTypes: null, setEventTypes: false, scrub: true);
+                var users = new Web.UserStore(dir);
+                users.Add("boss", "secret123", admin: true);
+                var watcher = users.Add("watcher", "secret123", admin: false, viewer: true);
+                users.SetCameras("watcher", new List<string> { "apicam" });
+                var token = users.IssueToken(watcher);
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1",
+                    Port = port,
+                    WebUi = false,
+                    Cameras = new[] { Cam("apicam", hub), Cam("hidecam", new Streaming.StreamHub("hidecam")) },
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    Events = store,
+                    ScrubStore = scrubStore,
+                    RecordingSettings = recSettings,
+                    UserStore = users,
+                    Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                    Viewers = new Streaming.ViewerRegistry(),
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+                var kdl = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, $"/api/features?token={Uri.EscapeDataString(token)}"); break; }
+                    catch when (DateTime.UtcNow < kdl) { Thread.Sleep(100); }
+                }
+                Assert(users.ValidateToken(token)?.ReadOnly == true, "the account is a viewer");
+                using var ws = new System.Net.WebSockets.ClientWebSocket();
+                ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/api/timeline/scrub?token={Uri.EscapeDataString(token)}"), cts.Token).GetAwaiter().GetResult();
+                var buf = new byte[8192];
+                void Ask(string camera) => ws.SendAsync(Encoding.UTF8.GetBytes(
+                        $"{{\"camera\":\"{camera}\",\"date\":\"2026-12-05\",\"t\":36000,\"mode\":\"webcodecs\"}}"),
+                    System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+                using var rcv = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                rcv.CancelAfter(TimeSpan.FromSeconds(10));
+                Ask("apicam");
+                var cfg = ws.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
+                AssertEq(cfg.MessageType, System.Net.WebSockets.WebSocketMessageType.Text);
+                Assert(Encoding.UTF8.GetString(buf, 0, cfg.Count).Contains("\"config\"", StringComparison.Ordinal), "the viewer gets its camera's config");
+                var frame = ws.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
+                AssertEq(frame.MessageType, System.Net.WebSockets.WebSocketMessageType.Binary);
+                Ask("hidecam");
+                var closed = ws.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
+                AssertEq(closed.MessageType, System.Net.WebSockets.WebSocketMessageType.Close);
+                AssertEq(ws.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+            }
+            finally
+            {
+                cts.Cancel();
+                if (server != null) try { server.GetAwaiter().GetResult(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
         });
 
         Test("SIGTERM: the whole server stops cleanly, with and without the web UI", () =>

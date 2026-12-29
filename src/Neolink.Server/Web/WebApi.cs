@@ -5826,8 +5826,8 @@ public static class WebApi
     private static bool ViewerMay(HttpContext ctx)
     {
         var route = (ctx.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
-        // Sockets arrive as GET (CONNECT over HTTP/2) and carry both ways: only the live video one is watching.
-        if (ctx.WebSockets.IsWebSocketRequest) return route == "/api/stream";
+        // Sockets arrive as GET (CONNECT over HTTP/2) and carry both ways: only live video and Timeline scrubbing are watching.
+        if (ctx.WebSockets.IsWebSocketRequest) return route is "/api/stream" or "/api/timeline/scrub";
         if (route == "/api/talk") return false;
         return HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method)
                || (route != null && ViewerWrites.Contains((ctx.Request.Method.ToUpperInvariant(), route)));
