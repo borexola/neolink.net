@@ -125,7 +125,7 @@ public sealed class LoginGuard
 
     /// <summary>Whether this attempt must be refused outright, and for how many
     /// more seconds. Must be checked before the password is verified.</summary>
-    public bool Blocked(string account, string? address, out int retryAfterSeconds)
+    public bool Blocked(string? account, string? address, out int retryAfterSeconds)
     {
         retryAfterSeconds = 0;
         var s = _settings();
@@ -134,7 +134,7 @@ public sealed class LoginGuard
         lock (_gate)
         {
             var until = DateTime.MinValue;
-            if (_accounts.TryGetValue(account, out var a) && a.BlockedUntil > now)
+            if (account != null && _accounts.TryGetValue(account, out var a) && a.BlockedUntil > now)
                 until = a.BlockedUntil;
             if (address != null && _addresses.TryGetValue(address, out var ip) && ip.BlockedUntil > now && ip.BlockedUntil > until)
                 until = ip.BlockedUntil;
@@ -146,8 +146,8 @@ public sealed class LoginGuard
 
     /// <summary>A wrong password or unknown username landed. Unknown names lock
     /// no account but still burn the address's allowance, which is what catches
-    /// enumeration and spraying.</summary>
-    public void RecordFailure(string account, string? address)
+    /// enumeration and spraying. Null = no account, the address only.</summary>
+    public void RecordFailure(string? account, string? address)
     {
         var s = _settings();
         if (!s.Enabled) return;
@@ -155,7 +155,7 @@ public sealed class LoginGuard
         var span = LockSpan(s);
         lock (_gate)
         {
-            if (Bump(_accounts, account, now, span, Math.Max(1, s.MaxAttempts)))
+            if (account != null && Bump(_accounts, account, now, span, Math.Max(1, s.MaxAttempts)))
                 Log.Warn($"Sign-in protection: account '{account}' locked for {span.TotalMinutes:0} min " +
                          $"after {Math.Max(1, s.MaxAttempts)} failed sign-ins" +
                          (address == null ? "" : $" (last from {address})"));

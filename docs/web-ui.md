@@ -270,6 +270,24 @@ the server log says why. Two settings cover unusual providers: **Username
 claim** (default `preferred_username`) and sending the client secret in the
 request body instead of the Authorization header.
 
+### Signing in from the mobile app
+
+The app signs in through the same provider in the phone's browser (RFC 8252),
+with no change at the provider. It opens
+`<redirect home>oidc/start?app=<S256 challenge>&return=net.neolink.app:/sso`;
+after the provider, the server sends a one-time code (no token) back to
+`net.neolink.app:/sso`, and the app trades it with
+`POST /api/auth/sso/redeem {"code","verifier"}` for a normal 30-day session.
+
+- The code works once, for 60 seconds, and only with the verifier behind the
+  challenge the app sent. Every failure gets the same `401`, and failures count
+  toward sign-in protection like wrong passwords (the address, and the account
+  whose code it was).
+- The provider is asked to show its login page every time (`prompt=login`), so
+  no page or other app can get a code silently from a live provider session.
+- No other return address is accepted, so the route cannot redirect anywhere else.
+- `/api/auth/status` lists the app address as `sso.app` when this is offered.
+
 ## Language
 
 The UI ships in English, French, German, Spanish, Dutch, Polish and

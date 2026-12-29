@@ -10,6 +10,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 - **Opt-in instant timeline scrubbing.** A new per-camera *Instant timeline scrubbing* toggle under *Recording → Continuous (24/7)* (off by default, sub-stream cameras only) saves one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline.
 - **Viewer accounts that can only watch.** An account set to "Viewer (read-only)" under Users sees live video, recordings and events and can download them, but changes nothing (#95).
+- **Identity-provider sign-in for the mobile app.** The app can sign in through the same provider as the web page, using the phone's browser and a one-time code; the provider settings do not change.
 
 ### Changed
 

@@ -356,6 +356,7 @@ public static class WebApi
     private sealed record SsoSettingsRequest(bool? Enabled, string? Authority, string? ClientId, string? ClientSecret,
         string? DisplayName, string? RedirectUrl, bool? Auto, string? UsernameClaim, string? ClientAuth);
     private sealed record SsoLoginRequest(string? Login);
+    private sealed record SsoRedeemRequest(string? Code, string? Verifier);
 
     /// <summary>
     /// Serves a recording segment or event clip. Old-format (fragmented) files,
@@ -725,7 +726,7 @@ public static class WebApi
                 defaultLanguage = serverLanguage.Code,
                 // Non-null = offer "Sign in with ..."; home is the only page address it works from.
                 sso = userStore.GetSso() is { Enabled: true } sso && userStore.Enabled
-                    ? new { name = sso.DisplayName, auto = sso.Auto, home = OidcClient.HomeOf(sso) }
+                    ? new { name = sso.DisplayName, auto = sso.Auto, home = OidcClient.HomeOf(sso), app = SsoAppCodes.Redirect }
                     : null,
             });
         });
@@ -867,11 +868,21 @@ public static class WebApi
         // ---- identity-provider sign-in (OIDC): browser doors, outside /api -----
 
         var oidc = new OidcClient();
+        var appCodes = new SsoAppCodes();
+        const string AppFailed = SsoAppCodes.Redirect + "?error=";
 
+        // ?app=<S256 challenge>&return=<the app's scheme> starts a round trip that ends in the mobile app (RFC 8252).
         app.MapGet("/oidc/start", async (HttpContext ctx) =>
         {
             var s = userStore.GetSso();
             if (!s.Enabled || !userStore.Enabled) return Results.NotFound();
+            string? challenge = null;
+            if (ctx.Request.Query.ContainsKey("app") || ctx.Request.Query.ContainsKey("return"))
+            {
+                challenge = ctx.Request.Query["app"].ToString();
+                if (!SsoAppCodes.IsChallenge(challenge) || ctx.Request.Query["return"].ToString() != SsoAppCodes.Redirect)
+                    return Results.Text("This app sign-in link is not valid.", statusCode: 400);
+            }
             try
             {
                 var d = await oidc.DiscoverAsync(s, ctx.RequestAborted);
@@ -885,12 +896,13 @@ public static class WebApi
                     Path = OidcClient.CookiePathOf(s),
                     MaxAge = TimeSpan.FromMinutes(10),
                 });
-                return Results.Redirect(OidcClient.AuthorizeUrl(d, s, seed, OidcClient.NewSecret()));
+                var state = challenge == null ? OidcClient.NewSecret() : SsoAppCodes.StateFor(challenge);
+                return Results.Redirect(OidcClient.AuthorizeUrl(d, s, seed, state));
             }
             catch (Exception ex) when (ex is OidcException or HttpRequestException or OperationCanceledException or JsonException)
             {
                 Log.Warn($"Provider sign-in cannot start: {ex.Message}");
-                return Results.Redirect("../?sso_error=failed");
+                return Results.Redirect(challenge == null ? "../?sso_error=failed" : AppFailed + "failed");
             }
         });
 
@@ -899,9 +911,10 @@ public static class WebApi
             var s = userStore.GetSso();
             if (!s.Enabled || !userStore.Enabled) return Results.NotFound();
             var outcome = "failed";
+            string? code = ctx.Request.Query["code"], state = ctx.Request.Query["state"];
+            var challenge = SsoAppCodes.ChallengeOf(state);
             try
             {
-                string? code = ctx.Request.Query["code"], state = ctx.Request.Query["state"];
                 var seed = ctx.Request.Cookies[OidcClient.Cookie];
                 if (ctx.Request.Query["error"].ToString() is { Length: > 0 } refused)
                     throw new OidcException($"the provider answered '{LoginGuard.TrackKey(refused)}'");
@@ -915,6 +928,15 @@ public static class WebApi
                     throw new OidcException($"no account has the provider login '{LoginGuard.TrackKey(id.Username)}' " +
                                             $"(subject '{LoginGuard.TrackKey(id.Subject)}')");
                 }
+                if (challenge != null)
+                {
+                    // The app gets a code it alone can redeem; the token never reaches the browser.
+                    var once = appCodes.Issue(challenge, user.Name, userStore.IssueToken(user))
+                        ?? throw new OidcException("too many app sign-ins are waiting to be redeemed");
+                    Log.Info($"Provider sign-in: '{user.Name}' (app code handed out)");
+                    ctx.Response.Headers.CacheControl = "no-store";
+                    return Results.Redirect($"{SsoAppCodes.Redirect}?code={once}");
+                }
                 Log.Info($"Provider sign-in: '{user.Name}'");
                 // The token goes where the UI keeps it, never into a URL; the stored value is itself JSON.
                 var stored = JsonSerializer.Serialize(JsonSerializer.Serialize(new { token = userStore.IssueToken(user) }));
@@ -925,8 +947,35 @@ public static class WebApi
             catch (Exception ex) when (ex is OidcException or HttpRequestException or OperationCanceledException or JsonException)
             {
                 Log.Warn($"Provider sign-in failed: {ex.Message}");
-                return Results.Redirect($"../?sso_error={outcome}");
+                return Results.Redirect(challenge == null ? $"../?sso_error={outcome}" : AppFailed + outcome);
             }
+        });
+
+        // The app trades its one-time code and the verifier behind its challenge for a session.
+        app.MapPost("/api/auth/sso/redeem", async (SsoRedeemRequest req, HttpContext ctx) =>
+        {
+            if (!userStore.GetSso().Enabled || !userStore.Enabled) return Results.NotFound();
+            if (string.IsNullOrEmpty(req.Code) || string.IsNullOrEmpty(req.Verifier))
+                return Results.Json(new { error = "provide code and verifier" }, statusCode: 400);
+            var address = LoginGuard.ClientAddress(ctx.Connection.RemoteIpAddress, ctx.Request.Headers["X-Forwarded-For"]);
+            if (loginGuard.Blocked(null, address, out var retryAfter))
+            {
+                ctx.Response.Headers.RetryAfter = retryAfter.ToString();
+                await Task.Delay(Random.Shared.Next(250, 500));
+                return Results.Json(new { error = "too many failed sign-ins: try again later" }, statusCode: 429);
+            }
+            var (owner, token) = appCodes.Redeem(req.Code, req.Verifier);
+            var user = token == null ? null : userStore.ValidateToken(token);
+            if (user == null)
+            {
+                var name = owner == null ? null : LoginGuard.TrackKey(owner);
+                Log.Info("Failed app sign-in code" + (name == null ? "" : $" for '{name}'") + (address == null ? "" : $" from {address}"));
+                loginGuard.RecordFailure(name, address);
+                await Task.Delay(Random.Shared.Next(250, 500));
+                return Results.Json(new { error = "sign-in failed" }, statusCode: 401);
+            }
+            Log.Info($"App sign-in by provider: '{user.Name}'");
+            return Results.Json(new { token, user = user.Name, admin = user.Admin, viewer = user.ReadOnly });
         });
 
         object ShapeSso(string? problem = null)

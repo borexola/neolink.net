@@ -34,6 +34,64 @@ public sealed class SsoSettings
     public SsoSettings Copy() => (SsoSettings)MemberwiseClone();
 }
 
+/// <summary>One-time codes that hand a provider sign-in to the mobile app (RFC 8252): single use, 60 s, bound to the app's S256 challenge.</summary>
+public sealed class SsoAppCodes
+{
+    /// <summary>The only address an app round trip returns to: the app's private-use scheme, never http(s).</summary>
+    public const string Redirect = "net.neolink.app:/sso";
+    public static readonly TimeSpan Life = TimeSpan.FromSeconds(60);
+    public const int MaxPending = 64;
+    /// <summary>Per account, so one account cannot fill the store; its oldest goes first.</summary>
+    public const int MaxPerAccount = 4;
+
+    private sealed record Entry(string Challenge, string User, string Token, DateTime Expires);
+    private readonly Dictionary<string, Entry> _codes = new(StringComparer.Ordinal);
+    /// <summary>Test seam.</summary>
+    internal Func<DateTime> Clock = () => DateTime.UtcNow;
+
+    /// <summary>A base64url SHA-256, as the app sends it.</summary>
+    public static bool IsChallenge(string? s) =>
+        s is { Length: 43 } && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    /// <summary>App-mode state is "random.challenge"; the nonce and PKCE derived from it bind it to the cookie.</summary>
+    public static string StateFor(string challenge) => OidcClient.NewSecret() + "." + challenge;
+
+    public static string? ChallengeOf(string? state) =>
+        state is { Length: 87 } && state[43] == '.' && IsChallenge(state[44..]) ? state[44..] : null;
+
+    /// <summary>A new code for this sign-in, or null when too many wait.</summary>
+    public string? Issue(string challenge, string user, string token)
+    {
+        lock (_codes)
+        {
+            var now = Clock();
+            foreach (var spent in _codes.Where(kv => kv.Value.Expires <= now).Select(kv => kv.Key).ToList())
+                _codes.Remove(spent);
+            var own = _codes.Where(kv => kv.Value.User == user).OrderBy(kv => kv.Value.Expires).Select(kv => kv.Key).ToList();
+            foreach (var oldest in own.Take(own.Count - MaxPerAccount + 1))
+                _codes.Remove(oldest);
+            if (_codes.Count >= MaxPending) return null;
+            var code = OidcClient.NewSecret();
+            _codes[code] = new Entry(challenge, user, token, now + Life);
+            return code;
+        }
+    }
+
+    /// <summary>Spends the code, right or wrong. Token only when live and the verifier matches; User names who a live code belonged to.</summary>
+    public (string? User, string? Token) Redeem(string code, string verifier)
+    {
+        Entry? e;
+        lock (_codes)
+            if (!_codes.Remove(code, out e)) return (null, null);
+        if (e.Expires <= Clock()) return (null, null);
+        bool valid = verifier.Length is >= 43 and <= 128
+            && verifier.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_' or '~');
+        var actual = OidcClient.Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(valid ? verifier : "")));
+        return CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(actual), Encoding.ASCII.GetBytes(e.Challenge)) && valid
+            ? (e.User, e.Token) : (e.User, null);
+    }
+}
+
 /// <summary>A sign-in the provider or its answer got wrong; the message is for the server log.</summary>
 public sealed class OidcException(string message) : Exception(message);
 
@@ -146,6 +204,8 @@ public sealed class OidcClient
             ["code_challenge"] = challenge,
             ["code_challenge_method"] = "S256",
         });
+        // App mode: the person always sees the provider's login, so no page or app gets a code from a live session.
+        if (SsoAppCodes.ChallengeOf(state) != null) query += "&prompt=login";
         return d.AuthorizationEndpoint + (d.AuthorizationEndpoint.Contains('?') ? '&' : '?') + query;
     }
 
@@ -394,7 +454,7 @@ public sealed class OidcClient
     private static string Form(Dictionary<string, string> fields) =>
         string.Join('&', fields.Select(f => $"{Uri.EscapeDataString(f.Key)}={Uri.EscapeDataString(f.Value)}"));
 
-    private static string Base64Url(byte[] data) =>
+    internal static string Base64Url(byte[] data) =>
         Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     private static byte[] FromBase64Url(string s)

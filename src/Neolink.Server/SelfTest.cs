@@ -14955,6 +14955,7 @@ public static class SelfTest
                 AssertEq(GetJson(http, "/api/auth/status").GetProperty("sso").ValueKind, System.Text.Json.JsonValueKind.Null);
                 AssertEq((int)Call(HttpMethod.Get, "/oidc/start").StatusCode, 404);
                 AssertEq((int)Call(HttpMethod.Get, "/oidc/callback?code=c&state=s").StatusCode, 404);
+                AssertEq((int)Call(HttpMethod.Post, "/api/auth/sso/redeem", """{"code":"c","verifier":"v"}""").StatusCode, 404);
 
                 var redirect = $"http://127.0.0.1:{port}/oidc/callback";
                 string Settings(string extra = "") =>
@@ -15000,6 +15001,7 @@ public static class SelfTest
                     AssertEq(q["redirect_uri"], redirect);
                     AssertEq(q["scope"], "openid profile email");
                     AssertEq(q["code_challenge_method"], "S256");
+                    AssertEq(q["prompt"], null);
                     challenge = q["code_challenge"]!;
                     var set = start.Headers.GetValues("Set-Cookie").Single();
                     Assert(set.Contains("httponly", StringComparison.OrdinalIgnoreCase) && set.Contains("samesite=lax", StringComparison.OrdinalIgnoreCase)
@@ -15069,6 +15071,92 @@ public static class SelfTest
                     "unknown", "a userinfo answer about a different subject");
                 Reset();
 
+                // App mode (RFC 8252): the callback hands the app's scheme a one-time code, redeemed with the verifier.
+                AssertEq(GetJson(http, "/api/auth/status").GetProperty("sso").GetProperty("app").GetString(), "net.neolink.app:/sso");
+                const string back = "net.neolink.app%3A%2Fsso";
+                static string Challenge(string v) => B64(System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(v)));
+                string verifier = Web.OidcClient.NewSecret(), other = Web.OidcClient.NewSecret();
+                HttpResponseMessage AppFlow(string v, Action? lie = null, Func<string, string>? swap = null)
+                {
+                    using var start = Call(HttpMethod.Get, $"/oidc/start?app={Challenge(v)}&return={back}");
+                    AssertEq((int)start.StatusCode, 302);
+                    var q = System.Web.HttpUtility.ParseQueryString(start.Headers.Location!.Query);
+                    AssertEq(q["redirect_uri"], redirect);
+                    AssertEq(q["prompt"], "login");
+                    nonce = q["nonce"]!;
+                    lie?.Invoke();
+                    var cookie = start.Headers.GetValues("Set-Cookie").Single().Split(';')[0];
+                    return Call(HttpMethod.Get, $"/oidc/callback?code=the-code&state={Uri.EscapeDataString(swap?.Invoke(q["state"]!) ?? q["state"]!)}", cookie: cookie);
+                }
+                string AppCode(HttpResponseMessage res)
+                {
+                    using (res)
+                    {
+                        AssertEq((int)res.StatusCode, 302);
+                        var to = res.Headers.Location!.OriginalString;
+                        Assert(to.StartsWith("net.neolink.app:/sso?code=", StringComparison.Ordinal) && to.Length == 26 + 43, $"a code goes to the app: {to}");
+                        Assert(res.Headers.CacheControl?.NoStore == true && !res.Headers.Contains("Set-Cookie"), "and nothing else");
+                        return to[26..];
+                    }
+                }
+                void AppRefused(HttpResponseMessage res, string why, string what)
+                {
+                    using (res)
+                    {
+                        AssertEq((int)res.StatusCode, 302);
+                        Assert(res.Headers.Location!.OriginalString == $"net.neolink.app:/sso?error={why}", $"{what}: {res.Headers.Location}");
+                    }
+                    Reset();
+                }
+                HttpResponseMessage Redeem(string code, string v) => Call(HttpMethod.Post, "/api/auth/sso/redeem",
+                    System.Text.Json.JsonSerializer.Serialize(new { code, verifier = v }));
+                void RedeemRefused(string code, string v, string what)
+                {
+                    var res = Redeem(code, v);
+                    var status = (int)res.StatusCode;
+                    Assert(status == 401 && Json(res).GetProperty("error").GetString() == "sign-in failed", $"{what} is refused ({status})");
+                }
+
+                foreach (var (bad, what) in new[]
+                {
+                    ($"app=short&return={back}", "a challenge that is no S256 hash"),
+                    ($"app={Challenge(verifier)}", "no return address"),
+                    ($"return={back}", "no challenge"),
+                    ($"app={Challenge(verifier)}&return=https%3A%2F%2Fevil.example.com%2Fsso", "an https return address"),
+                    ($"app={Challenge(verifier)}&return=http%3A%2F%2F127.0.0.1%2F", "an http return address"),
+                    ($"app={Challenge(verifier)}&return=net.neolink.app%3A%2Fsso%2F..%2Fx", "another path"),
+                    ($"app={Challenge(verifier)}&return=evil.app%3A%2Fsso", "another app's scheme"),
+                })
+                {
+                    using var res = Call(HttpMethod.Get, "/oidc/start?" + bad);
+                    AssertEq((int)res.StatusCode, 400);
+                    Assert(res.Headers.Location == null && !res.Headers.Contains("Set-Cookie"), $"{what} is refused before the provider");
+                }
+
+                var once = AppCode(AppFlow(verifier));
+                var app = Json(Redeem(once, verifier));
+                AssertEq(app.GetProperty("user").GetString(), "alice");
+                Assert(!app.GetProperty("admin").GetBoolean() && !app.GetProperty("viewer").GetBoolean(), "the app learns the role");
+                var appToken = app.GetProperty("token").GetString()!;
+                AssertEq((int)Call(HttpMethod.Get, "/api/cameras", token: appToken).StatusCode, 200);
+                RedeemRefused(once, verifier, "a code used twice");
+                once = AppCode(AppFlow(verifier));
+                RedeemRefused(once, other, "the wrong verifier");
+                RedeemRefused(once, verifier, "and the code is gone after it");
+                string mine = AppCode(AppFlow(verifier)), theirs = AppCode(AppFlow(other));
+                RedeemRefused(mine, other, "another round trip's verifier");
+                RedeemRefused(theirs, verifier[..42], "a malformed verifier");
+                RedeemRefused("not-a-code", verifier, "a code never issued");
+                AssertEq((int)Call(HttpMethod.Post, "/api/auth/sso/redeem", """{"code":"x"}""").StatusCode, 400);
+                AppRefused(AppFlow(verifier, swap: st => st[..44] + Challenge(other)), "failed", "a challenge swapped in the state");
+                AppRefused(Flow(state: Web.OidcClient.NewSecret() + "." + Challenge(other)), "failed", "a web round trip turned into an app one");
+                AppRefused(AppFlow(verifier, lie: () => { sub = "s-9"; idName = "bob@example.com"; }), "unknown", "an identity no account expects");
+                AppRefused(AppFlow(verifier, lie: () => { sub = "s-8"; idName = "admin"; }), "unknown", "an account without a provider login");
+                AppRefused(AppFlow(verifier, lie: () => nonce = "not-the-nonce"), "failed", "a token for another sign-in");
+                AppRefused(Call(HttpMethod.Get, $"/oidc/callback?error=access_denied&state={Web.SsoAppCodes.StateFor(Challenge(verifier))}"),
+                    "failed", "the provider's own refusal");
+                SignedIn(Flow()); // the web round trip is untouched by all of it
+
                 // Changes apply live: the other client-auth style, then off.
                 AssertEq((int)Call(HttpMethod.Put, "/api/admin/sso", """{"clientAuth":"post"}""", admin).StatusCode, 200);
                 SignedIn(Flow());
@@ -15088,7 +15176,25 @@ public static class SelfTest
                 AssertEq((int)Call(HttpMethod.Get, "/api/cameras", token: token).StatusCode, 401);
                 AssertEq((int)Call(HttpMethod.Get, "/api/cameras", token: Login("alice")).StatusCode, 200);
 
+                // Sign-in protection counts wrong app codes: against the account when the code was its, the address always.
+                store.SetSecurity(new Web.LoginGuardSettings { Enabled = true, MaxAttempts = 3, LockMinutes = 1 });
+                int Password(string name, string pw) => (int)Call(HttpMethod.Post, "/api/auth/login",
+                    System.Text.Json.JsonSerializer.Serialize(new { username = name, password = pw })).StatusCode;
+                for (int i = 0; i < 3; i++) AssertEq(Password("alice", "wrong"), 401);
+                AssertEq(Password("alice", "correct horse battery"), 429);
+                AssertEq(Json(Redeem(AppCode(AppFlow(verifier)), verifier)).GetProperty("user").GetString(), "alice");
+                AssertEq(Password("alice", "wrong"), 429); // a good app sign-in does not lift a password guesser's lock
+                void Dave() { sub = "s-5"; idName = "dave@example.com"; }
+                for (int i = 0; i < 3; i++) RedeemRefused(AppCode(AppFlow(verifier, lie: Dave)), other, "a wrong verifier");
+                Reset();
+                AssertEq(Password("dave", "correct horse battery"), 429);
+                for (int i = 0; i < 6; i++) RedeemRefused(Web.OidcClient.NewSecret(), verifier, "a guessed code");
+                once = AppCode(AppFlow(verifier));
+                using (var blocked = Redeem(once, verifier))
+                    Assert((int)blocked.StatusCode == 429 && blocked.Headers.RetryAfter != null, "a blocked address cannot redeem even a good code");
+
                 AssertEq((int)Call(HttpMethod.Put, "/api/admin/sso", """{"enabled":false}""", admin).StatusCode, 200);
+                AssertEq((int)Redeem(once, verifier).StatusCode, 404);
                 AssertEq((int)Call(HttpMethod.Get, "/oidc/start").StatusCode, 404);
                 AssertEq(GetJson(http, "/api/auth/status").GetProperty("sso").ValueKind, System.Text.Json.JsonValueKind.Null);
             }
@@ -15098,6 +15204,36 @@ public static class SelfTest
                 try { server?.Wait(TimeSpan.FromSeconds(15)); } catch { }
                 try { Directory.Delete(dir, recursive: true); } catch { }
             }
+        });
+
+        Test("sso app codes: single use, 60 s, bound to the challenge", () =>
+        {
+            static string B64(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            var now = new DateTime(2026, 12, 29, 12, 0, 0, DateTimeKind.Utc);
+            var codes = new Web.SsoAppCodes { Clock = () => now };
+            var v = Web.OidcClient.NewSecret();
+            var ch = B64(System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes(v)));
+            Assert(Web.SsoAppCodes.IsChallenge(ch) && !Web.SsoAppCodes.IsChallenge(ch[..42]) && !Web.SsoAppCodes.IsChallenge(ch[..42] + "="), "challenge shape");
+            AssertEq(Web.SsoAppCodes.ChallengeOf(Web.SsoAppCodes.StateFor(ch)), ch);
+            Assert(Web.SsoAppCodes.ChallengeOf(Web.OidcClient.NewSecret()) == null && Web.SsoAppCodes.ChallengeOf(null) == null, "a web state is no app state");
+            var c = codes.Issue(ch, "alice", "tok")!;
+            AssertEq(codes.Redeem(c, v), ((string?)"alice", (string?)"tok"));
+            AssertEq(codes.Redeem(c, v), ((string?)null, (string?)null));
+            c = codes.Issue(ch, "alice", "tok")!;
+            now += TimeSpan.FromSeconds(59);
+            AssertEq(codes.Redeem(c, v).Item2, "tok");
+            c = codes.Issue(ch, "alice", "tok")!;
+            now += TimeSpan.FromSeconds(60);
+            AssertEq(codes.Redeem(c, v), ((string?)null, (string?)null));
+            c = codes.Issue(ch, "alice", "tok")!;
+            AssertEq(codes.Redeem(c, ch), ((string?)"alice", (string?)null));
+            var mine = Enumerable.Range(0, Web.SsoAppCodes.MaxPerAccount + 1).Select(_ => codes.Issue(ch, "alice", "tok")!).ToList();
+            AssertEq(codes.Redeem(mine[0], v), ((string?)null, (string?)null));
+            Assert(mine.Skip(1).All(m => codes.Redeem(m, v).Item2 == "tok"), "one account keeps only its newest codes");
+            for (int i = 0; i < Web.SsoAppCodes.MaxPending; i++) Assert(codes.Issue(ch, $"u{i}", "tok") != null, "room for pending codes");
+            Assert(codes.Issue(ch, "bob", "tok") == null, "but not without end");
+            now += Web.SsoAppCodes.Life;
+            Assert(codes.Issue(ch, "bob", "tok") != null, "expired codes make room");
         });
 
         Test("sso id token: signature, algorithm and key checks", () =>
@@ -17536,7 +17672,7 @@ public static class SelfTest
                 // Every route the server mapped, with every method that can write. New write routes land here by
                 // themselves; the two lists are spelled out so that widening them has to be deliberate.
                 string[] own = { "/api/me/language", "/api/me/settings", "/api/me/settings/{page}" };
-                string[] signIn = { "/api/auth/login", "/api/auth/logout", "/api/auth/setup", "/api/auth/reset-admin" };
+                string[] signIn = { "/api/auth/login", "/api/auth/logout", "/api/auth/setup", "/api/auth/reset-admin", "/api/auth/sso/redeem" };
                 var routes = mapped!.Endpoints.OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
                     .Select(e => (Pattern: e.RoutePattern.RawText!,
                         Methods: e.Metadata.GetMetadata<Microsoft.AspNetCore.Routing.IHttpMethodMetadata>()?.HttpMethods))
