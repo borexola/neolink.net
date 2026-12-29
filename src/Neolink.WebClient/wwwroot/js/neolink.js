@@ -721,6 +721,523 @@
     let tlKeyHandler = null;
     let tlPinching = false; // two-finger zoom in progress: scrubbing must yield
 
+    // Keyframe scrub engine: streams sub-stream keyframes over /api/timeline/scrub,
+    // decodes via WebCodecs (https/localhost) or MSE fallback (plain http), and
+    // paints straight onto .tl-scrub-canvas with zero SignalR round-trips per drag.
+    // Stays completely dormant when no visible camera has scrubbing enabled.
+    const tlScrub = {
+        ctx: { server: '', token: '', date: '', cameras: [] },
+        camIds: new Map(),
+        ws: null,
+        wsReady: false,
+        wsUrl: null,
+        idleTimer: 0,
+        handoffTimer: 0,
+        dragging: false,
+        lastSendAt: 0,
+        lastT: null,
+        cams: new Map(),
+
+        hasWebCodecs() {
+            return typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
+        },
+
+        camState(name) {
+            let s = this.cams.get(name);
+            if (!s) {
+                s = {
+                    name,
+                    mode: this.hasWebCodecs() ? 'webcodecs' : 'mse',
+                    configId: 0,
+                    lastRequestT: null,
+                    wcDecoder: null,
+                    wcReady: false,
+                    wcConfigId: 0,
+                    wcPending: null,
+                    mseVideo: null,
+                    mseDoneFn: null,
+                    mseErrFn: null,
+                    mseMs: null,
+                    mseUrl: null,
+                    mseSb: null,
+                    mseQueue: [],
+                    mseConfigId: 0,
+                    mseBusy: false,
+                    mseOp: null,
+                    mseDecoding: false,
+                    mseDecodeTimer: 0,
+                    mseLastSeq: 0,
+                };
+                this.cams.set(name, s);
+            }
+            return s;
+        },
+
+        b64ToBytes(b64) {
+            const bin = atob(b64);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            return arr;
+        },
+
+        buildWsUrl() {
+            const u = new URL(this.ctx.server || location.origin, location.origin);
+            const wsBase = (u.origin + u.pathname.replace(/\/+$/, '')).replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+            const tok = this.ctx.token ? `?token=${encodeURIComponent(this.ctx.token)}` : '';
+            return `${wsBase}/api/timeline/scrub${tok}`;
+        },
+
+        bumpIdle() {
+            clearTimeout(this.idleTimer);
+            this.idleTimer = setTimeout(() => this.closeSocket(), 60000);
+        },
+
+        ensureSocket() {
+            if (!this.ctx.date || !this.ctx.cameras?.length) return false;
+            const url = this.buildWsUrl();
+            if (this.ws && this.wsUrl === url && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+                this.bumpIdle();
+                return this.ws.readyState === WebSocket.OPEN;
+            }
+            this.closeSocket();
+            this.wsUrl = url;
+            const ws = new WebSocket(url);
+            ws.binaryType = 'arraybuffer';
+            this.ws = ws;
+            this.wsReady = false;
+            ws.onopen = () => {
+                if (this.ws !== ws) return;
+                this.wsReady = true;
+                this.bumpIdle();
+                if (this.lastT != null) this.sendAll(this.lastT, true);
+            };
+            ws.onmessage = (ev) => {
+                if (this.ws !== ws) return;
+                this.bumpIdle();
+                if (typeof ev.data === 'string') {
+                    try { this.onText(JSON.parse(ev.data)); } catch { }
+                } else if (ev.data instanceof ArrayBuffer) {
+                    this.onBinary(ev.data);
+                }
+            };
+            ws.onclose = () => {
+                if (this.ws === ws) {
+                    this.ws = null;
+                    this.wsReady = false;
+                    this.resetConfigIds();
+                }
+            };
+            ws.onerror = () => {
+                try { ws.close(); } catch { }
+            };
+            this.bumpIdle();
+            return false;
+        },
+
+        resetConfigIds() {
+            for (const st of this.cams.values()) {
+                st.mseConfigId = 0;
+                st.wcConfigId = 0;
+            }
+        },
+
+        closeSocket() {
+            clearTimeout(this.idleTimer);
+            this.resetConfigIds();
+            if (this.ws) {
+                const ws = this.ws;
+                this.ws = null;
+                this.wsReady = false;
+                try { ws.close(); } catch { }
+            }
+        },
+
+        sendAll(t, force) {
+            const now = performance.now();
+            if (!force && now - this.lastSendAt < 25) return;
+            this.lastSendAt = now;
+            this.lastT = t;
+            if (!this.ensureSocket()) return;
+            for (const camName of this.ctx.cameras) {
+                const st = this.camState(camName);
+                st.lastRequestT = t;
+                this.sendCam(st, t);
+            }
+        },
+
+        sendCam(st, t) {
+            if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ctx.date) return;
+            try {
+                this.ws.send(JSON.stringify({
+                    camera: st.name,
+                    date: this.ctx.date,
+                    t,
+                    mode: st.mode,
+                }));
+            } catch { }
+        },
+
+        canvasAndTile(camName) {
+            const ids = this.camIds.get(camName);
+            const canvas = document.getElementById(ids?.canvasId || ('tlc-' + encodeURIComponent(camName)));
+            const tile = canvas?.closest('.tl-tile') || null;
+            return { canvas, tile };
+        },
+
+        scrubVideoAndTile(camName) {
+            const ids = this.camIds.get(camName);
+            const sv = document.getElementById(ids?.scrubVideoId || ('tlsv-' + encodeURIComponent(camName)));
+            const tile = sv?.closest('.tl-tile') || null;
+            return { sv, tile };
+        },
+
+        drawSource(camName, src, w, h) {
+            if (!this.dragging && !this.handoffTimer) return;
+            const { canvas, tile } = this.canvasAndTile(camName);
+            if (!canvas || !tile || !w || !h) return;
+            if (canvas.width !== w) canvas.width = w;
+            if (canvas.height !== h) canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            if (ctx) ctx.drawImage(src, 0, 0, w, h);
+            const v = tile.querySelector('video:not(.tl-scrub-video)');
+            if (v) {
+                canvas.style.transformOrigin = v.style.transformOrigin || '';
+                canvas.style.transform = v.style.transform || '';
+            }
+            tile.classList.remove('tl-scrub-mse-active');
+            tile.classList.add('tl-scrub-active');
+        },
+
+        onText(msg) {
+            if (!msg || !msg.camera) return;
+            if (msg.type === 'disabled') {
+                const { tile } = this.canvasAndTile(msg.camera);
+                if (tile) tile.classList.remove('tl-scrub-active', 'tl-scrub-mse-active');
+                return;
+            }
+            if (msg.type === 'gap') {
+                if (this.dragging) {
+                    const { canvas, tile } = this.canvasAndTile(msg.camera);
+                    if (canvas) {
+                        const ctx = canvas.getContext('2d');
+                        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    }
+                    if (tile) {
+                        tile.classList.remove('tl-scrub-mse-active');
+                        tile.classList.add('tl-scrub-active');
+                    }
+                }
+                return;
+            }
+            if (msg.type !== 'config') return;
+            const st = this.camState(msg.camera);
+            if (msg.description != null) {
+                this.configureWebCodecs(st, msg);
+            } else if (msg.init != null) {
+                this.configureMse(st, msg);
+            }
+        },
+
+        configureWebCodecs(st, msg) {
+            if (!this.hasWebCodecs()) {
+                this.switchToMse(st);
+                return;
+            }
+            const desc = this.b64ToBytes(msg.description);
+            const wcCfg = {
+                codec: msg.codec,
+                description: desc,
+            };
+            if (msg.width > 0) wcCfg.codedWidth = msg.width;
+            if (msg.height > 0) wcCfg.codedHeight = msg.height;
+            const cfgId = msg.configId;
+            st.wcReady = false;
+            VideoDecoder.isConfigSupported(wcCfg).then((res) => {
+                if (!res.supported) {
+                    this.switchToMse(st);
+                    return;
+                }
+                if (st.wcDecoder) {
+                    try { st.wcDecoder.close(); } catch { }
+                    st.wcDecoder = null;
+                }
+                const dec = new VideoDecoder({
+                    output: (frame) => {
+                        try {
+                            this.drawSource(st.name, frame, frame.displayWidth || frame.codedWidth, frame.displayHeight || frame.codedHeight);
+                        } finally {
+                            frame.close();
+                        }
+                    },
+                    error: () => {
+                        this.switchToMse(st);
+                    },
+                });
+                dec.configure(wcCfg);
+                st.wcDecoder = dec;
+                st.wcConfigId = cfgId;
+                st.wcReady = true;
+                if (st.wcPending && st.wcPending.configId === cfgId) {
+                    const p = st.wcPending;
+                    st.wcPending = null;
+                    try {
+                        dec.decode(new EncodedVideoChunk({
+                            type: 'key',
+                            timestamp: p.seq * 1000,
+                            data: p.payload,
+                        }));
+                    } catch {
+                        this.switchToMse(st);
+                    }
+                }
+            }).catch(() => this.switchToMse(st));
+        },
+
+        switchToMse(st) {
+            if (st.wcDecoder) {
+                try { st.wcDecoder.close(); } catch { }
+                st.wcDecoder = null;
+            }
+            st.wcReady = false;
+            if (st.mode !== 'mse') {
+                st.mode = 'mse';
+                if (st.lastRequestT != null) this.sendCam(st, st.lastRequestT);
+            }
+        },
+
+        disposeMse(st) {
+            clearTimeout(st.mseDecodeTimer);
+            st.mseDecodeTimer = 0;
+            st.mseDecoding = false;
+            st.mseOp = null;
+            st.mseQueue = [];
+            st.mseBusy = false;
+            st.mseSb = null;
+            if (st.mseVideo) {
+                const v = st.mseVideo;
+                if (st.mseDoneFn) {
+                    v.removeEventListener('seeked', st.mseDoneFn);
+                    v.removeEventListener('loadeddata', st.mseDoneFn);
+                    st.mseDoneFn = null;
+                }
+                if (st.mseErrFn) {
+                    v.removeEventListener('error', st.mseErrFn);
+                    st.mseErrFn = null;
+                }
+                const tile = v.closest('.tl-tile');
+                if (tile) tile.classList.remove('tl-scrub-mse-active');
+                try { v.pause(); v.removeAttribute('src'); v.load(); } catch { }
+                st.mseVideo = null;
+            }
+            if (st.mseUrl) {
+                try { URL.revokeObjectURL(st.mseUrl); } catch { }
+                st.mseUrl = null;
+            }
+            st.mseMs = null;
+        },
+
+        configureMse(st, msg) {
+            this.disposeMse(st);
+            const MS = window.ManagedMediaSource || window.MediaSource;
+            if (!MS || !MS.isTypeSupported(msg.mime)) return;
+            const { sv: v, tile } = this.scrubVideoAndTile(st.name);
+            if (!v || !tile) return;
+            v.muted = true;
+            v.playsInline = true;
+            if ('disableRemotePlayback' in v) v.disableRemotePlayback = true;
+            const ms = new MS();
+            const url = URL.createObjectURL(ms);
+            st.mseVideo = v;
+            st.mseMs = ms;
+            st.mseUrl = url;
+            st.mseConfigId = msg.configId;
+            st.mseLastSeq = 0;
+            st.mseDecoding = false;
+            st.mseOp = null;
+
+            const completeDecode = (fromTimeout) => {
+                if (st.mseVideo !== v) return;
+                if (v.readyState >= 2 && v.videoWidth > 0) {
+                    this.drawSource(st.name, v, v.videoWidth, v.videoHeight);
+                }
+                if (!st.mseDecoding) return;
+                if (!fromTimeout && (v.seeking || v.readyState < 2 || !v.videoWidth)) return;
+                clearTimeout(st.mseDecodeTimer);
+                st.mseDecodeTimer = 0;
+                st.mseDecoding = false;
+                this.pumpMse(st);
+            };
+            const onVideoReady = () => completeDecode(false);
+            const onVideoError = () => completeDecode(true);
+            st.mseDoneFn = onVideoReady;
+            st.mseErrFn = onVideoError;
+            v.addEventListener('seeked', onVideoReady);
+            v.addEventListener('loadeddata', onVideoReady);
+            v.addEventListener('error', onVideoError);
+
+            ms.addEventListener('sourceopen', () => {
+                if (st.mseMs !== ms || st.mseSb) return;
+                try {
+                    const sb = ms.addSourceBuffer(msg.mime);
+                    try { sb.mode = 'sequence'; } catch { }
+                    st.mseSb = sb;
+                    sb.addEventListener('updateend', () => {
+                        const op = st.mseOp;
+                        st.mseOp = null;
+                        st.mseBusy = false;
+                        if (st.mseMs !== ms || st.mseSb !== sb) return;
+                        if (op === 'frame') {
+                            // Flushing with endOfStream lets Chrome decode a single keyframe
+                            // immediately without buffering for a second sample; the next
+                            // appendBuffer reopens MediaSource automatically.
+                            try { if (ms.readyState === 'open') ms.endOfStream(); } catch { }
+                            if (sb.buffered.length > 0) {
+                                const end = sb.buffered.end(sb.buffered.length - 1);
+                                const start = sb.buffered.start(sb.buffered.length - 1);
+                                const target = Math.max(start, end - 0.015);
+                                st.mseDecoding = true;
+                                clearTimeout(st.mseDecodeTimer);
+                                st.mseDecodeTimer = setTimeout(() => completeDecode(true), 300);
+                                try {
+                                    v.currentTime = target;
+                                    if (!v.seeking && v.readyState >= 2 && Math.abs(v.currentTime - target) <= 0.002) {
+                                        completeDecode(false);
+                                    }
+                                } catch {
+                                    completeDecode(true);
+                                }
+                                return;
+                            }
+                        }
+                        this.pumpMse(st);
+                    });
+                    this.pumpMse(st);
+                } catch { }
+            }, { once: true });
+            st.mseQueue.push({ buf: this.b64ToBytes(msg.init), seq: 0, isInit: true });
+            v.src = url;
+        },
+
+        pumpMse(st) {
+            const sb = st.mseSb;
+            if (!sb || st.mseBusy || st.mseDecoding || sb.updating) return;
+            if (st.mseQueue.length === 0) return;
+            const next = st.mseQueue[0];
+            if (!next.isInit) {
+                try {
+                    if (sb.buffered.length > 0) {
+                        const firstStart = sb.buffered.start(0);
+                        const lastEnd = sb.buffered.end(sb.buffered.length - 1);
+                        if (lastEnd - firstStart > 10.0) {
+                            st.mseBusy = true;
+                            st.mseOp = 'remove';
+                            sb.remove(firstStart, lastEnd - 1.0);
+                            return;
+                        }
+                    }
+                } catch {
+                    st.mseBusy = false;
+                    st.mseOp = null;
+                }
+            }
+            const item = st.mseQueue.shift();
+            st.mseBusy = true;
+            st.mseOp = item.isInit ? 'init' : 'frame';
+            if (!item.isInit) st.mseLastSeq = item.seq;
+            try {
+                sb.appendBuffer(item.buf);
+            } catch {
+                st.mseBusy = false;
+                st.mseOp = null;
+                try {
+                    if (!item.isInit && sb.buffered.length > 0) {
+                        const firstStart = sb.buffered.start(0);
+                        const lastEnd = sb.buffered.end(sb.buffered.length - 1);
+                        if (lastEnd - firstStart > 0.2) {
+                            st.mseQueue.unshift(item);
+                            st.mseBusy = true;
+                            st.mseOp = 'remove';
+                            sb.remove(firstStart, lastEnd - 0.1);
+                        }
+                    }
+                } catch {
+                    st.mseBusy = false;
+                    st.mseOp = null;
+                }
+            }
+        },
+
+        onBinary(ab) {
+            if (ab.byteLength < 20) return;
+            const view = new DataView(ab);
+            if (view.getUint8(0) !== 1) return;
+            const camLen = view.getUint16(1, true);
+            if (3 + camLen + 16 > ab.byteLength) return;
+            const camName = new TextDecoder().decode(new Uint8Array(ab, 3, camLen));
+            const off = 3 + camLen;
+            const configId = view.getUint32(off, true);
+            const seq = view.getUint32(off + 12, true);
+            const payload = new Uint8Array(ab, off + 16);
+
+            const st = this.cams.get(camName);
+            if (!st) return;
+            if (st.mode === 'webcodecs') {
+                if (!st.wcDecoder || !st.wcReady || st.wcConfigId !== configId) {
+                    st.wcPending = { configId, seq, payload };
+                    return;
+                }
+                if (st.wcDecoder.decodeQueueSize > 1) return;
+                try {
+                    st.wcDecoder.decode(new EncodedVideoChunk({
+                        type: 'key',
+                        timestamp: seq * 1000,
+                        data: payload,
+                    }));
+                } catch {
+                    this.switchToMse(st);
+                }
+            } else {
+                if (st.mseConfigId !== configId) return;
+                // Keep only the newest pending fragment while MSE is busy
+                if (st.mseQueue.length > 0 && !st.mseQueue[st.mseQueue.length - 1].isInit) {
+                    st.mseQueue[st.mseQueue.length - 1] = { buf: payload, seq, isInit: false };
+                } else {
+                    st.mseQueue.push({ buf: payload, seq, isInit: false });
+                }
+                this.pumpMse(st);
+            }
+        },
+
+        clearTileHandoff(tile) {
+            if (!tile) return;
+            if (tile._scrubHandoffCleanup) {
+                tile._scrubHandoffCleanup();
+            } else if (tile._scrubHandoffTimer) {
+                clearTimeout(tile._scrubHandoffTimer);
+                tile._scrubHandoffTimer = 0;
+            }
+            tile.classList.remove('tl-scrub-active');
+            tile.classList.remove('tl-scrub-mse-active');
+        },
+
+        disposeAll() {
+            clearTimeout(this.handoffTimer);
+            this.handoffTimer = 0;
+            this.dragging = false;
+            this.lastT = null;
+            this.closeSocket();
+            for (const st of this.cams.values()) {
+                if (st.wcDecoder) {
+                    try { st.wcDecoder.close(); } catch { }
+                }
+                this.disposeMse(st);
+            }
+            this.cams.clear();
+            document.querySelectorAll('.tl-tile.tl-scrub-active, .tl-tile.tl-scrub-mse-active')
+                .forEach(t => this.clearTileHandoff(t));
+        },
+    };
+
     // ---------- monitor page (browser-side FPS/heap sampling state) ----------
     const perf = { raf: 0, frames: 0, windowStart: 0, fps: 0 };
 
@@ -1632,6 +2149,41 @@
                 const tolerance = playing ? Math.max(1.5, r * 0.75) : 0.05;
                 if (Math.abs(v.currentTime - offset) > tolerance) v.currentTime = offset;
             }
+            if (tile && (tile.classList.contains('tl-scrub-active') || tile.classList.contains('tl-scrub-mse-active'))
+                && !tlScrub.dragging) {
+                v._tlTarget = offset;
+                const isPastEnd = !stale && pastEnd;
+                if (isPastEnd || (!v.seeking && v.readyState >= 2 && Math.abs(v.currentTime - offset) <= 1.5)) {
+                    tlScrub.clearTileHandoff(tile);
+                } else if (!tile._scrubHandoffHooked) {
+                    tile._scrubHandoffHooked = true;
+                    const cleanup = () => {
+                        tile._scrubHandoffHooked = false;
+                        tile._scrubHandoffCleanup = null;
+                        clearTimeout(tile._scrubHandoffTimer);
+                        tile._scrubHandoffTimer = 0;
+                        v.removeEventListener('seeked', onEv);
+                        v.removeEventListener('loadeddata', onEv);
+                        v.removeEventListener('error', onEv);
+                    };
+                    const onEv = (ev) => {
+                        if (ev.type === 'loadeddata' && (v.seeking || Math.abs((v.currentTime || 0) - (v._tlTarget ?? offset)) > 2.0))
+                            return;
+                        if (!tlScrub.dragging)
+                            tlScrub.clearTileHandoff(tile);
+                    };
+                    const onTimeout = () => {
+                        if (!tlScrub.dragging)
+                            tlScrub.clearTileHandoff(tile);
+                    };
+                    tile._scrubHandoffCleanup = cleanup;
+                    v.addEventListener('seeked', onEv);
+                    v.addEventListener('loadeddata', onEv);
+                    v.addEventListener('error', onEv);
+                    clearTimeout(tile._scrubHandoffTimer);
+                    tile._scrubHandoffTimer = setTimeout(onTimeout, 6000);
+                }
+            }
             // AFTER the src/load branch: load() resets playbackRate to the default,
             // so set both, a new segment then starts at the chosen speed.
             try {
@@ -1669,8 +2221,36 @@
             }
         },
 
+        tlScrubSetContext(ctx) {
+            if (!ctx) return;
+            tlScrub.camIds.clear();
+            const names = [];
+            for (const c of ctx.cameras || []) {
+                if (typeof c === 'string') {
+                    names.push(c);
+                } else if (c && c.name) {
+                    names.push(c.name);
+                    tlScrub.camIds.set(c.name, {
+                        canvasId: c.canvasId || ('tlc-' + encodeURIComponent(c.name)),
+                        scrubVideoId: c.scrubVideoId || ('tlsv-' + encodeURIComponent(c.name)),
+                    });
+                }
+            }
+            const prevDate = tlScrub.ctx.date;
+            tlScrub.ctx = {
+                server: ctx.server || '',
+                token: ctx.token || '',
+                date: ctx.date || '',
+                cameras: names,
+            };
+            if (prevDate !== tlScrub.ctx.date) tlScrub.lastT = null;
+            if (names.length === 0) tlScrub.disposeAll();
+        },
+
         // Pointer-drag scrubbing on the timeline lanes: reports the horizontal
         // fraction (0..1) to Blazor, throttled so dragging doesn't flood SignalR.
+        // When at least one visible camera has instant scrubbing enabled, previews
+        // keyframes locally over /api/timeline/scrub and hands off after release.
         tlScrubInit(elemId, dotnetRef) {
             this.tlScrubDispose(elemId);
             const el = document.getElementById(elemId);
@@ -1685,21 +2265,92 @@
                 const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
                 dotnetRef.invokeMethodAsync('OnTimelineScrub', f, final);
             };
+            const fmtTime = (sec) => {
+                const s = Math.max(0, Math.min(86399, Math.floor(sec)));
+                const pad = (v) => String(v).padStart(2, '0');
+                return `${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`;
+            };
+            const updateAt = (e, forceWs) => {
+                if (tlPinching) return null;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0) return null;
+                const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+                const vs = parseFloat(el.dataset.vs || '0');
+                const span = parseFloat(el.dataset.vspan || '86400');
+                const t = Math.max(0, Math.min(86399.9, vs + f * span));
+                const tText = fmtTime(t);
+
+                const cur = document.getElementById('tl-cursor');
+                if (cur) {
+                    cur.style.display = '';
+                    cur.style.left = (f * 100) + '%';
+                }
+                const setText = (node, txt) => {
+                    if (!node) return;
+                    if (node.firstChild && node.firstChild.nodeType === 3 && !node.firstChild.nextSibling)
+                        node.firstChild.nodeValue = txt;
+                    else
+                        node.textContent = txt;
+                };
+                setText(document.getElementById('tl-cursor-time'), tText);
+                setText(document.getElementById('tl-clock'), tText);
+                const ov = document.getElementById('tl-ov-cursor');
+                if (ov) ov.style.left = ((t / 86400) * 100) + '%';
+
+                tlScrub.sendAll(t, forceWs);
+                return f;
+            };
             const down = (e) => {
                 if (e.button !== 0 && e.pointerType === 'mouse') return;
                 if (e.target.closest('.tl-overview')) return; // the day strip pans, never scrubs
                 if (e.target.closest('.tl-bm')) return; // a bookmark ribbon click jumps (Blazor), never scrubs
                 e.preventDefault();
+                if (tlScrub.ctx.cameras.length === 0) {
+                    try { el.setPointerCapture(e.pointerId); } catch { }
+                    send(e, false);
+                    const move = (ev) => send(ev, false);
+                    const up = (ev) => {
+                        el.removeEventListener('pointermove', move);
+                        el.removeEventListener('pointerup', up);
+                        send(ev, true);
+                    };
+                    el.addEventListener('pointermove', move);
+                    el.addEventListener('pointerup', up);
+                    return;
+                }
+                clearTimeout(tlScrub.handoffTimer);
+                tlScrub.handoffTimer = 0;
+                tlScrub.dragging = true;
+                dotnetRef.invokeMethodAsync('OnTimelineScrubState', true).catch(() => { });
+                document.querySelectorAll('.tl-tile').forEach(t => {
+                    if (t._scrubHandoffCleanup) t._scrubHandoffCleanup();
+                    const v = t.querySelector('video:not(.tl-scrub-video)');
+                    if (v) {
+                        try { if (!v.paused) v.pause(); } catch { }
+                    }
+                });
                 try { el.setPointerCapture(e.pointerId); } catch { }
-                send(e, false);
-                const move = (ev) => send(ev, false);
+                updateAt(e, true);
+                const move = (ev) => updateAt(ev, false);
                 const up = (ev) => {
                     el.removeEventListener('pointermove', move);
                     el.removeEventListener('pointerup', up);
-                    send(ev, true);
+                    el.removeEventListener('pointercancel', up);
+                    const f = updateAt(ev, true);
+                    tlScrub.dragging = false;
+                    if (f != null) {
+                        clearTimeout(tlScrub.handoffTimer);
+                        tlScrub.handoffTimer = setTimeout(() => {
+                            tlScrub.handoffTimer = 0;
+                            dotnetRef.invokeMethodAsync('OnTimelineScrub', f, true);
+                        }, 150);
+                    } else {
+                        dotnetRef.invokeMethodAsync('OnTimelineScrubState', false).catch(() => { });
+                    }
                 };
                 el.addEventListener('pointermove', move);
                 el.addEventListener('pointerup', up);
+                el.addEventListener('pointercancel', up);
             };
             el.addEventListener('pointerdown', down);
             scrubs[elemId] = { el, down };
@@ -1707,6 +2358,7 @@
         tlScrubDispose(elemId) {
             const s = scrubs[elemId];
             if (s) { s.el.removeEventListener('pointerdown', s.down); delete scrubs[elemId]; }
+            tlScrub.disposeAll();
         },
 
         // Fine-seek interactions on the lane strip: wheel/pinch zoom around the

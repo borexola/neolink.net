@@ -527,45 +527,60 @@ public static class FMp4
             if (codec == VideoCodec.H264)
             {
                 using (w.Box("avcC"))
-                {
-                    w.U8(1);            // configuration version
-                    w.U8(sps[1]); w.U8(sps[2]); w.U8(sps[3]); // profile / compat / level
-                    w.U8(0xFF);         // 4-byte NAL lengths
-                    w.U8(0xE1);         // 1 SPS
-                    w.U16((ushort)sps.Length); w.Bytes(sps);
-                    w.U8(1);            // 1 PPS
-                    w.U16((ushort)pps.Length); w.Bytes(pps);
-                }
+                    w.Bytes(BuildCodecConfig(codec, sps, pps, vps));
             }
             else
             {
                 using (w.Box("hvcC"))
-                {
-                    var ptl = H265ProfileTierLevel(sps) ?? new byte[12];
-                    w.U8(1);                          // configuration version
-                    w.Bytes(ptl);                     // general profile/tier/level (12 bytes)
-                    w.U16(0xF000);                    // min spatial segmentation
-                    w.U8(0xFC);                       // parallelism type
-                    w.U8(0xFC | 1);                   // chroma format 4:2:0
-                    w.U8(0xF8);                       // bit depth luma - 8
-                    w.U8(0xF8);                       // bit depth chroma - 8
-                    w.U16(0);                         // avg frame rate
-                    w.U8((1 << 3) | (1 << 2) | 3);    // numTemporalLayers=1, temporalIdNested, 4-byte lengths
-                    var arrays = new List<(byte type, byte[] nal)>();
-                    if (vps != null) arrays.Add((32, vps));
-                    arrays.Add((33, sps));
-                    arrays.Add((34, pps));
-                    w.U8((byte)arrays.Count);
-                    foreach (var (type, nal) in arrays)
-                    {
-                        w.U8((byte)(0x80 | type));    // array_completeness=1
-                        w.U16(1);                     // NAL count
-                        w.U16((ushort)nal.Length);
-                        w.Bytes(nal);
-                    }
-                }
+                    w.Bytes(BuildCodecConfig(codec, sps, pps, vps));
             }
         }
+    }
+
+    /// <summary>Builds the raw <c>avcC</c> or <c>hvcC</c> decoder-configuration record
+    /// (without the 8-byte MP4 box header) used both in MP4 <c>stsd</c> boxes and as
+    /// the WebCodecs <c>VideoDecoderConfig.description</c>.</summary>
+    public static byte[] BuildCodecConfig(VideoCodec codec, byte[] sps, byte[] pps, byte[]? vps)
+    {
+        var w = new Mp4Writer(128);
+        if (codec == VideoCodec.H264)
+        {
+            w.U8(1);            // configuration version
+            w.U8(sps.Length > 1 ? sps[1] : (byte)0x42);
+            w.U8(sps.Length > 2 ? sps[2] : (byte)0xE0);
+            w.U8(sps.Length > 3 ? sps[3] : (byte)0x1F); // profile / compat / level
+            w.U8(0xFF);         // 4-byte NAL lengths
+            w.U8(0xE1);         // 1 SPS
+            w.U16((ushort)sps.Length); w.Bytes(sps);
+            w.U8(1);            // 1 PPS
+            w.U16((ushort)pps.Length); w.Bytes(pps);
+        }
+        else
+        {
+            var ptl = H265ProfileTierLevel(sps) ?? new byte[12];
+            w.U8(1);                          // configuration version
+            w.Bytes(ptl);                     // general profile/tier/level (12 bytes)
+            w.U16(0xF000);                    // min spatial segmentation
+            w.U8(0xFC);                       // parallelism type
+            w.U8(0xFC | 1);                   // chroma format 4:2:0
+            w.U8(0xF8);                       // bit depth luma - 8
+            w.U8(0xF8);                       // bit depth chroma - 8
+            w.U16(0);                         // avg frame rate
+            w.U8((1 << 3) | (1 << 2) | 3);    // numTemporalLayers=1, temporalIdNested, 4-byte lengths
+            var arrays = new List<(byte type, byte[] nal)>();
+            if (vps != null) arrays.Add((32, vps));
+            arrays.Add((33, sps));
+            arrays.Add((34, pps));
+            w.U8((byte)arrays.Count);
+            foreach (var (type, nal) in arrays)
+            {
+                w.U8((byte)(0x80 | type));    // array_completeness=1
+                w.U16(1);                     // NAL count
+                w.U16((ushort)nal.Length);
+                w.Bytes(nal);
+            }
+        }
+        return w.Detach();
     }
 
     /// <summary>Extracts the 12-byte general_profile_tier_level from an H.265 SPS.</summary>

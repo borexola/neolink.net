@@ -1,6 +1,8 @@
 ﻿// Copyright (c) 2026 Oluwabori Olaleye
 // Licensed under the GNU Affero General Public License v3.0; see the LICENSE file
 // in the repository root.
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -110,6 +112,7 @@ public sealed class WebApiOptions
     public required IReadOnlyDictionary<string, string> Users { get; init; }
     public required int RtspPort { get; init; }
     public EventStore? Events { get; init; }
+    public ScrubTrackStore? ScrubStore { get; init; }
     public RecordingSettings? RecordingSettings { get; init; }
     /// <summary>Recording defaults (retention etc.) reported to the UI; null when recording is off.</summary>
     public RecordingConfig? Recording { get; init; }
@@ -332,7 +335,7 @@ public static class WebApi
         bool? ArchiveEvents = null, bool? ArchiveContinuous = null, int? ArchiveRetentionDays = null,
         bool? WakeTimeline = null, bool? AiDescribe = null, string? AiContext = null,
         bool? EmailEvents = null, bool? WebhookEvents = null, bool? SdFill = null,
-        List<string>? NotifyTypes = null);
+        List<string>? NotifyTypes = null, bool? Scrub = null);
     /// <summary>AI-description settings update. ApiKey is WRITE-ONLY: null keeps the
     /// stored one, "" clears it, a value sets it. It is never returned by GET.</summary>
     private sealed record AiSettingsRequest(bool? Enabled, string? Provider,
@@ -4859,6 +4862,11 @@ public static class WebApi
                     // The passive wake tap that replaces 24/7 on those cameras:
                     // self-wake footage lands on the timeline at zero battery cost.
                     wakeTimeline = s.WakeTimeline,
+                    // Instant timeline scrubbing: per-camera opt-in (default off, sub-stream only).
+                    scrubAvailable = o.ScrubStore != null && RecordingConfig.ContinuousEnabled
+                                     && cam.Streams.Any(x => x.Kind == "subStream"),
+                    scrub = o.ScrubStore != null && RecordingConfig.ContinuousEnabled
+                            && cam.Streams.Any(x => x.Kind == "subStream") && s.Scrub,
                     // The camera's own copy of each event from its SD card: off until
                     // switched on; the panel offers it to battery cameras only.
                     sdFillAvailable = cam.SleepFriendly?.Invoke() == true || s.SdFill == true,
@@ -5058,7 +5066,8 @@ public static class WebApi
                     setAiContext: req.AiContext != null,
                     emailEvents: req.EmailEvents,
                     webhookEvents: req.WebhookEvents,
-                    notifyTypes: notify, setNotifyTypes: req.NotifyTypes != null);
+                    notifyTypes: notify, setNotifyTypes: req.NotifyTypes != null,
+                    scrub: req.Scrub);
                 NudgeHa(cam.Name);
                 return Results.Json(ShapeSettings(cam, updated));
             });
@@ -5385,6 +5394,53 @@ public static class WebApi
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 Log.Debug($"{cam.Name}: talk session ended: {Log.Flatten(ex)}");
+            }
+        });
+
+        app.Map("/api/timeline/scrub", async ctx =>
+        {
+            if (!ctx.WebSockets.IsWebSocketRequest)
+            {
+                ctx.Response.StatusCode = 400;
+                await ctx.Response.WriteAsync("WebSocket endpoint");
+                return;
+            }
+            if (o.ScrubStore == null || !RecordingConfig.ContinuousEnabled)
+            {
+                ctx.Response.StatusCode = 404;
+                return;
+            }
+            if (Interlocked.Increment(ref _openScrubSockets) > MaxScrubSockets)
+            {
+                Interlocked.Decrement(ref _openScrubSockets);
+                ctx.Response.StatusCode = 429;
+                await ctx.Response.WriteAsync("Too many scrub connections");
+                return;
+            }
+            try
+            {
+                var token = ctx.Items["authUser"] is UserRecord ? SessionToken(ctx) : null;
+                Func<UserRecord?> currentUser = !userStore.Enabled
+                    ? () => null
+                    : () => token != null ? userStore.ValidateToken(token) : null;
+                Func<string, bool> canSeeNow = camName =>
+                    !userStore.Enabled || (currentUser() is { } u && Sees(u, camName));
+                Func<bool>? signedIn = !userStore.Enabled
+                    ? null
+                    : () => currentUser() != null;
+
+                using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+                await ScrubTimelineWebSocketAsync(ws, o.ScrubStore, cameras, canSeeNow, signedIn,
+                        cam => recordingSettings?.Get(cam).Scrub ?? false, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Log.Debug($"Timeline scrub socket ended: {Log.Flatten(ex)}");
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _openScrubSockets);
             }
         });
 
@@ -5943,6 +5999,304 @@ public static class WebApi
         cts.Cancel();
         try { await talk.ConfigureAwait(false); } catch { }
         try { await receive.ConfigureAwait(false); } catch { }
+    }
+
+    /// <summary>Upper bound on concurrent /api/timeline/scrub WebSocket connections.
+    /// Mutable for the selftest only.</summary>
+    internal static int MaxScrubSockets = 16;
+    private static int _openScrubSockets;
+
+    private sealed record ScrubWsRequest(string Camera, string Date, double T, string Mode);
+
+    private static async Task ScrubTimelineWebSocketAsync(WebSocket ws, ScrubTrackStore store,
+        IReadOnlyList<WebCameraInfo> cameras, Func<string, bool> canSeeNow, Func<bool>? signedIn,
+        Func<string, bool> scrubEnabled, CancellationToken appCt)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(appCt);
+        var ct = cts.Token;
+        var pending = new ConcurrentDictionary<string, ScrubWsRequest>(StringComparer.OrdinalIgnoreCase);
+        var lastReqs = new ConcurrentDictionary<string, ScrubWsRequest>(StringComparer.OrdinalIgnoreCase);
+        var requestedCams = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var pendingIdx = new ConcurrentDictionary<string, ScrubIndexUpdate>(StringComparer.OrdinalIgnoreCase);
+        using var signal = new SemaphoreSlim(0);
+        var closeStatus = WebSocketCloseStatus.NormalClosure;
+        var closeReason = "bye";
+        bool stopRequested = false;
+
+        void EndForAuth(string reason)
+        {
+            closeStatus = WebSocketCloseStatus.PolicyViolation;
+            closeReason = reason;
+            Volatile.Write(ref stopRequested, true);
+            signal.Release();
+        }
+
+        // Watch for sign-out or revoked camera access (mirrors WhileVisibleAsync on /api/stream).
+        var accessWatch = Task.Run(async () =>
+        {
+            using var tick = new PeriodicTimer(TimeSpan.FromSeconds(5));
+            try
+            {
+                while (await tick.WaitForNextTickAsync(ct).ConfigureAwait(false))
+                {
+                    if (signedIn?.Invoke() == false)
+                    {
+                        EndForAuth("signed out");
+                        return;
+                    }
+                    foreach (var cn in requestedCams.Keys)
+                    {
+                        if (!canSeeNow(cn))
+                        {
+                            EndForAuth("access revoked");
+                            return;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }, CancellationToken.None);
+
+        Action<ScrubIndexUpdate> onIdx = upd =>
+        {
+            if (!canSeeNow(upd.Camera) || !scrubEnabled(upd.Camera)) return;
+            pendingIdx[$"{upd.Camera}|{upd.Date}"] = upd;
+            if (upd.Ready && lastReqs.TryGetValue(upd.Camera, out var lr) && string.Equals(lr.Date, upd.Date, StringComparison.Ordinal))
+                pending[upd.Camera] = lr;
+            signal.Release();
+        };
+        store.IndexProgress += onIdx;
+
+        var receive = Task.Run(async () =>
+        {
+            var buf = new byte[4096];
+            using var ms = new MemoryStream();
+            try
+            {
+                while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+                {
+                    ms.SetLength(0);
+                    WebSocketReceiveResult res;
+                    do
+                    {
+                        res = await ws.ReceiveAsync(buf, ct).ConfigureAwait(false);
+                        if (res.MessageType == WebSocketMessageType.Close) return;
+                        if (res.Count > 0 && ms.Length + res.Count <= 16 * 1024)
+                            ms.Write(buf, 0, res.Count);
+                    } while (!res.EndOfMessage);
+
+                    if (res.MessageType != WebSocketMessageType.Text || ms.Length == 0) continue;
+                    if (signedIn?.Invoke() == false)
+                    {
+                        EndForAuth("signed out");
+                        return;
+                    }
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(ms.GetBuffer().AsMemory(0, (int)ms.Length));
+                        var root = doc.RootElement;
+                        if (root.ValueKind != JsonValueKind.Object) continue;
+
+                        if (root.TryGetProperty("type", out var typeProp) &&
+                            string.Equals(typeProp.GetString(), "prefetch", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var pDate = root.TryGetProperty("date", out var pd) ? pd.GetString() : null;
+                            if (!string.IsNullOrWhiteSpace(pDate) && root.TryGetProperty("cameras", out var pc) && pc.ValueKind == JsonValueKind.Array)
+                            {
+                                foreach (var item in pc.EnumerateArray())
+                                {
+                                    var cn = item.GetString();
+                                    if (string.IsNullOrWhiteSpace(cn) || !canSeeNow(cn) || !scrubEnabled(cn)) continue;
+                                    requestedCams.TryAdd(cn, 0);
+                                    var upd = store.EnsureDayIndexStarted(cn, pDate);
+                                    pendingIdx[$"{upd.Camera}|{upd.Date}"] = upd;
+                                }
+                                signal.Release();
+                            }
+                            continue;
+                        }
+
+                        var camera = root.TryGetProperty("camera", out var cp) ? cp.GetString() : null;
+                        var date = root.TryGetProperty("date", out var dp) ? dp.GetString() : null;
+                        if (!root.TryGetProperty("t", out var tp) || tp.ValueKind != JsonValueKind.Number) continue;
+                        double t = tp.GetDouble();
+                        var mode = root.TryGetProperty("mode", out var mp) ? (mp.GetString() ?? "webcodecs") : "webcodecs";
+                        if (string.IsNullOrWhiteSpace(camera) || string.IsNullOrWhiteSpace(date) || !double.IsFinite(t))
+                            continue;
+                        if (!canSeeNow(camera))
+                        {
+                            EndForAuth("access revoked");
+                            return;
+                        }
+                        requestedCams.TryAdd(camera, 0);
+                        var req = new ScrubWsRequest(camera, date, t, mode);
+                        lastReqs[camera] = req;
+                        pending[camera] = req;
+                        signal.Release();
+                    }
+                    catch { /* malformed request ignored */ }
+                }
+            }
+            catch { }
+            finally
+            {
+                Volatile.Write(ref stopRequested, true);
+                signal.Release();
+            }
+        }, CancellationToken.None);
+
+        var states = new Dictionary<string, (uint ConfigId, string Fingerprint, string Mode, uint Seq, string? LastKey)>(
+            StringComparer.OrdinalIgnoreCase);
+        uint nextConfigId = 1;
+
+        try
+        {
+            while (!ct.IsCancellationRequested && !Volatile.Read(ref stopRequested) && ws.State == WebSocketState.Open)
+            {
+                await signal.WaitAsync(ct).ConfigureAwait(false);
+                if (Volatile.Read(ref stopRequested)) break;
+
+                foreach (var ik in pendingIdx.Keys.ToList())
+                {
+                    if (!pendingIdx.TryRemove(ik, out var upd)) continue;
+                    if (!canSeeNow(upd.Camera)) { EndForAuth("access revoked"); return; }
+                    var idxJson = JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        type = "index",
+                        camera = upd.Camera,
+                        date = upd.Date,
+                        pct = upd.Pct,
+                        ready = upd.Ready,
+                    });
+                    await ws.SendAsync(idxJson, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                }
+
+                foreach (var key in pending.Keys.ToList())
+                {
+                    if (!pending.TryRemove(key, out var req)) continue;
+                    var cam = cameras.FirstOrDefault(c => string.Equals(c.Name, req.Camera, StringComparison.OrdinalIgnoreCase));
+                    if (cam == null) continue;
+                    if (!canSeeNow(cam.Name)) { EndForAuth("access revoked"); return; }
+
+                    string mode = string.Equals(req.Mode, "mse", StringComparison.OrdinalIgnoreCase) ? "mse" : "webcodecs";
+                    states.TryGetValue(cam.Name, out var st);
+
+                    if (!scrubEnabled(cam.Name))
+                    {
+                        const string disabledKey = "disabled";
+                        if (st.LastKey != disabledKey)
+                        {
+                            states[cam.Name] = (st.ConfigId, st.Fingerprint ?? "", st.Mode ?? mode, st.Seq, disabledKey);
+                            var disJson = JsonSerializer.SerializeToUtf8Bytes(new
+                            {
+                                type = "disabled",
+                                camera = cam.Name,
+                            });
+                            await ws.SendAsync(disJson, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                        }
+                        continue;
+                    }
+
+                    var lookup = store.TryGetFrameNonBlocking(cam.Name, req.Date, req.T);
+                    var hit = lookup.Frame;
+
+                    if (lookup.Indexing && hit == null)
+                    {
+                        string idxKey = $"idx:{req.Date}:{lookup.IndexPct}";
+                        if (st.LastKey != idxKey)
+                        {
+                            states[cam.Name] = (st.ConfigId, st.Fingerprint ?? "", st.Mode ?? mode, st.Seq, idxKey);
+                            var idxJson = JsonSerializer.SerializeToUtf8Bytes(new
+                            {
+                                type = "index",
+                                camera = cam.Name,
+                                date = req.Date,
+                                pct = lookup.IndexPct,
+                                ready = false,
+                            });
+                            await ws.SendAsync(idxJson, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                        }
+                        continue;
+                    }
+
+                    if (hit == null)
+                    {
+                        string gapKey = $"gap:{req.Date}";
+                        if (st.LastKey == gapKey) continue;
+                        states[cam.Name] = (st.ConfigId, st.Fingerprint ?? "", st.Mode ?? mode, st.Seq, gapKey);
+                        var gapJson = JsonSerializer.SerializeToUtf8Bytes(new
+                        {
+                            type = "gap",
+                            camera = cam.Name,
+                            t = req.T,
+                        });
+                        await ws.SendAsync(gapJson, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    string frameKey = $"{mode}:{hit.FrameKey}";
+                    if (st.LastKey == frameKey) continue;
+
+                    if (st.ConfigId == 0 || st.Fingerprint != hit.Config.Fingerprint || st.Mode != mode)
+                    {
+                        uint cid = nextConfigId++;
+                        st = (cid, hit.Config.Fingerprint, mode, 0, st.LastKey);
+                        byte[] cfgBytes = mode == "mse"
+                            ? JsonSerializer.SerializeToUtf8Bytes(new
+                            {
+                                type = "config",
+                                camera = cam.Name,
+                                configId = cid,
+                                mime = $"video/mp4; codecs=\"{hit.Config.CodecString}\"",
+                                width = hit.Config.Width,
+                                height = hit.Config.Height,
+                                init = Convert.ToBase64String(hit.Config.InitSegment),
+                            })
+                            : JsonSerializer.SerializeToUtf8Bytes(new
+                            {
+                                type = "config",
+                                camera = cam.Name,
+                                configId = cid,
+                                codec = hit.Config.CodecString,
+                                width = hit.Config.Width,
+                                height = hit.Config.Height,
+                                description = Convert.ToBase64String(hit.Config.Description),
+                            });
+                        await ws.SendAsync(cfgBytes, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                    }
+
+                    uint seq = st.Seq + 1;
+                    states[cam.Name] = (st.ConfigId, st.Fingerprint, mode, seq, frameKey);
+
+                    byte[] payload = mode == "mse"
+                        ? FMp4.BuildFragment(seq, (ulong)(seq - 1) * 3000UL, 3000u, hit.Sample, keyframe: true)
+                        : hit.Sample;
+
+                    var camBytes = Encoding.UTF8.GetBytes(cam.Name);
+                    int headerLen = 1 + 2 + camBytes.Length + 4 + 8 + 4;
+                    var packet = new byte[headerLen + payload.Length];
+                    int p = 0;
+                    packet[p++] = 1; // frame message
+                    BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(p), (ushort)camBytes.Length); p += 2;
+                    camBytes.CopyTo(packet, p); p += camBytes.Length;
+                    BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(p), st.ConfigId); p += 4;
+                    BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(p), BitConverter.DoubleToInt64Bits(hit.TimeSeconds)); p += 8;
+                    BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(p), seq); p += 4;
+                    payload.CopyTo(packet, p);
+
+                    await ws.SendAsync(packet, WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            store.IndexProgress -= onIdx;
+            await TryCloseAsync(ws, closeStatus, closeReason);
+            cts.Cancel();
+            try { await accessWatch.ConfigureAwait(false); } catch { }
+            try { await receive.ConfigureAwait(false); } catch { }
+        }
     }
 
     private static async Task TryCloseAsync(WebSocket ws, WebSocketCloseStatus status, string reason)

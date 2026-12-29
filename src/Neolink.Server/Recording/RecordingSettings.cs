@@ -61,7 +61,10 @@ public sealed record CameraRecordingSettings(bool Events, bool Continuous, List<
     // Null = every event that records.
     [property: System.Text.Json.Serialization.JsonIgnore(
         Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    List<string>? NotifyTypes = null)
+    List<string>? NotifyTypes = null,
+    // Instant timeline scrubbing: store a lightweight sub-stream keyframe track
+    // and index for this camera (default off; opt-in per camera).
+    bool Scrub = false)
 {
     /// <summary>Whether an event with these labels notifies; a null NotifyTypes list lets every event through.</summary>
     public bool NotifiesFor(IReadOnlyList<string> labels) => NotifyTypes == null || labels.Any(NotifyTypes.Contains);
@@ -284,7 +287,8 @@ public sealed class RecordingSettings
         string? aiContext = null, bool setAiContext = false,
         bool? emailEvents = null, bool? webhookEvents = null,
         bool? sdFill = null, bool setSdFill = false,
-        List<string>? notifyTypes = null, bool setNotifyTypes = false)
+        List<string>? notifyTypes = null, bool setNotifyTypes = false,
+        bool? scrub = null)
     {
         CameraRecordingSettings next;
         lock (_gate)
@@ -310,7 +314,8 @@ public sealed class RecordingSettings
                 emailEvents ?? cur.EmailEvents,
                 webhookEvents ?? cur.WebhookEvents,
                 setSdFill ? sdFill : cur.SdFill,
-                setNotifyTypes ? notifyTypes : cur.NotifyTypes);
+                setNotifyTypes ? notifyTypes : cur.NotifyTypes,
+                scrub ?? cur.Scrub);
             _cameras = new Dictionary<string, CameraRecordingSettings>(_cameras, StringComparer.OrdinalIgnoreCase)
             {
                 [camera] = next,

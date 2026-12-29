@@ -299,6 +299,7 @@ HomeAssistantMqtt? mqtt = null;
 
 // Recording (detection events + continuous), when a storage path is configured.
 EventStore? eventStore = null;
+ScrubTrackStore? scrubStore = null;
 RecordingSettings? recordingSettings = null;
 StorageLocations? storage = null;
 if (config.Recording is { } recCfg)
@@ -308,6 +309,7 @@ if (config.Recording is { } recCfg)
         storage = new StorageLocations(recCfg);
         eventStore = new EventStore(storage.MainRoot,
             storage.HasClipsTier ? storage.ClipsRoot : null, storage.ArchiveRoot);
+        scrubStore = new ScrubTrackStore(eventStore);
         eventStore.Load();
         var backfillStore = eventStore;
         _ = Task.Run(() => backfillStore.BackfillClipLengthsAsync(shutdown.Token));
@@ -367,6 +369,7 @@ if (config.Recording is { } recCfg)
     {
         Log.Error($"Recording disabled: cannot use storage path '{recCfg.Path}': {ex.Message}");
         eventStore = null;
+        scrubStore = null;
         storage = null;
     }
 }
@@ -774,6 +777,7 @@ foreach (var cam in config.Cameras)
             // RecordingConfig.ContinuousEnabled.
             if (RecordingConfig.ContinuousEnabled)
             {
+                var scrubStream = webStreams.FirstOrDefault(s => s.Kind == "subStream");
                 var continuous = new ContinuousRecorder(cam.Name, recordStream.Hub, eventStore,
                     recordingSettings, config.Recording, hubsByKind,
                     hasRoom: storage == null ? null : () => storage.HasRoom(StorageRole.Main),
@@ -781,7 +785,9 @@ foreach (var cam in config.Cameras)
                     // Sleep veto, evaluated live (battery status can heal in after
                     // connect): a dozing battery camera never tapes 24/7, the
                     // recorder's frame demand would hold it awake until it dies.
-                    blocked: () => camServices.Any(s => s.SleepFriendly));
+                    blocked: () => camServices.Any(s => s.SleepFriendly),
+                    scrubHub: scrubStream?.Hub,
+                    scrubStore: scrubStore);
                 continuousRecorder = continuous;
                 tasks.Add(Task.Run(() => continuous.RunAsync(shutdown.Token)));
             }
@@ -1191,6 +1197,7 @@ if (config.WebPort > 0)
         Users = users,
         RtspPort = config.BindPort,
         Events = eventStore,
+        ScrubStore = scrubStore,
         RecordingSettings = recordingSettings,
         Recording = config.Recording,
         ArchiveAvailable = storage?.HasArchiveTier ?? false,

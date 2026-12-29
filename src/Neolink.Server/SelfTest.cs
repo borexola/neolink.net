@@ -16259,6 +16259,373 @@ public static class SelfTest
             }
         });
 
+        Test("scrub track: writer + live lookup + closed reload + encryption + default 3s cadence", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var store = new Recording.EventStore(dir);
+                var scrubStore = new Recording.ScrubTrackStore(store);
+                var hub = new Streaming.StreamHub("scrubcam");
+
+                byte[] Nal(byte type, int len)
+                {
+                    var nal = new byte[len];
+                    Array.Fill(nal, (byte)0xAB);
+                    nal[0] = type;
+                    nal[1] = 0x80;
+                    return nal;
+                }
+                byte[] Au(params byte[][] nals)
+                {
+                    var ms = new MemoryStream();
+                    foreach (var n in nals) { ms.Write(new byte[] { 0, 0, 0, 1 }); ms.Write(n); }
+                    return ms.ToArray();
+                }
+
+                // 640x360 baseline SPS + PPS
+                var sps = Convert.FromBase64String("Z0LgH5Z0Cg/I");
+                var pps = new byte[] { 0x68, 0xCE, 0x38, 0x80 };
+                var idr1 = Nal(0x65, 48);
+                var idr2 = Nal(0x65, 64);
+                var idrSkip = Nal(0x65, 56);
+                hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null, Au(sps, pps, idr1)));
+
+                var day = new DateTime(2026, 12, 5, 10, 0, 0);
+                using (var writer = new Recording.ScrubTrackWriter("scrubcam", store, scrubStore, minIntervalMs: 0))
+                {
+                    writer.Enqueue(new Streaming.HubVideo(1, Au(sps, pps, idr1), true, 0), hub, day);
+                    writer.Enqueue(new Streaming.HubVideo(2, Au(idr2), true, 90000), hub, day.AddSeconds(5));
+                    var deadline = DateTime.UtcNow.AddSeconds(5);
+                    Recording.ScrubFrameResult? live = null;
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        live = scrubStore.TryGetFrame("scrubcam", "2026-12-05", 10 * 3600 + 5.0);
+                        if (live != null && live.TimeSeconds >= 10 * 3600 + 4.5) break;
+                        Thread.Sleep(20);
+                    }
+                    Assert(live != null, "live scrub frame resolved before writer closed");
+                    Assert(live!.FrameKey.StartsWith("live:", StringComparison.Ordinal), "served from open writer");
+                    AssertEq(live.Sample.Length, 4 + idr2.Length);
+                    Assert(live.Sample.AsSpan(4).SequenceEqual(idr2), "live sample matches IDR2 bytes");
+                    Assert(scrubStore.TryGetFrame("scrubcam", "2026-12-05", 18 * 3600) == null, "gap returns null");
+                }
+
+                // Default cadence: one keyframe every few seconds (3000 ms) skips back-to-back IDR frames.
+                using (var cadenceWriter = new Recording.ScrubTrackWriter("cadencecam", store, scrubStore))
+                {
+                    cadenceWriter.Enqueue(new Streaming.HubVideo(1, Au(sps, pps, idr1), true, 0), hub, day);
+                    cadenceWriter.Enqueue(new Streaming.HubVideo(2, Au(idrSkip), true, 90000), hub, day.AddSeconds(1));
+                    var dl = DateTime.UtcNow.AddSeconds(5);
+                    Recording.ScrubFrameResult? hit = null;
+                    while (DateTime.UtcNow < dl)
+                    {
+                        hit = scrubStore.TryGetFrame("cadencecam", "2026-12-05", 10 * 3600 + 1.0);
+                        if (hit != null) break;
+                        Thread.Sleep(20);
+                    }
+                    Assert(hit != null && hit.Sample.AsSpan(4).SequenceEqual(idr1),
+                        "back-to-back keyframe skipped by default 3s cadence");
+                }
+
+                // Closed-file reload from disk; ListSegments must ignore scrub-*.nkf
+                AssertEq(store.ListSegments("scrubcam", "2026-12-05").Count, 0);
+                Assert(store.ListScrubFiles("scrubcam", "2026-12-05").Count == 1, "one scrub file written");
+                var closed = scrubStore.TryGetFrame("scrubcam", "2026-12-05", 10 * 3600 + 0.2);
+                Assert(closed != null, "closed scrub frame resolved from disk");
+                Assert(closed!.FrameKey.StartsWith("nkf:", StringComparison.Ordinal), "served from closed nkf");
+                Assert(closed.Sample.AsSpan(4).SequenceEqual(idr1), "closed sample matches IDR1 bytes");
+
+                // Encrypted scrub track at rest
+                var key = new byte[32];
+                for (int i = 0; i < key.Length; i++) key[i] = (byte)(i + 1);
+                Recording.FootageVault.Configure(key, encryptNew: true);
+                var encDay = new DateTime(2026, 12, 6, 11, 0, 0);
+                var idr3 = Nal(0x65, 80);
+                using (var encWriter = new Recording.ScrubTrackWriter("scrubcam", store, scrubStore, minIntervalMs: 0))
+                {
+                    encWriter.Enqueue(new Streaming.HubVideo(4, Au(sps, pps, idr3), true, 180000), hub, encDay);
+                    var deadline = DateTime.UtcNow.AddSeconds(5);
+                    Recording.ScrubFrameResult? liveEnc = null;
+                    while (DateTime.UtcNow < deadline)
+                    {
+                        liveEnc = scrubStore.TryGetFrame("scrubcam", "2026-12-06", 11 * 3600);
+                        if (liveEnc != null) break;
+                        Thread.Sleep(20);
+                    }
+                    Assert(liveEnc != null && liveEnc.Sample.AsSpan(4).SequenceEqual(idr3),
+                        "live encrypted scrub frame matches IDR3");
+                }
+                var encPath = store.ListScrubFiles("scrubcam", "2026-12-06").Single();
+                Assert(Encoding.ASCII.GetString(File.ReadAllBytes(encPath), 0, 7) == "NLNKENC",
+                    "closed scrub file is encrypted at rest");
+                var closedEnc = scrubStore.TryGetFrame("scrubcam", "2026-12-06", 11 * 3600);
+                Assert(closedEnc != null && closedEnc.Sample.AsSpan(4).SequenceEqual(idr3),
+                    "closed encrypted scrub frame decrypts back to IDR3");
+            }
+            finally
+            {
+                Recording.FootageVault.Configure(null, encryptNew: false);
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+        Test("web API: /api/timeline/scrub WebSocket (opt-in disabled, webcodecs, mse, gap)", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            try
+            {
+                int port = FreeTcpPort();
+                var store = new Recording.EventStore(dir);
+                var scrubStore = new Recording.ScrubTrackStore(store);
+                var hub = new Streaming.StreamHub("apicam");
+                var sps = new byte[] { 0x67, 0x42, 0xE0, 0x1F, 0xA0 };
+                var pps = new byte[] { 0x68, 0xCE, 0x38, 0x80 };
+                var idr = new byte[44]; Array.Fill(idr, (byte)0x7E); idr[0] = 0x65; idr[1] = 0x80;
+                byte[] Au(params byte[][] nals)
+                {
+                    var ms = new MemoryStream();
+                    foreach (var n in nals) { ms.Write(new byte[] { 0, 0, 0, 1 }); ms.Write(n); }
+                    return ms.ToArray();
+                }
+                hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null, Au(sps, pps, idr)));
+                using (var sw = new Recording.ScrubTrackWriter("apicam", store, scrubStore, minIntervalMs: 0))
+                {
+                    sw.Enqueue(new Streaming.HubVideo(1, Au(sps, pps, idr), true, 0), hub, new DateTime(2026, 12, 5, 10, 0, 0));
+                    var dl = DateTime.UtcNow.AddSeconds(5);
+                    while (DateTime.UtcNow < dl && scrubStore.TryGetFrame("apicam", "2026-12-05", 36000) == null)
+                        Thread.Sleep(20);
+                }
+
+                var cam = new Web.WebCameraInfo("apicam",
+                    new List<Web.WebStreamInfo> { new("mainStream", "/apicam/mainStream", hub) },
+                    new StubCameraControl("apicam"), PermittedUsers: null);
+                var recSettings = new Recording.RecordingSettings(dir);
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1",
+                    Port = port,
+                    WebUi = false,
+                    Cameras = new[] { cam },
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    Events = store,
+                    ScrubStore = scrubStore,
+                    RecordingSettings = recSettings,
+                    UserStore = new Web.UserStore(dir),
+                    Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                    Viewers = new Streaming.ViewerRegistry(),
+                }, cts.Token);
+
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+                var kdl = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < kdl) { Thread.Sleep(100); }
+                }
+
+                using var ws = new System.Net.WebSockets.ClientWebSocket();
+                ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/api/timeline/scrub"), cts.Token).GetAwaiter().GetResult();
+
+                (System.Net.WebSockets.WebSocketMessageType Type, byte[] Data) Recv()
+                {
+                    var buf = new byte[8192];
+                    using var ms = new MemoryStream();
+                    while (true)
+                    {
+                        var r = ws.ReceiveAsync(buf, cts.Token).GetAwaiter().GetResult();
+                        if (r.Count > 0) ms.Write(buf, 0, r.Count);
+                        if (r.EndOfMessage) return (r.MessageType, ms.ToArray());
+                    }
+                }
+
+                void SendReq(string mode, double t)
+                {
+                    var json = Encoding.UTF8.GetBytes(
+                        $"{{\"camera\":\"apicam\",\"date\":\"2026-12-05\",\"t\":{t.ToString(System.Globalization.CultureInfo.InvariantCulture)},\"mode\":\"{mode}\"}}");
+                    ws.SendAsync(json, System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+                }
+
+                // 0) Default opt-in off -> disabled
+                SendReq("webcodecs", 36000);
+                var disMsg = Recv();
+                AssertEq(disMsg.Type, System.Net.WebSockets.WebSocketMessageType.Text);
+                using (var doc = System.Text.Json.JsonDocument.Parse(disMsg.Data))
+                    AssertEq(doc.RootElement.GetProperty("type").GetString(), "disabled");
+
+                // Enable per-camera scrubbing and verify normal frame streaming resumes
+                recSettings.Update("apicam", events: true, continuous: true, eventTypes: null, setEventTypes: false, scrub: true);
+
+                // 1) WebCodecs mode -> config + raw AVCC binary frame
+                SendReq("webcodecs", 36000);
+                var wcCfgMsg = Recv();
+                AssertEq(wcCfgMsg.Type, System.Net.WebSockets.WebSocketMessageType.Text);
+                using (var doc = System.Text.Json.JsonDocument.Parse(wcCfgMsg.Data))
+                {
+                    AssertEq(doc.RootElement.GetProperty("type").GetString()!, "config");
+                    Assert(doc.RootElement.GetProperty("codec").GetString()!.StartsWith("avc1.", StringComparison.Ordinal),
+                        "webcodecs config carries codec string");
+                    Assert(Convert.FromBase64String(doc.RootElement.GetProperty("description").GetString()!).Length >= 7,
+                        "webcodecs config carries avcC description");
+                }
+                var wcBinMsg = Recv();
+                AssertEq(wcBinMsg.Type, System.Net.WebSockets.WebSocketMessageType.Binary);
+                int wcCamLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(wcBinMsg.Data.AsSpan(1));
+                AssertEq(Encoding.UTF8.GetString(wcBinMsg.Data, 3, wcCamLen), "apicam");
+                var wcPayload = wcBinMsg.Data.AsSpan(3 + wcCamLen + 16);
+                Assert(wcPayload[4..].SequenceEqual(idr), "webcodecs binary payload matches IDR");
+
+                // 2) MSE mode -> init config + moof/mdat fMP4 fragment
+                SendReq("mse", 36000);
+                var mseCfgMsg = Recv();
+                AssertEq(mseCfgMsg.Type, System.Net.WebSockets.WebSocketMessageType.Text);
+                using (var doc = System.Text.Json.JsonDocument.Parse(mseCfgMsg.Data))
+                {
+                    AssertEq(doc.RootElement.GetProperty("type").GetString()!, "config");
+                    var initBytes = Convert.FromBase64String(doc.RootElement.GetProperty("init").GetString()!);
+                    AssertEq(Encoding.ASCII.GetString(initBytes, 4, 4), "ftyp");
+                }
+                var mseBinMsg = Recv();
+                AssertEq(mseBinMsg.Type, System.Net.WebSockets.WebSocketMessageType.Binary);
+                int mseCamLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(mseBinMsg.Data.AsSpan(1));
+                var msePayload = mseBinMsg.Data.AsSpan(3 + mseCamLen + 16);
+                AssertEq(Encoding.ASCII.GetString(msePayload.Slice(4, 4)), "moof");
+
+                // 3) Gap
+                SendReq("mse", 72000);
+                var gapMsg = Recv();
+                AssertEq(gapMsg.Type, System.Net.WebSockets.WebSocketMessageType.Text);
+                using (var doc = System.Text.Json.JsonDocument.Parse(gapMsg.Data))
+                    AssertEq(doc.RootElement.GetProperty("type").GetString()!, "gap");
+
+                ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "done", cts.Token).GetAwaiter().GetResult();
+            }
+            finally
+            {
+                cts.Cancel();
+                if (server != null) try { server.GetAwaiter().GetResult(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+        Test("web API: /api/timeline/scrub enforces socket cap, sign-out and lost camera access", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var cts = new CancellationTokenSource();
+            int prevCap = Web.WebApi.MaxScrubSockets;
+            Task? server = null;
+            try
+            {
+                Web.WebApi.MaxScrubSockets = 1;
+                int port = FreeTcpPort();
+                var store = new Recording.EventStore(dir);
+                var scrubStore = new Recording.ScrubTrackStore(store);
+                var hub = new Streaming.StreamHub("apicam");
+                var cam = new Web.WebCameraInfo("apicam",
+                    new List<Web.WebStreamInfo> { new("mainStream", "/apicam/mainStream", hub) },
+                    new StubCameraControl("apicam"), PermittedUsers: null);
+                var recSettings = new Recording.RecordingSettings(dir);
+                var users = new Web.UserStore(dir);
+                var viewer = users.Add("viewer", "secret123", admin: false);
+                users.SetCameras("viewer", new List<string> { "apicam" });
+                var token = users.IssueToken(viewer);
+
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1",
+                    Port = port,
+                    WebUi = false,
+                    Cameras = new[] { cam },
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    Events = store,
+                    ScrubStore = scrubStore,
+                    RecordingSettings = recSettings,
+                    UserStore = users,
+                    Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                    Viewers = new Streaming.ViewerRegistry(),
+                }, cts.Token);
+
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+                var kdl = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, $"/api/features?token={Uri.EscapeDataString(token)}"); break; }
+                    catch when (DateTime.UtcNow < kdl) { Thread.Sleep(100); }
+                }
+
+                var wsUrl = new Uri($"ws://127.0.0.1:{port}/api/timeline/scrub?token={Uri.EscapeDataString(token)}");
+
+                // 1) Concurrent socket cap -> HTTP 429 on second connection
+                using (var ws1 = new System.Net.WebSockets.ClientWebSocket())
+                {
+                    ws1.ConnectAsync(wsUrl, cts.Token).GetAwaiter().GetResult();
+                    bool got429 = false;
+                    try
+                    {
+                        using var ws2 = new System.Net.WebSockets.ClientWebSocket();
+                        ws2.ConnectAsync(wsUrl, cts.Token).GetAwaiter().GetResult();
+                    }
+                    catch (System.Net.WebSockets.WebSocketException ex)
+                    {
+                        got429 = ex.Message.Contains("429", StringComparison.Ordinal)
+                            || (ex.InnerException?.Message.Contains("429", StringComparison.Ordinal) ?? false);
+                    }
+                    Assert(got429, "second concurrent scrub socket rejected with HTTP 429");
+
+                    // 2) Lost camera access closes the open socket via the 5s watcher
+                    var req = Encoding.UTF8.GetBytes("{\"camera\":\"apicam\",\"date\":\"2026-12-05\",\"t\":36000,\"mode\":\"webcodecs\"}");
+                    ws1.SendAsync(req, System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+                    var buf = new byte[4096];
+                    var first = ws1.ReceiveAsync(buf, cts.Token).GetAwaiter().GetResult();
+                    AssertEq(first.MessageType, System.Net.WebSockets.WebSocketMessageType.Text);
+
+                    users.SetCameras("viewer", new List<string> { "other" });
+                    using var watchCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                    watchCts.CancelAfter(TimeSpan.FromSeconds(8));
+                    var closed = ws1.ReceiveAsync(buf, watchCts.Token).GetAwaiter().GetResult();
+                    AssertEq(closed.MessageType, System.Net.WebSockets.WebSocketMessageType.Close);
+                    AssertEq(ws1.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+                }
+
+                // 3) Sign-out closes the socket
+                users.SetCameras("viewer", new List<string> { "apicam" });
+                var tok2 = users.IssueToken(viewer);
+                using (var ws3 = new System.Net.WebSockets.ClientWebSocket())
+                {
+                    ws3.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/api/timeline/scrub?token={Uri.EscapeDataString(tok2)}"), cts.Token).GetAwaiter().GetResult();
+                    users.RevokeToken(tok2);
+                    var req = Encoding.UTF8.GetBytes("{\"camera\":\"apicam\",\"date\":\"2026-12-05\",\"t\":36000,\"mode\":\"webcodecs\"}");
+                    ws3.SendAsync(req, System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+                    var buf = new byte[4096];
+                    using var outCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                    outCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    var closed = ws3.ReceiveAsync(buf, outCts.Token).GetAwaiter().GetResult();
+                    AssertEq(closed.MessageType, System.Net.WebSockets.WebSocketMessageType.Close);
+                    AssertEq(ws3.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+                }
+            }
+            finally
+            {
+                Web.WebApi.MaxScrubSockets = prevCap;
+                cts.Cancel();
+                if (server != null) try { server.GetAwaiter().GetResult(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
         Test("SIGTERM: the whole server stops cleanly, with and without the web UI", () =>
         {
             // The ASP.NET host takes SIGTERM for itself and stops only the web host, so
