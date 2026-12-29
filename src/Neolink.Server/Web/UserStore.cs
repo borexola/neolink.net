@@ -29,6 +29,9 @@ public sealed class UserRecord
     /// <summary>The viewer rules apply: never to an admin, whatever the file says.</summary>
     [JsonIgnore]
     public bool ReadOnly => Viewer && !Admin;
+    /// <summary>Whether this account may see the camera (its camera limit; admins see all).</summary>
+    public bool MaySee(string camera) =>
+        Admin || Cameras == null || Cameras.Contains(camera, StringComparer.OrdinalIgnoreCase);
     /// <summary>The identity-provider username this account answers to; null = password sign-in only.</summary>
     public string? SsoLogin { get; set; }
     /// <summary>"issuer subject" of the provider identity that first signed in as <see cref="SsoLogin"/>.</summary>
@@ -79,6 +82,9 @@ public sealed class UserStore
     };
 
     public sealed record RevokedSession(string Id, string User, long Exp);
+
+    /// <summary>What a push device keeps of the session that registered it, so it ends with that session.</summary>
+    public sealed record SessionRef(string User, string Id, string Tag, long Expiry, string Key);
 
     private sealed class FileModel
     {
@@ -183,6 +189,9 @@ public sealed class UserStore
     {
         get { lock (_gate) return _users.Count > 0 || _loadFailed; }
     }
+
+    /// <summary>False while users.json could not be read: no session may be judged ended then.</summary>
+    public bool Readable => !_loadFailed;
 
     // ------------------------------------------------------------------ passwords
 
@@ -560,6 +569,27 @@ public sealed class UserStore
         }
         return true;
     }
+
+    /// <summary>The token's session as a push device keeps it; null when it is not a live session.</summary>
+    public SessionRef? SessionOf(string token) =>
+        Check(token) is { } s ? new SessionRef(s.User.Name, s.Id, SessionTag(s.User), s.Expiry, KeyTag()) : null;
+
+    /// <summary>The account while that session stands; null once it is signed out, expired, its password or
+    /// provider identity changed, the account was removed, or the signing secret changed.</summary>
+    public UserRecord? LiveUser(SessionRef s)
+    {
+        if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > s.Expiry) return null;
+        lock (_gate)
+        {
+            var user = Find(s.User);
+            if (user == null || SessionTag(user) != s.Tag || _revoked.ContainsKey(s.Id)
+                || s.Expiry - (long)TokenLifetime.TotalSeconds <= user.RevokedBefore || s.Key != KeyTag())
+                return null;
+            return user;
+        }
+    }
+
+    private string KeyTag() => Convert.ToHexString(HMACSHA256.HashData(_secret, "push-session"u8.ToArray()))[..16];
 
     private sealed record Session(UserRecord User, string Id, long Expiry);
 

@@ -2877,6 +2877,29 @@
                                 }
                             }
                         </div>
+                        @if (_push != null)
+                        {
+                            <div class="campanel-section">
+                                <div class="campanel-section-title">@UiIcon.Render("bell", 13) @T["PHONE ALERTS"]</div>
+                                <div class="notice small">@T["Phones and browsers that turn alerts on get one for each new event their account may see. Only what happened is sent, never a picture."]</div>
+                                <div class="control-row">
+                                    <span>@T["Send phone alerts"]</span>
+                                    <button class="chip @(_push.Enabled ? "" : "chip-off")" disabled="@_pushBusy"
+                                            @onclick="() => SavePushAsync(!_push.Enabled, null)">@(_push.Enabled ? T["on"] : T["off"])</button>
+                                </div>
+                                <div class="control-row"><span>@T["Registered devices"]</span><span>@_push.Count</span></div>
+                                <div class="control-row">
+                                    <span>@T["Allow push servers on the local network"]</span>
+                                    <button class="chip @(_push.AllowPrivate ? "" : "chip-off")" disabled="@_pushBusy"
+                                            @onclick="() => SavePushAsync(null, !_push.AllowPrivate)">@(_push.AllowPrivate ? T["on"] : T["off"])</button>
+                                </div>
+                                <div class="notice small">@T["Only for a push server you run yourself, such as ntfy on your own network."]</div>
+                                @if (_pushStatus != null)
+                                {
+                                    <div class="notice small fail">@_pushStatus</div>
+                                }
+                            </div>
+                        }
                     }
 
                     @if (_settingsTab == "ai" && _ai != null)
@@ -6053,6 +6076,37 @@
         await LoadUsersAsync();
     }
 
+    // ------------------------------------------------------------ phone alerts
+
+    private ApiPushAdmin? _push;
+    private bool _pushBusy;
+    private string? _pushStatus;
+
+    private async Task SavePushAsync(bool? enabled, bool? allowPrivate)
+    {
+        if (_push == null || _pushBusy) return;
+        _pushBusy = true;
+        _pushStatus = null;
+        try
+        {
+            var req = ApiRequest(HttpMethod.Put, "/api/admin/push");
+            req.Content = JsonContent.Create(new { enabled, allowPrivate });
+            using var res = await Http.SendAsync(req);
+            if (!res.IsSuccessStatusCode)
+                _pushStatus = await ApiErrorAsync(res) ?? T.F("Cannot load settings ({0})", (int)res.StatusCode);
+            using var again = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/admin/push"));
+            if (again.IsSuccessStatusCode) _push = await again.Content.ReadFromJsonAsync<ApiPushAdmin>() ?? _push;
+        }
+        catch (Exception ex)
+        {
+            _pushStatus = ex.Message;
+        }
+        finally
+        {
+            _pushBusy = false;
+        }
+    }
+
     // ------------------------------------------------------------ sign-in protection
 
     private ApiSecuritySettings? _security;
@@ -6238,6 +6292,12 @@
             }
         }
         catch { /* notifications section just stays hidden */ }
+        try
+        {
+            using var pres = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/admin/push"));
+            _push = pres.IsSuccessStatusCode ? await pres.Content.ReadFromJsonAsync<ApiPushAdmin>() : null;
+        }
+        catch { _push = null; /* the phone alerts section just stays hidden */ }
         try
         {
             using var cres = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/admin/camera-clock"));

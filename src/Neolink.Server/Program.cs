@@ -393,6 +393,11 @@ var notifier = new Neolink.Notifications.Notifier(notificationStore, Environment
 // Detection-event emails: one emailer for all cameras (its per-camera opt-in
 // and cooldown live in settings); wired to each recorder as it is built below.
 Neolink.Notifications.EventEmailer? eventEmailer = null;
+// Phone alerts (Web Push); sends nothing until the accounts are known below.
+var pushService = new Neolink.Notifications.PushService(stateDir, secretProtector, recordingSettings)
+{
+    ServerName = Environment.MachineName,
+};
 Neolink.Recording.SdFill? sdFill = null;
 // Emergency mode (beta): a server-wide overlay that forces notifications on and
 // latches sirens/lights. Camera actions are bound after the camera list exists.
@@ -754,6 +759,7 @@ foreach (var cam in config.Cameras)
                 eventEmailer.RegisterHub(cam.Name, recordStream.Hub);
                 // The delay setting decides at event time which hook sends.
                 recorder.EventStarted += eventEmailer.OnEventStarted;
+                recorder.EventStarted += pushService.OnEventStarted;
                 // The camera's own copy of each event from its SD card (battery cameras).
                 sdFill ??= new Neolink.Recording.SdFill(eventStore, recordingSettings, shutdown.Token);
                 sdFill.Register(cam.Name, control, () => camServices.Any(s => s.SleepFriendly),
@@ -761,12 +767,17 @@ foreach (var cam in config.Cameras)
                 var emailer = eventEmailer;
                 var filler = sdFill;
                 emailer.CameraCopy ??= filler.WaitAsync;
-                recorder.OnLabelsAdded = emailer.OnEventLabelsAdded;
+                recorder.OnLabelsAdded = rec =>
+                {
+                    emailer.OnEventLabelsAdded(rec);
+                    pushService.OnEventLabelsAdded(rec);
+                };
                 recorder.OnEventClosed = rec =>
                 {
                     // The fill registers first: the notification may wait for the camera's copy.
                     filler.OnEventClosed(rec);
                     emailer.OnEventClosed(rec);
+                    pushService.OnEventClosed(rec);
                 };
                 recorderSink = recorder.OnMotion;
                 eventRecorder = recorder;
@@ -1180,6 +1191,7 @@ if (config.WebPort > 0)
     var userStore = new UserStore(stateDir, legacyDir: configDir, protector: secretProtector);
     if (!userStore.Enabled)
         Log.Info("Web UI authentication is off: create the admin account from the UI to enable it");
+    pushService.Users = userStore;
     if (config.EffectiveResetAdminPassword)
         Log.Warn("reset_admin_password is TRUE: anyone on the LAN reaching the login page can set a new admin " +
                  "password. The flag turns itself off after one reset.");
@@ -1220,6 +1232,7 @@ if (config.WebPort > 0)
         Viewers = viewers,
         RecordingHealth = recordingHealth,
         Notifier = notifier,
+        Push = pushService,
         Ai = aiStore,
         Emergency = emergency,
         Detect = (detectStore, detectAssets),

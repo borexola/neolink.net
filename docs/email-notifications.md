@@ -123,3 +123,26 @@ The **Telegram** webhook preset sends alerts to a chat through your own bot.
   disconnect and connect again, or edit the Chat ID). The token itself stays
   valid: send `/revoke` to **@BotFather** to replace it.
 - The webhook has one target, so Telegram takes the place of ntfy or Discord.
+
+## Phone alerts
+
+Phones with the Neolink.NET app (and, later, browsers) get an alert for each
+new event their account may see, by standard Web Push: through ntfy or another
+UnifiedPush app, or Google's push service on an ordinary Android phone.
+
+- **Each account turns alerts on for its own devices** (viewers too), up to 10,
+  and can limit them to some cameras or event types. Camera limits are checked
+  when an alert is sent, and the camera's notification types apply.
+- **A burst on one camera** sends one alert at once, then at most one a minute
+  that says how many events it stands for.
+- **The message holds** the event id, camera, type, start time and server name.
+  It is encrypted for the device; no picture, address or token is in it.
+- **No alert goes to the makers of Neolink.NET.** Your server sends each one
+  straight to the phone's push service. That service sees when a message came
+  and from which internet address, but cannot read it.
+- **A device goes** when the session that added it ends (sign-out, password
+  change, account removed) or the push service says it is gone.
+- **Server settings, Notifications, Phone alerts** switches alerts off for the
+  whole server. Push servers on private networks are refused unless **Allow push
+  servers on the local network** is on (for a self-hosted ntfy); loopback and
+  link-local addresses always are.

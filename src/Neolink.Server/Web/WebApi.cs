@@ -155,6 +155,8 @@ public sealed class WebApiOptions
     public Neolink.Recording.RecordingHealth? RecordingHealth { get; init; }
     /// <summary>Email-notification service (config store + test send); admin only.</summary>
     public Neolink.Notifications.Notifier? Notifier { get; init; }
+    /// <summary>Phone alerts by Web Push; null when not wired.</summary>
+    public Neolink.Notifications.PushService? Push { get; init; }
     /// <summary>AI event descriptions: the global settings store (admin only).
     /// Its Enabled switch also gates the per-camera opt-in.</summary>
     public Neolink.Ai.AiStore? Ai { get; init; }
@@ -226,6 +228,7 @@ public static class WebApi
     private sealed record LedRequest(string? State, string? LightState,
         string? DoorbellLightState, int? IrBrightness);
     private sealed record PirRequest(bool? Enabled);
+    private sealed record PushSettingsRequest(bool? Enabled, bool? AllowPrivate);
     private sealed record PtzRequest(string? Command, float? Speed);
     private sealed record ZoomFocusRequest(uint? Zoom, uint? Focus);
     private sealed record FloodlightRequest(int? Brightness, bool? Auto);
@@ -862,6 +865,7 @@ public static class WebApi
             var user = SessionUser(ctx);
             if (user != null && SessionToken(ctx) is { } token && userStore.RevokeToken(token))
                 Log.Info($"Web sign-out: '{user.Name}'");
+            o.Push?.Sweep(); // the session's alert devices go with it
             return Results.Json(new { ok = true });
         });
 
@@ -1111,6 +1115,7 @@ public static class WebApi
             try
             {
                 userStore.SetPassword(admin.Name, req.Password);
+                o.Push?.Sweep();
             }
             catch (ArgumentException ex)
             {
@@ -1157,6 +1162,7 @@ public static class WebApi
             {
                 if (!userStore.SetSsoLogin(name, req.Login))
                     return Results.Json(new { error = "unknown user" }, statusCode: 404);
+                o.Push?.Sweep();
                 Log.Info($"Web user '{name}' provider login set by '{SessionName(ctx)}'");
                 return Results.Json(new { ok = true });
             }
@@ -1222,9 +1228,10 @@ public static class WebApi
                 return Results.Json(new { error = "provide password" }, statusCode: 400);
             try
             {
-                return userStore.SetPassword(name, req.Password)
-                    ? Results.Json(new { ok = true })
-                    : Results.Json(new { error = "unknown user" }, statusCode: 404);
+                if (!userStore.SetPassword(name, req.Password))
+                    return Results.Json(new { error = "unknown user" }, statusCode: 404);
+                o.Push?.Sweep();
+                return Results.Json(new { ok = true });
             }
             catch (ArgumentException ex)
             {
@@ -1236,9 +1243,10 @@ public static class WebApi
         {
             if (!IsAdmin(ctx))
                 return Results.Json(new { error = "admin only" }, statusCode: 403);
-            return userStore.Delete(name)
-                ? Results.Json(new { ok = true })
-                : Results.Json(new { error = "unknown user (the admin cannot be deleted)" }, statusCode: 400);
+            if (!userStore.Delete(name))
+                return Results.Json(new { error = "unknown user (the admin cannot be deleted)" }, statusCode: 400);
+            o.Push?.Sweep();
+            return Results.Json(new { ok = true });
         });
 
         // ------------------------------------------------------------ admin: server settings + restart
@@ -2774,6 +2782,113 @@ public static class WebApi
                 return Results.Json(new { error = "invalid settings payload" }, statusCode: 400);
             }
         });
+
+        // ------------------------------------------------------------ phone alerts (Web Push)
+
+        if (o.Push is { } push)
+        {
+            object DeviceJson(Neolink.Notifications.PushDevice d, string? sessionId) => new
+            {
+                id = d.Id,
+                name = d.Name,
+                cameras = d.Cameras,
+                kinds = d.Kinds,
+                host = d.Host,
+                created = d.CreatedUtc,
+                lastSent = d.LastSentUtc,
+                expires = DateTimeOffset.FromUnixTimeSeconds(d.Session.Expiry).UtcDateTime,
+                current = d.Session.Id == sessionId,
+            };
+            UserStore.SessionRef? SessionRefOf(HttpContext ctx) => SessionToken(ctx) is { } t ? userStore.SessionOf(t) : null;
+            IResult NoAccounts() => Results.Json(new { error = "authentication disabled" }, statusCode: 404);
+
+            // What a client needs to subscribe: the key it subscribes with, and whether alerts are on.
+            app.MapGet("/api/push", () => Results.Json(new
+            {
+                enabled = push.Enabled && userStore.Enabled,
+                vapidPublicKey = push.PublicKey,
+                kinds = CameraRecordingSettings.KnownLabels,
+                maxDevices = Neolink.Notifications.PushService.MaxPerAccount,
+            }));
+
+            app.MapGet("/api/push/devices", (HttpContext ctx) =>
+                ctx.Items["authUser"] is UserRecord me
+                    ? Results.Json(push.DevicesOf(me.Name).Select(d => DeviceJson(d, SessionRefOf(ctx)?.Id)))
+                    : NoAccounts());
+
+            app.MapPost("/api/push/devices", async (HttpContext ctx) =>
+            {
+                if (ctx.Items["authUser"] is not UserRecord me || SessionRefOf(ctx) is not { } session) return NoAccounts();
+                if (ctx.Request.ContentLength is > 16 * 1024)
+                    return Results.Json(new { error = "request too large" }, statusCode: 413);
+                if (ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } cap)
+                    cap.MaxRequestBodySize = 16 * 1024; // also without a Content-Length
+                Neolink.Notifications.PushRegistration? req;
+                try { req = await ctx.Request.ReadFromJsonAsync<Neolink.Notifications.PushRegistration>(ctx.RequestAborted); }
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException or BadHttpRequestException) { req = null; }
+                if (req == null) return Results.Json(new { error = "send endpoint, p256dh and auth as JSON" }, statusCode: 400);
+                if (req.Cameras != null)
+                {
+                    // Only cameras this account sees, spelled as the server spells them.
+                    var named = new List<string>();
+                    foreach (var c in req.Cameras)
+                    {
+                        var cam = c == null ? null : o.Cameras.FirstOrDefault(k => string.Equals(k.Name, c, StringComparison.OrdinalIgnoreCase));
+                        if (cam == null || !me.MaySee(cam.Name))
+                            return Results.Json(new { error = "unknown camera" }, statusCode: 400);
+                        named.Add(cam.Name);
+                    }
+                    req = req with { Cameras = named };
+                }
+                var (device, status, error) = await push.RegisterAsync(session, req, ctx.RequestAborted);
+                return device != null
+                    ? Results.Json(DeviceJson(device, session.Id))
+                    : Results.Json(new { error }, statusCode: status);
+            });
+
+            app.MapDelete("/api/push/devices/{id}", (string id, HttpContext ctx) =>
+                ctx.Items["authUser"] is not UserRecord me ? NoAccounts()
+                : push.Remove(id, me.Name) ? Results.Json(new { ok = true })
+                : Results.Json(new { error = "unknown device" }, statusCode: 404));
+
+            app.MapPost("/api/push/devices/{id}/test", async (string id, HttpContext ctx) =>
+            {
+                if (ctx.Items["authUser"] is not UserRecord me) return NoAccounts();
+                var (status, error) = await push.TestAsync(me.Name, id, ctx.RequestAborted);
+                return status == 200 ? Results.Json(new { ok = true }) : Results.Json(new { error }, statusCode: status);
+            });
+
+            app.MapGet("/api/admin/push", (HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                var all = push.DevicesOf(null);
+                return Results.Json(new
+                {
+                    enabled = push.Enabled,
+                    allowPrivate = push.AllowPrivate,
+                    broken = push.Broken,
+                    count = all.Count,
+                    accounts = all.Select(d => d.User).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
+                    devices = all.Select(d => new { id = d.Id, user = d.User, name = d.Name, host = d.Host, created = d.CreatedUtc, lastSent = d.LastSentUtc }),
+                });
+            });
+
+            app.MapPut("/api/admin/push", (PushSettingsRequest req, HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                try { push.SetSettings(req.Enabled, req.AllowPrivate); }
+                catch (InvalidOperationException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
+                Log.Info($"Phone alerts {(push.Enabled ? "on" : "off")}, private push servers {(push.AllowPrivate ? "allowed" : "refused")} " +
+                         $"(set by '{SessionName(ctx)}')");
+                return Results.Json(new { ok = true, enabled = push.Enabled, allowPrivate = push.AllowPrivate });
+            });
+
+            app.MapDelete("/api/admin/push/devices/{id}", (string id, HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                return push.Remove(id, null) ? Results.Json(new { ok = true }) : Results.Json(new { error = "unknown device" }, statusCode: 404);
+            });
+        }
 
         // Storage shape cached briefly: every open dashboard polls features every
         // 10 s, and a fresh sample stats every tier's volume, a network round
@@ -5699,8 +5814,12 @@ public static class WebApi
 
     internal const string ViewerRefusal = "this account is read-only (viewer)";
 
-    /// <summary>The routes a viewer may write to: its own language, preferences and layout.</summary>
-    internal static readonly string[] ViewerWrites = { "/api/me/language", "/api/me/settings", "/api/me/settings/{page}" };
+    /// <summary>The routes a viewer may write to: its own language, preferences, layout and alert devices.</summary>
+    internal static readonly (string Method, string Route)[] ViewerWrites =
+    {
+        ("PUT", "/api/me/language"), ("PUT", "/api/me/settings"), ("PUT", "/api/me/settings/{page}"),
+        ("POST", "/api/push/devices"), ("DELETE", "/api/push/devices/{id}"), ("POST", "/api/push/devices/{id}/test"),
+    };
 
     /// <summary>Whether a read-only account's request may pass. Refuses by default, so a new write route needs no
     /// change here; it goes by the matched route, so no spelling of a path gets around it.</summary>
@@ -5711,7 +5830,7 @@ public static class WebApi
         if (ctx.WebSockets.IsWebSocketRequest) return route == "/api/stream";
         if (route == "/api/talk") return false;
         return HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method)
-               || (HttpMethods.IsPut(ctx.Request.Method) && ViewerWrites.Contains(route));
+               || (route != null && ViewerWrites.Contains((ctx.Request.Method.ToUpperInvariant(), route)));
     }
 
     /// <summary>True for /api/cameras/{name}/snapshot[.jpg]: the paths whose auth

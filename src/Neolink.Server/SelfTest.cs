@@ -17594,6 +17594,7 @@ public static class SelfTest
                     UserStore = users,
                     Secrets = protector,
                     Notifier = new Notifications.Notifier(new Notifications.NotificationStore(dir, protector), "selftest"),
+                    Push = new Notifications.PushService(dir, protector, null),
                     Ai = new Ai.AiStore(dir, protector),
                     Emergency = new Notifications.EmergencyMode(new Notifications.EmergencyStore(dir),
                         () => Array.Empty<Notifications.EmergencyCamera>()),
@@ -17671,7 +17672,11 @@ public static class SelfTest
 
                 // Every route the server mapped, with every method that can write. New write routes land here by
                 // themselves; the two lists are spelled out so that widening them has to be deliberate.
-                string[] own = { "/api/me/language", "/api/me/settings", "/api/me/settings/{page}" };
+                (string, string)[] own =
+                {
+                    ("PUT", "/api/me/language"), ("PUT", "/api/me/settings"), ("PUT", "/api/me/settings/{page}"),
+                    ("POST", "/api/push/devices"), ("DELETE", "/api/push/devices/{id}"), ("POST", "/api/push/devices/{id}/test"),
+                };
                 string[] signIn = { "/api/auth/login", "/api/auth/logout", "/api/auth/setup", "/api/auth/reset-admin", "/api/auth/sso/redeem" };
                 var routes = mapped!.Endpoints.OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
                     .Select(e => (Pattern: e.RoutePattern.RawText!,
@@ -17698,7 +17703,7 @@ public static class SelfTest
                     });
                     foreach (var method in new[] { "POST", "PUT", "DELETE", "PATCH" })
                     {
-                        if (method == "PUT" && own.Contains(pattern)) continue;
+                        if (own.Contains((method, pattern))) continue;
                         walked++;
                         var (status, body) = Send(method, path, viewer, "{}");
                         if (status != 403 || !body.Contains("read-only", StringComparison.Ordinal)) leaks.Add($"{method} {pattern}: {status}");
@@ -17836,6 +17841,494 @@ public static class SelfTest
                 try { server?.Wait(TimeSpan.FromSeconds(15)); } catch { }
                 try { Directory.Delete(dir, recursive: true); } catch { }
             }
+        });
+
+        Test("web push: RFC 8291 test vector, and the device reads it back", () =>
+        {
+            static byte[] B(string s) => Notifications.WebPush.FromBase64Url(s)!;
+            static System.Security.Cryptography.ECParameters Key(string d)
+            {
+                using var k = System.Security.Cryptography.ECDiffieHellman.Create(new System.Security.Cryptography.ECParameters
+                {
+                    Curve = System.Security.Cryptography.ECCurve.NamedCurves.nistP256, D = B(d),
+                });
+                return k.ExportParameters(true);
+            }
+            var sender = Key("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw");
+            var device = Key("q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94");
+            AssertEq(System.Buffers.Text.Base64Url.EncodeToString(Notifications.WebPush.PublicPoint(device)),
+                "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4");
+            var text = "When I grow up, I want to be a watermelon"u8.ToArray();
+            var sealedText = Notifications.WebPush.Encrypt(text, Notifications.WebPush.PublicPoint(device), B("BTBZMqHH6r4Tts7J_aSIgg"),
+                sender, B("DGv6ra1nlYgDCS1FRnbzlw"));
+            AssertEq(System.Buffers.Text.Base64Url.EncodeToString(sealedText),
+                "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN");
+            AssertSeq(Notifications.WebPush.Decrypt(sealedText, device, B("BTBZMqHH6r4Tts7J_aSIgg")), text);
+            // A fresh key and salt each time, still readable; a wrong secret is not.
+            var again = Notifications.WebPush.Encrypt(text, Notifications.WebPush.PublicPoint(device), B("BTBZMqHH6r4Tts7J_aSIgg"));
+            Assert(!again.AsSpan(0, 16).SequenceEqual(sealedText.AsSpan(0, 16)), "a new salt per message");
+            AssertSeq(Notifications.WebPush.Decrypt(again, device, B("BTBZMqHH6r4Tts7J_aSIgg")), text);
+            Assert(Fails(() => Notifications.WebPush.Decrypt(again, device, new byte[16])), "a wrong auth secret fails");
+            Assert(Fails(() => Notifications.WebPush.PublicParameters(new byte[65])), "a point off the curve is refused");
+        });
+
+        Test("web push: VAPID header shape and signature", () =>
+        {
+            using var key = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+            var exp = DateTimeOffset.UtcNow.AddHours(12);
+            var header = Notifications.WebPush.VapidHeader(key, "https://push.example:8443", "https://neolink.example", exp);
+            var (aud, sub, at) = CheckVapid(header, Notifications.WebPush.PublicPoint(key.ExportParameters(false)));
+            AssertEq(aud, "https://push.example:8443");
+            AssertEq(sub, "https://neolink.example");
+            AssertEq(at, exp.ToUnixTimeSeconds());
+            AssertEq(Notifications.WebPush.Origin(new Uri("https://fcm.googleapis.com/fcm/send/abc")), "https://fcm.googleapis.com");
+            var tampered = header.Replace("vapid t=", "vapid t=x");
+            Assert(Fails(() => CheckVapid(tampered, Notifications.WebPush.PublicPoint(key.ExportParameters(false)))), "a changed token fails");
+        });
+
+        Test("web push: push addresses on private, loopback and link-local networks are refused", () =>
+        {
+            // Sample addresses for the check only: nothing here connects to them.
+            var net = new Notifications.PushNet();
+            // Never allowed: this machine, link-local, multicast (224.0.0.1), broadcast, cloud hosts' internal services.
+            foreach (var bad in new[] { "127.0.0.1", "127.8.9.1", "0.0.0.0", "::1", "::", "169.254.169.254", "fe80::1", "224.0.0.1",
+                         "255.255.255.255", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::1", "fec0::1",
+                         "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "::ffff:100.100.100.200", "169.254.170.2" })
+            {
+                Assert(net.Refusal(System.Net.IPAddress.Parse(bad), allowPrivate: false) != null, $"{bad} refused");
+                Assert(net.Refusal(System.Net.IPAddress.Parse(bad), allowPrivate: true) != null, $"{bad} refused even with private allowed");
+            }
+            // Home and office networks: only when the admin allows them.
+            foreach (var lan in new[] { "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.5", "100.64.0.1", "fd00::5", "::ffff:192.168.0.2", "64:ff9b::a00:1" })
+            {
+                Assert(net.Refusal(System.Net.IPAddress.Parse(lan), allowPrivate: false) == "a private address", $"{lan} private");
+                Assert(net.Refusal(System.Net.IPAddress.Parse(lan), allowPrivate: true) == null, $"{lan} allowed when private is");
+            }
+            // Public, so allowed: Google DNS, the first address after the private 172.16-31 range, two in Google's ranges.
+            foreach (var ok in new[] { "8.8.8.8", "172.32.0.1", "142.250.1.1", "2607:f8b0:4005::200e" })
+                Assert(net.Refusal(System.Net.IPAddress.Parse(ok), allowPrivate: false) == null, $"{ok} public");
+            foreach (var url in new[] { "http://push.example/x", "ftp://push.example/x", "https://user:pw@push.example/x", "push.example/x", "", new string('a', 1100) })
+                Assert(Notifications.PushNet.CheckUrl(url, out _) != null, $"{url} refused");
+            Assert(Notifications.PushNet.CheckUrl("https://fcm.googleapis.com/fcm/send/abc:def", out _) == null, "a real endpoint passes");
+            foreach (var host in new[] { "localhost", "127.0.0.1", "[::1]" })
+                Assert(Fails(() => net.VettedAsync(host, true, CancellationToken.None).GetAwaiter().GetResult()), $"{host}: refused by name");
+            // A name that answers with a public and a private address.
+            var mixed = new Notifications.PushNet { Resolve = (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Parse("8.8.8.8"), System.Net.IPAddress.Parse("10.0.0.1") }) };
+            Assert(Fails(() => mixed.VettedAsync("mixed.example", false, CancellationToken.None).GetAwaiter().GetResult()), "one private answer refuses the name");
+        });
+
+        Test("web push: devices, delivery, camera limits, bursts, gone devices, refusals and sign-out", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "config.json"), """{ "cameras": [ { "name": "yard", "address": "127.0.0.1:9" } ] }""");
+            using var cts = new CancellationTokenSource();
+            using var stub = new PushStub();
+            using var hang = new PushStub(hang: true);
+            Task? server = null;
+            try
+            {
+                int rebinds = 0;
+                var loop = System.Net.IPAddress.Loopback;
+                var net = new Notifications.PushNet
+                {
+                    Resolve = (host, _) => Task.FromResult(host switch
+                    {
+                        "push.test" => new[] { loop },
+                        "lan.test" => new[] { System.Net.IPAddress.Parse("192.168.1.5") },
+                        "meta.test" => new[] { System.Net.IPAddress.Parse("169.254.169.254") },
+                        // Public while it is checked, loopback by the time it is used.
+                        "hang.test" => new[] { loop },
+                        "rebind.test" => new[] { System.Net.IPAddress.Parse(Interlocked.Increment(ref rebinds) == 1 ? "203.0.113.9" : "127.0.0.2") },
+                        _ => System.Net.IPAddress.TryParse(host, out var ip) ? new[] { ip } : throw new System.Net.Sockets.SocketException(11001),
+                    }),
+                    TestPublic = ip => ip.Equals(loop),
+                    TestCertificate = (_, _, _, _) => true,
+                };
+                int port = FreeTcpPort();
+                var users = new Web.UserStore(dir);
+                var protector = new Notifications.SecretProtector(dir);
+                var settings = new Recording.RecordingSettings(dir);
+                var push = new Notifications.PushService(dir, protector, settings, net)
+                {
+                    ServerName = "selftest-host",
+                    CollapseWindow = TimeSpan.FromSeconds(2),
+                };
+                var detail = new System.Collections.Concurrent.ConcurrentDictionary<string, string?>();
+                var delivered = new System.Collections.Concurrent.ConcurrentBag<string>();
+                push.Delivered = (id, error) => { detail[id] = error; delivered.Add(id); };
+                Web.WebCameraInfo Cam(Streaming.ICameraControl c) => new(c.CameraName,
+                    new List<Web.WebStreamInfo> { new("mainStream", $"/{c.CameraName}/mainStream", new Streaming.StreamHub(c.CameraName)) },
+                    c, PermittedUsers: null);
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = new[] { Cam(new SnapStub("yard")), Cam(new SnapStub("hall")) },
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    RecordingSettings = settings,
+                    UserStore = users,
+                    Secrets = protector,
+                    Push = push,
+                    Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(30) };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+                (int Status, string Body) Send(string method, string path, string? token, string? json = null)
+                {
+                    using var req = new HttpRequestMessage(new HttpMethod(method), path);
+                    if (token != null) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    if (json != null) req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                    using var res = http.Send(req);
+                    return ((int)res.StatusCode, res.Content.ReadAsStringAsync().Result);
+                }
+                void Expect(int status, string method, string path, string? token, string? json = null)
+                {
+                    var (got, body) = Send(method, path, token, json);
+                    Assert(got == status, $"{method} {path}: expected {status}, got {got} {body}");
+                }
+                System.Text.Json.JsonElement Json(string path, string token) =>
+                    System.Text.Json.JsonDocument.Parse(Send("GET", path, token).Body).RootElement;
+
+                // Without accounts there is nobody to own a device.
+                Assert(!Json("/api/push", "x").GetProperty("enabled").GetBoolean(), "off without accounts");
+                Expect(404, "POST", "/api/push/devices", null, "{}");
+
+                const string pw = "selftest-password";
+                users.Add("admin", pw, admin: true);
+                users.Add("normal", pw, admin: false);
+                users.Add("watcher", pw, admin: false, viewer: true);
+                users.Add("many", pw, admin: false);
+                push.Users = users;
+                string SignIn(string name) => PostJson(http, "/api/auth/login",
+                    $$"""{"username":"{{name}}","password":"{{pw}}"}""").GetProperty("token").GetString()!;
+                string admin = SignIn("admin"), normal = SignIn("normal"), viewer = SignIn("watcher");
+                Expect(200, "PUT", "/api/users/normal/cameras", admin, """{"cameras":["yard"]}""");
+                var info = Json("/api/push", viewer);
+                Assert(info.GetProperty("enabled").GetBoolean(), "on by default once accounts exist");
+                var vapid = info.GetProperty("vapidPublicKey").GetString()!;
+                AssertEq(Notifications.WebPush.FromBase64Url(vapid)!.Length, 65);
+
+                // Each device has its own key pair and secret, as a phone's push app makes them.
+                var keys = new Dictionary<string, (System.Security.Cryptography.ECParameters Key, byte[] Auth)>();
+                string Body(string path, string? extra = null)
+                {
+                    using var k = System.Security.Cryptography.ECDiffieHellman.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+                    var auth = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+                    keys[path] = (k.ExportParameters(true), auth);
+                    return $$"""{"endpoint":"https://push.test:{{stub.Port}}{{path}}","p256dh":"{{System.Buffers.Text.Base64Url.EncodeToString(Notifications.WebPush.PublicPoint(k.ExportParameters(false)))}}","auth":"{{System.Buffers.Text.Base64Url.EncodeToString(auth)}}","name":"Phone"{{extra}}}""";
+                }
+                string Register(string token, string path, string? extra = null)
+                {
+                    var (status, body) = Send("POST", "/api/push/devices", token, Body(path, extra));
+                    Assert(status == 200, $"register {path}: {status} {body}");
+                    return System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("id").GetString()!;
+                }
+                var watcherId = Register(viewer, "/d/watcher"); // a viewer may have alerts
+                var normalId = Register(normal, "/d/normal");
+                var adminId = Register(admin, "/d/admin", ""","kinds":["vehicle"]""");
+                AssertEq(Register(viewer, "/d/watcher"), watcherId); // the same endpoint again updates it
+                var mine = Json("/api/push/devices", viewer);
+                Assert(mine.GetArrayLength() == 1 && mine[0].GetProperty("id").GetString() == watcherId
+                       && mine[0].GetProperty("current").GetBoolean() && mine[0].GetProperty("host").GetString() == "push.test",
+                    $"an account lists its own devices only: {mine}");
+                Assert(!mine.ToString().Contains("auth", StringComparison.Ordinal) && !mine.ToString().Contains("/d/", StringComparison.Ordinal),
+                    "and never their keys or address");
+                Expect(404, "DELETE", $"/api/push/devices/{normalId}", viewer);
+                Expect(404, "POST", $"/api/push/devices/{normalId}/test", viewer);
+                Expect(403, "GET", "/api/admin/push", normal);
+                Expect(403, "PUT", "/api/admin/push", viewer, """{"enabled":false}""");
+
+                // What a registration must carry.
+                foreach (var (why, json, token) in new[]
+                {
+                    ("bad key", """{"endpoint":"https://push.test/x","p256dh":"AAAA","auth":"AAAAAAAAAAAAAAAAAAAAAA"}""", viewer),
+                    ("bad auth", Body("/x").Replace("\"auth\":\"", "\"auth\":\"AA"), viewer),
+                    ("unknown kind", Body("/x", ""","kinds":["bogus"]"""), viewer),
+                    ("unknown camera", Body("/x", ""","cameras":["nope"]"""), viewer),
+                    ("hidden camera", Body("/x", ""","cameras":["hall"]"""), normal),
+                    ("not json", "nonsense", viewer),
+                    ("http", Body("/x").Replace("https://push.test", "http://push.test"), viewer),
+                    ("loopback", Body("/x").Replace("push.test", "127.0.0.2"), viewer),
+                    ("loopback v6", Body("/x").Replace("push.test", "[::1]"), viewer),
+                    ("link-local", Body("/x").Replace("push.test", "169.254.169.254"), viewer),
+                    ("private by name", Body("/x").Replace("push.test", "lan.test"), viewer),
+                    ("no such name", Body("/x").Replace("push.test", "nowhere.test"), viewer),
+                })
+                {
+                    var (status, body) = Send("POST", "/api/push/devices", token, json);
+                    Assert(status == 400, $"{why}: expected 400, got {status} {body}");
+                }
+                // The admin may allow a push server on the LAN, never loopback or link-local.
+                Expect(200, "PUT", "/api/admin/push", admin, """{"allowPrivate":true}""");
+                var lanId = Register(viewer, "/lan");
+                Assert(push.Remove(lanId, null), "the LAN device existed");
+                Expect(400, "POST", "/api/push/devices", viewer, Body("/x").Replace("push.test", "meta.test"));
+                Expect(200, "PUT", "/api/admin/push", admin, """{"allowPrivate":false}""");
+
+                // Limits per account, then the rate limit.
+                string many = SignIn("many");
+                for (int i = 0; i < Notifications.PushService.MaxPerAccount; i++) Register(many, $"/many/{i}");
+                Expect(409, "POST", "/api/push/devices", many, Body("/many/x"));
+                int limited = 0;
+                for (int i = 0; i < 20 && limited == 0; i++)
+                    if (Send("POST", "/api/push/devices", many, Body("/many/0")).Status == 429) limited = i + 1;
+                Assert(limited > 0, "repeated registrations are rate limited");
+                Expect(200, "DELETE", $"/api/admin/push/devices/{push.DevicesOf("many")[0].Id}", admin); // the admin may remove any
+                AssertEq(Json("/api/admin/push", admin).GetProperty("count").GetInt32(), 3 + Notifications.PushService.MaxPerAccount - 1);
+                foreach (var d in push.DevicesOf("many")) push.Remove(d.Id, null);
+
+                // Delivery: standard Web Push the device can read.
+                List<PushStub.Request> Wait(string path, int count, int seconds = 10)
+                {
+                    var until = DateTime.UtcNow.AddSeconds(seconds);
+                    while (stub.For(path).Count < count && DateTime.UtcNow < until) Thread.Sleep(50);
+                    return stub.For(path);
+                }
+                System.Text.Json.JsonElement Read(PushStub.Request r, string path) => System.Text.Json.JsonDocument.Parse(
+                    Notifications.WebPush.Decrypt(r.Body, keys[path].Key, keys[path].Auth)).RootElement;
+                Recording.EventRecord Ev(string id, string camera, params string[] labels) => new()
+                {
+                    Id = id, Camera = camera, StartUtc = new DateTime(2026, 1, 5, 10, 11, 12, DateTimeKind.Utc), Labels = labels.ToList(),
+                };
+                push.OnEventStarted(Ev("yard~e1", "yard", "person"));
+                var first = Wait("/d/watcher", 1);
+                AssertEq(first.Count, 1);
+                var r1 = first[0];
+                var p1 = Read(r1, "/d/watcher");
+                AssertEq(p1.GetProperty("type").GetString(), "event");
+                AssertEq(p1.GetProperty("id").GetString(), "yard~e1");
+                AssertEq(p1.GetProperty("camera").GetString(), "yard");
+                AssertEq(p1.GetProperty("kind").GetString(), "person");
+                AssertEq(p1.GetProperty("start").GetString(), "2026-01-05T10:11:12Z");
+                AssertEq(p1.GetProperty("server").GetString(), "selftest-host");
+                AssertEq(p1.GetProperty("count").GetInt32(), 1);
+                var plain = p1.GetRawText();
+                Assert(!plain.Contains("http", StringComparison.OrdinalIgnoreCase) && !plain.Contains("token", StringComparison.OrdinalIgnoreCase)
+                       && !plain.Contains(viewer, StringComparison.Ordinal), $"no address or token in the message: {plain}");
+                AssertEq(r1.Method, "POST");
+                AssertEq(r1.Headers["ttl"], "3600");
+                AssertEq(r1.Headers["urgency"], "high");
+                AssertEq(r1.Headers["content-encoding"], "aes128gcm");
+                Assert(r1.Headers["topic"].Length is > 0 and <= 32, "a topic per camera");
+                var (aud, sub, exp) = CheckVapid(r1.Headers["authorization"], Notifications.WebPush.FromBase64Url(vapid)!);
+                AssertEq(aud, $"https://push.test:{stub.Port}");
+                AssertEq(sub, "https://github.com/borexola/neolink.net"); // never the server's own address
+                Assert(r1.Headers["topic"] != Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData("yard"u8.ToArray()))[..22]
+                       .Replace('+', '-').Replace('/', '_'), "the topic is keyed, not the camera's plain hash");
+                Assert(exp > DateTimeOffset.UtcNow.ToUnixTimeSeconds() && exp <= DateTimeOffset.UtcNow.AddHours(24).ToUnixTimeSeconds(), "exp within 24 h");
+                if (Environment.GetEnvironmentVariable("NEOLINK_PUSH_INTEROP") is { Length: > 0 } dump)
+                    File.WriteAllText(dump, System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        d = System.Buffers.Text.Base64Url.EncodeToString(keys["/d/watcher"].Key.D!),
+                        auth = System.Buffers.Text.Base64Url.EncodeToString(keys["/d/watcher"].Auth),
+                        body = System.Buffers.Text.Base64Url.EncodeToString(r1.Body),
+                        authorization = r1.Headers["authorization"],
+                        aud,
+                    }));
+                AssertEq(Wait("/d/normal", 1).Count, 1);
+                Thread.Sleep(300);
+                AssertEq(stub.For("/d/admin").Count, 0); // its kinds are vehicles only
+
+                // A burst on one camera: what falls in the window follows as one alert, with a count.
+                push.OnEventStarted(Ev("yard~e2", "yard", "person"));
+                push.OnEventStarted(Ev("yard~e3", "yard", "person", "vehicle"));
+                AssertEq(Wait("/d/admin", 1).Count, 1); // the admin's first, at once
+                var burst = Wait("/d/watcher", 2, 6);
+                AssertEq(burst.Count, 2);
+                var p3 = Read(burst[1], "/d/watcher");
+                AssertEq(p3.GetProperty("id").GetString(), "yard~e3");
+                AssertEq(p3.GetProperty("count").GetInt32(), 2);
+                Assert(burst[1].At - first[0].At >= TimeSpan.FromSeconds(1.5), "the follow-up waits for the window");
+                AssertEq(Wait("/d/normal", 2, 6).Count, 2);
+                AssertEq(Read(stub.For("/d/admin")[0], "/d/admin").GetProperty("id").GetString(), "yard~e3");
+
+                // Camera limits, checked when sending: a camera outside the account's never alerts.
+                push.OnEventStarted(Ev("hall~e4", "hall", "person"));
+                AssertEq(Wait("/d/watcher", 3).Count, 3);
+                Thread.Sleep(300);
+                AssertEq(stub.For("/d/normal").Count, 2);
+                // A label that arrives later can still match a device's kinds, once.
+                Thread.Sleep(2100);
+                var e5 = Ev("yard~e5", "yard", "motion");
+                push.OnEventStarted(e5);
+                AssertEq(Wait("/d/watcher", 4).Count, 4);
+                Thread.Sleep(300);
+                AssertEq(stub.For("/d/admin").Count, 1);
+                e5.Labels.Add("vehicle");
+                push.OnEventLabelsAdded(e5);
+                AssertEq(Wait("/d/admin", 2).Count, 2);
+                Thread.Sleep(300);
+                AssertEq(stub.For("/d/watcher").Count, 4);
+                push.OnEventClosed(e5);
+                // A viewer that loses a camera stops getting its alerts at once.
+                Thread.Sleep(2100);
+                Expect(200, "PUT", "/api/users/watcher/cameras", admin, """{"cameras":["hall"]}""");
+                push.OnEventStarted(Ev("yard~e6", "yard", "person"));
+                AssertEq(Wait("/d/normal", 4).Count, 4);
+                Thread.Sleep(300);
+                AssertEq(stub.For("/d/watcher").Count, 4);
+                // Switched off server-wide: nothing goes out, nothing new registers.
+                Expect(200, "PUT", "/api/admin/push", admin, """{"enabled":false}""");
+                Thread.Sleep(2100);
+                push.OnEventStarted(Ev("yard~e7", "yard", "person"));
+                Expect(403, "POST", "/api/push/devices", viewer, Body("/off"));
+                Thread.Sleep(500);
+                AssertEq(stub.For("/d/normal").Count, 4);
+                Expect(200, "PUT", "/api/admin/push", admin, """{"enabled":true}""");
+
+                // The test button, then a push service that says the device is gone.
+                Expect(200, "POST", $"/api/push/devices/{normalId}/test", normal);
+                AssertEq(Read(Wait("/d/normal", 5)[4], "/d/normal").GetProperty("type").GetString(), "test");
+                var goneId = Register(normal, "/gone");
+                Expect(502, "POST", $"/api/push/devices/{goneId}/test", normal);
+                Assert(!Json("/api/push/devices", normal).ToString().Contains(goneId, StringComparison.Ordinal), "a 410 removes the device");
+                // A redirect is not followed, and a name that turns into loopback is not connected to.
+                var movedId = Register(normal, "/moved");
+                var (ms, mb) = Send("POST", $"/api/push/devices/{movedId}/test", normal);
+                Assert(ms == 502 && mb.Contains(Notifications.PushService.NotTaken, StringComparison.Ordinal), $"a redirect fails: {ms} {mb}");
+                Assert(detail[movedId]!.Contains("redirect", StringComparison.Ordinal), "the reason is the server's to know");
+                Thread.Sleep(300);
+                AssertEq(stub.For("/target").Count, 0);
+                var (rs, rb) = Send("POST", "/api/push/devices", normal, Body("/rebind").Replace("push.test", "rebind.test"));
+                Assert(rs == 200, $"a public name registers: {rs} {rb}");
+                var rebindId = System.Text.Json.JsonDocument.Parse(rb).RootElement.GetProperty("id").GetString();
+                var (bs, bb) = Send("POST", $"/api/push/devices/{rebindId}/test", normal);
+                Assert(bs == 502 && !bb.Contains("loopback", StringComparison.Ordinal), $"refused, and the client is not told why: {bs} {bb}");
+                Assert(detail[rebindId!]!.Contains("loopback", StringComparison.Ordinal), "refused at connect time");
+                AssertEq(stub.For("/rebind").Count, 0);
+
+                // A push host that never answers holds up nobody else, and its devices are paused.
+                users.Add("slow", pw, admin: false);
+                var slow = SignIn("slow");
+                push.SendTimeout = TimeSpan.FromSeconds(1.5);
+                var slowIds = Enumerable.Range(0, Notifications.PushService.MaxPerAccount)
+                    .Select(i => { var (st, bo) = Send("POST", "/api/push/devices", slow, Body($"/h/{i}").Replace($"push.test:{stub.Port}", $"hang.test:{hang.Port}"));
+                                   Assert(st == 200, $"hung device {i}: {st} {bo}");
+                                   return System.Text.Json.JsonDocument.Parse(bo).RootElement.GetProperty("id").GetString()!; }).ToList();
+                var sent = System.Diagnostics.Stopwatch.StartNew();
+                push.OnEventStarted(Ev("hall~e8", "hall", "person"));
+                AssertEq(Wait("/d/watcher", 5, 4).Count, 5);
+                Assert(sent.Elapsed < TimeSpan.FromSeconds(3), $"the healthy device's alert took {sent.Elapsed}");
+                var until = DateTime.UtcNow.AddSeconds(20);
+                while (slowIds.Any(id => !delivered.Contains(id)) && DateTime.UtcNow < until) Thread.Sleep(100);
+                Assert(slowIds.All(delivered.Contains) && detail[slowIds[0]]!.Contains("in time", StringComparison.Ordinal), "each hung request timed out");
+                for (int i = 0; i < 2; i++) AssertEq(push.TestAsync("slow", slowIds[0], CancellationToken.None).GetAwaiter().GetResult().Status, 502);
+                Assert(push.Paused(slowIds[0]) && !push.Paused(slowIds[1]), "three timeouts in a row pause that device only");
+                var quick = System.Diagnostics.Stopwatch.StartNew();
+                AssertEq(push.TestAsync("slow", slowIds[0], CancellationToken.None).GetAwaiter().GetResult().Status, 502);
+                Assert(quick.Elapsed < TimeSpan.FromSeconds(0.5), "a paused device is not tried");
+                Assert(hang.For("/h/0").Count == 3, $"no request while paused: {hang.For("/h/0").Count}");
+                Expect(200, "DELETE", "/api/users/slow", admin);
+
+                // Sessions: a device ends with the session that registered it.
+                var leaving = SignIn("normal");
+                var leavingId = Register(leaving, "/d/leaving");
+                Expect(200, "POST", "/api/auth/logout", leaving);
+                var left = Json("/api/push/devices", normal).ToString();
+                Assert(!left.Contains(leavingId, StringComparison.Ordinal) && left.Contains(normalId, StringComparison.Ordinal),
+                    "sign-out removes that session's device only");
+                Assert(!System.IO.File.ReadAllText(Path.Combine(dir, "push.json")).Contains("/d/leaving", StringComparison.Ordinal), "and from the file");
+                Expect(200, "PUT", "/api/users/normal", admin, $$"""{"password":"{{pw}}-new"}""");
+                AssertEq(push.DevicesOf("normal").Count, 0); // a password change ends them all
+                Expect(200, "DELETE", "/api/users/watcher", admin);
+                AssertEq(push.DevicesOf("watcher").Count, 0);
+                Assert(push.DevicesOf(null).Single().Id == adminId, "the admin's own device stays");
+                var file = System.IO.File.ReadAllText(Path.Combine(dir, "push.json"));
+                Assert(file.Contains("protectedVapidKey", StringComparison.Ordinal) && !file.Contains("\"vapidKey\": \"", StringComparison.Ordinal),
+                    "the key is stored encrypted");
+                Assert(!file.Contains("/d/admin", StringComparison.Ordinal) && !file.Contains(System.Buffers.Text.Base64Url.EncodeToString(keys["/d/admin"].Auth), StringComparison.Ordinal)
+                       && file.Contains("\"host\": \"push.test\"", StringComparison.Ordinal), "and so are the push address and secret; the host is not");
+                // The key survives a restart; the devices too.
+                var reloaded = new Notifications.PushService(dir, protector, settings, net);
+                AssertEq(reloaded.PublicKey, vapid);
+                AssertEq(reloaded.Count, 1);
+                // Another secret key reads nothing, and leaves the file as it was.
+                var otherDir = Path.Combine(dir, "other");
+                Directory.CreateDirectory(otherDir);
+                var stranger = new Notifications.PushService(dir, new Notifications.SecretProtector(otherDir), settings, net);
+                AssertEq(stranger.Count, 0);
+                AssertEq(System.IO.File.ReadAllText(Path.Combine(dir, "push.json")), file);
+            }
+            finally
+            {
+                cts.Cancel();
+                try { server?.Wait(TimeSpan.FromSeconds(10)); } catch { }
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
+        Test("web push: a stalled host never delays a healthy one, and no camera's alert is lost", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var good = new PushStub();
+            using var hang = new PushStub(hang: true);
+            var loop = System.Net.IPAddress.Loopback;
+            var net = new Notifications.PushNet
+            {
+                Resolve = (host, _) => Task.FromResult(new[] { loop }),
+                TestPublic = ip => ip.Equals(loop),
+                TestCertificate = (_, _, _, _) => true,
+            };
+            var users = new Web.UserStore(dir);
+            var protector = new Notifications.SecretProtector(dir);
+            var push = new Notifications.PushService(dir, protector, null, net) { CollapseWindow = TimeSpan.FromSeconds(30) };
+            push.Users = users;
+            var bad = users.Add("bad", "badpass12345!", admin: true);
+            var ok = users.Add("ok", "okpass123456!", admin: false);
+            var sBad = users.SessionOf(users.IssueToken(bad))!;
+            var sOk = users.SessionOf(users.IssueToken(ok))!;
+            string B(byte[] x) => System.Buffers.Text.Base64Url.EncodeToString(x);
+            var keys = new Dictionary<string, (System.Security.Cryptography.ECParameters Key, byte[] Auth)>();
+            string Reg(Web.UserStore.SessionRef s, string url, string tag)
+            {
+                using var k = System.Security.Cryptography.ECDiffieHellman.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+                var auth = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+                keys[tag] = (k.ExportParameters(true), auth);
+                var (d, st, err) = push.RegisterAsync(s, new Notifications.PushRegistration(url, B(Notifications.WebPush.PublicPoint(k.ExportParameters(false))), B(auth), tag, null, null), default).GetAwaiter().GetResult();
+                Assert(d != null, $"register {tag}: {st} {err}");
+                return d!.Id;
+            }
+            // Ten stalled devices on ten different hosts (host:port authorities via distinct names), and one healthy device.
+            for (int i = 0; i < 10; i++) Reg(sBad, $"https://h{i}.stall.test:{hang.Port}/s{i}", $"s{i}");
+            Reg(sOk, $"https://good.test:{good.Port}/ok", "ok");
+            Recording.EventRecord Ev(string id, string camera) => new()
+            {
+                Id = id, Camera = camera, StartUtc = DateTime.UtcNow, Labels = new List<string> { "person" },
+            };
+            var t0 = DateTime.UtcNow;
+            // Five cameras fire at once: the healthy device must get five alerts, quickly.
+            foreach (var cam in new[] { "c1", "c2", "c3", "c4", "c5" }) push.OnEventStarted(Ev(cam + "~e1", cam));
+            var until = DateTime.UtcNow.AddSeconds(12);
+            while (good.For("/ok").Count < 5 && DateTime.UtcNow < until) Thread.Sleep(50);
+            var got = good.For("/ok");
+            var cams = got.Select(r => System.Text.Json.JsonDocument.Parse(Notifications.WebPush.Decrypt(r.Body, keys["ok"].Key, keys["ok"].Auth))
+                .RootElement.GetProperty("camera").GetString()).ToList();
+            // Stalled devices: pause after 3 timeouts (8 s each), never more than one in flight each.
+            // File: endpoints and auth sealed.
+            var text = File.ReadAllText(Path.Combine(dir, "push.json"));
+            Assert(!text.Contains("stall.test/") && !text.Contains("good.test:") && !text.Contains(B(keys["ok"].Auth)), "endpoint/auth plain in push.json");
+            // Reload with the same key: devices back. With another key: none, file untouched.
+            var again = new Notifications.PushService(dir, protector, null, net);
+            AssertEq(again.Count, 11);
+            var before = File.ReadAllText(Path.Combine(dir, "push.json"));
+            var dir2 = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir2);
+            File.Copy(Path.Combine(dir, "push.json"), Path.Combine(dir2, "push.json"));
+            var other = new Notifications.PushService(dir2, new Notifications.SecretProtector(dir2), null, net);
+            AssertEq(other.Count, 0);
+            AssertEq(File.ReadAllText(Path.Combine(dir2, "push.json")), before);
+            foreach (var d in new[] { dir, dir2 }) try { Directory.Delete(d, recursive: true); } catch { }
+            Assert(cams.Distinct().Count() == 5, $"healthy device lost alerts: got [{string.Join(",", cams)}]");
         });
 
         Test("SIGTERM: the whole server stops cleanly, with and without the web UI", () =>
@@ -18289,6 +18782,127 @@ public static class SelfTest
         }
 
         public void Dispose() => _listener.Stop();
+    }
+
+    private static bool Fails(Action a)
+    {
+        try { a(); return false; }
+        catch { return true; }
+    }
+
+    /// <summary>Checks an RFC 8292 header against the server's key; returns its audience, subject and expiry.</summary>
+    private static (string Aud, string Sub, long Exp) CheckVapid(string header, byte[] publicKey)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(header,
+            @"^vapid t=([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+), k=([A-Za-z0-9_-]+)$");
+        if (!m.Success) throw new Exception($"not a VAPID header: {header}");
+        AssertEq(m.Groups[4].Value, System.Buffers.Text.Base64Url.EncodeToString(publicKey));
+        var head = System.Text.Json.JsonDocument.Parse(System.Buffers.Text.Base64Url.DecodeFromChars(m.Groups[1].Value)).RootElement;
+        AssertEq(head.GetProperty("typ").GetString(), "JWT");
+        AssertEq(head.GetProperty("alg").GetString(), "ES256");
+        var claims = System.Text.Json.JsonDocument.Parse(System.Buffers.Text.Base64Url.DecodeFromChars(m.Groups[2].Value)).RootElement;
+        var signature = System.Buffers.Text.Base64Url.DecodeFromChars(m.Groups[3].Value);
+        AssertEq(signature.Length, 64);
+        using var key = System.Security.Cryptography.ECDsa.Create(Notifications.WebPush.PublicParameters(publicKey));
+        if (!key.VerifyData(Encoding.ASCII.GetBytes($"{m.Groups[1].Value}.{m.Groups[2].Value}"), signature,
+                System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+            throw new Exception("the VAPID signature does not verify");
+        return (claims.GetProperty("aud").GetString()!, claims.GetProperty("sub").GetString()!, claims.GetProperty("exp").GetInt64());
+    }
+
+    /// <summary>A push service on loopback TLS: keeps every request, answers 201, or 410 at /gone and a redirect at /moved.</summary>
+    private sealed class PushStub : IDisposable
+    {
+        public sealed record Request(string Method, string Path, Dictionary<string, string> Headers, byte[] Body, DateTime At);
+
+        private readonly System.Net.Sockets.TcpListener _listener = new(System.Net.IPAddress.Loopback, 0);
+        private readonly List<Request> _got = new();
+        private readonly System.Security.Cryptography.X509Certificates.X509Certificate2 _cert;
+
+        public int Port => ((System.Net.IPEndPoint)_listener.LocalEndpoint).Port;
+
+        private readonly bool _hang;
+        private readonly CancellationTokenSource _stop = new();
+
+        /// <summary>With <paramref name="hang"/>, it reads each request and never answers.</summary>
+        public PushStub(bool hang = false)
+        {
+            _hang = hang;
+            using var rsa = System.Security.Cryptography.RSA.Create(2048);
+            var csr = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=push.test", rsa,
+                System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+            using var made = csr.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+            _cert = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12(
+                made.Export(System.Security.Cryptography.X509Certificates.X509ContentType.Pfx), null);
+            _listener.Start();
+            _ = Task.Run(AcceptAsync);
+        }
+
+        public List<Request> For(string path)
+        {
+            lock (_got) return _got.Where(r => r.Path == path).ToList();
+        }
+
+        private async Task AcceptAsync()
+        {
+            while (true)
+            {
+                System.Net.Sockets.TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(); }
+                catch { return; }
+                _ = Task.Run(() => ServeAsync(client));
+            }
+        }
+
+        private async Task ServeAsync(System.Net.Sockets.TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    using var tls = new System.Net.Security.SslStream(client.GetStream());
+                    await tls.AuthenticateAsServerAsync(_cert);
+                    var got = new MemoryStream();
+                    var buf = new byte[8192];
+                    int end = -1, need = -1;
+                    while (need < 0 || got.Length < need)
+                    {
+                        int n = await tls.ReadAsync(buf);
+                        if (n == 0) return;
+                        got.Write(buf, 0, n);
+                        if (need >= 0) continue;
+                        var text = Encoding.ASCII.GetString(got.GetBuffer(), 0, (int)got.Length);
+                        end = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                        if (end < 0) continue;
+                        var len = System.Text.RegularExpressions.Regex.Match(text[..end], @"(?im)^content-length:\s*(\d+)");
+                        need = end + 4 + (len.Success ? int.Parse(len.Groups[1].Value) : 0);
+                    }
+                    var all = got.ToArray();
+                    var lines = Encoding.ASCII.GetString(all, 0, end).Split("\r\n");
+                    var first = lines[0].Split(' ');
+                    var headers = lines.Skip(1).Select(l => l.Split(':', 2))
+                        .ToDictionary(p => p[0].Trim().ToLowerInvariant(), p => p.Length > 1 ? p[1].Trim() : "");
+                    var path = first[1].Split('?')[0];
+                    lock (_got) _got.Add(new Request(first[0], path, headers, all[(end + 4)..need], DateTime.UtcNow));
+                    if (_hang) await Task.Delay(Timeout.Infinite, _stop.Token);
+                    var (status, extra) = path switch
+                    {
+                        "/gone" => ("410 Gone", ""),
+                        "/moved" => ("301 Moved Permanently", $"Location: https://push.test:{Port}/target\r\n"),
+                        _ => ("201 Created", ""),
+                    };
+                    await tls.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"));
+                }
+                catch { /* a refused or cut connection */ }
+            }
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _listener.Stop();
+            _cert.Dispose();
+        }
     }
 
     private static int FreeTcpPort()

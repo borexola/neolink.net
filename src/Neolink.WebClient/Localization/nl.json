@@ -1712,5 +1712,11 @@
  "this account may not talk to this camera": "dit account mag niet via deze camera spreken",
  "If this recording is encrypted, someone with full access has to unlock it first.": "Als deze opname versleuteld is, moet iemand met volledige toegang die eerst ontgrendelen.",
  "Jump to a saved moment": "Naar een opgeslagen moment springen",
- "No moments saved yet.": "Nog geen momenten opgeslagen."
+ "No moments saved yet.": "Nog geen momenten opgeslagen.",
+ "PHONE ALERTS": "MELDINGEN OP TELEFOON",
+ "Phones and browsers that turn alerts on get one for each new event their account may see. Only what happened is sent, never a picture.": "Telefoons en browsers die meldingen aanzetten krijgen er een voor elke nieuwe gebeurtenis die hun account mag zien. Alleen wat er gebeurde wordt verstuurd, nooit een afbeelding.",
+ "Send phone alerts": "Meldingen naar telefoons sturen",
+ "Registered devices": "Geregistreerde apparaten",
+ "Allow push servers on the local network": "Pushservers op het lokale netwerk toestaan",
+ "Only for a push server you run yourself, such as ntfy on your own network.": "Alleen voor een pushserver die je zelf draait, zoals ntfy op je eigen netwerk."
 }

@@ -515,6 +515,15 @@ public sealed class ApiSecuritySettings
     public int BlockedAddresses { get; set; }
 }
 
+/// <summary>GET/PUT /api/admin/push: phone alerts (Web Push), server-wide.</summary>
+public sealed class ApiPushAdmin
+{
+    public bool Enabled { get; set; }
+    public bool AllowPrivate { get; set; }
+    public int Count { get; set; }
+    public int Accounts { get; set; }
+}
+
 public sealed class ApiLockedAccount
 {
     public string Name { get; set; } = "";

@@ -1,0 +1,689 @@
+﻿// Copyright (c) 2026 Oluwabori Olaleye
+// Licensed under the GNU Affero General Public License v3.0; see the LICENSE file
+// in the repository root.
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Neolink.Recording;
+using Neolink.Web;
+
+namespace Neolink.Notifications;
+
+/// <summary>One phone or browser that receives alerts, owned by the account and session that registered it.</summary>
+public sealed class PushDevice
+{
+    public required string Id { get; init; }
+    public required string User { get; init; }
+    public string Name { get; set; } = "";
+    public required string Endpoint { get; set; }
+    public required string P256dh { get; set; }
+    public required string Auth { get; set; }
+    /// <summary>Only these cameras alert; null = every camera the account sees.</summary>
+    public List<string>? Cameras { get; set; }
+    /// <summary>Only events with one of these labels alert; null = all.</summary>
+    public List<string>? Kinds { get; set; }
+    /// <summary>The device goes when this session ends (sign-out, password change, account removed, expiry).</summary>
+    public required UserStore.SessionRef Session { get; set; }
+    public DateTime CreatedUtc { get; init; }
+    public DateTime? LastSentUtc { get; set; }
+
+    public string Host => Uri.TryCreate(Endpoint, UriKind.Absolute, out var u) ? u.Host : "";
+}
+
+public sealed record PushRegistration(string? Endpoint, string? P256dh, string? Auth, string? Name,
+    List<string>? Cameras, List<string>? Kinds);
+
+/// <summary>
+/// Phone alerts by standard Web Push (RFC 8030/8291/8292): any UnifiedPush distributor, an FCM
+/// gateway or a browser. push.json in the state dir holds the VAPID key and the devices, their
+/// push addresses and secrets encrypted with the state dir's secret key.
+/// </summary>
+public sealed class PushService
+{
+    public const int MaxPerAccount = 10;
+    public const int MaxDevices = 1000;
+    /// <summary>One alert per device and camera in this window; what falls in it follows as one, with a count.</summary>
+    internal TimeSpan CollapseWindow { get; set; } = TimeSpan.FromSeconds(60);
+    /// <summary>Longest one push request may take.</summary>
+    internal TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(8);
+    private const int TtlSeconds = 3600;
+    private const int RateActions = 20;
+    private static readonly TimeSpan RateWindow = TimeSpan.FromMinutes(10);
+    private const int PauseAfterTimeouts = 3;
+    private static readonly TimeSpan Pause = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan GiveUpAfter = TimeSpan.FromDays(1);
+    private const int PerHost = 2;
+    /// <summary>Web Push asks for a contact. This is only text for the push service, used instead of
+    /// this server's own web address: nothing is ever sent to this page.</summary>
+    private const string Contact = "https://github.com/borexola/neolink.net";
+    /// <summary>What a client is told when a test does not go through; the reason is logged only.</summary>
+    public const string NotTaken = "the push service did not take the message";
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+    };
+
+    private sealed class FileModel
+    {
+        public bool Enabled { get; set; } = true;
+        public bool AllowPrivate { get; set; }
+        public string? ProtectedVapidKey { get; set; }
+        /// <summary>Plain (base64 PKCS#8) only when the state dir has no usable secret key; so too below.</summary>
+        public string? VapidKey { get; set; }
+        public List<FileDevice> Devices { get; set; } = new();
+    }
+
+    private sealed class FileDevice
+    {
+        public string Id { get; set; } = "";
+        public string User { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string Host { get; set; } = "";
+        public string? ProtectedEndpoint { get; set; }
+        public string? ProtectedAuth { get; set; }
+        public string? Endpoint { get; set; }
+        public string? Auth { get; set; }
+        public string P256dh { get; set; } = "";
+        public List<string>? Cameras { get; set; }
+        public List<string>? Kinds { get; set; }
+        public UserStore.SessionRef? Session { get; set; }
+        public DateTime CreatedUtc { get; set; }
+        public DateTime? LastSentUtc { get; set; }
+    }
+
+    private sealed class Burst
+    {
+        public DateTime Last = DateTime.MinValue;
+        public int Pending;
+        public byte[]? Latest;
+        public bool Scheduled;
+    }
+
+    /// <summary>A device's delivery: one request at a time, the newest waiting one merged in, paused when it stops answering.</summary>
+    private sealed class Flight
+    {
+        public bool Busy;
+        /// <summary>Waiting alerts in arrival order, one per topic (camera): the newest for a camera replaces its older one.</summary>
+        public readonly List<(byte[] Payload, string Topic)> Waiting = new();
+        public int Unanswered;
+        public DateTime? FailingSince;
+        public DateTime PausedUntil;
+    }
+
+    private readonly string _file;
+    private readonly SecretProtector? _protector;
+    private readonly RecordingSettings? _recording;
+    private readonly PushNet _net;
+    private readonly HttpClient _http;
+    private readonly byte[] _topicKey;
+    private readonly object _gate = new();
+    private readonly bool _loadFailed;
+    private bool _enabled = true, _allowPrivate;
+    private List<PushDevice> _devices = new();
+    private readonly ECDsa _vapid = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    private readonly Dictionary<string, (string Header, DateTimeOffset Renew)> _jwts = new();
+    private readonly Dictionary<string, Burst> _bursts = new();
+    private readonly Dictionary<string, Flight> _flights = new();
+    private readonly Dictionary<string, SemaphoreSlim> _hosts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, HashSet<string>> _seen = new();
+    private readonly Dictionary<string, Queue<DateTime>> _actions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _sending = new(32);
+
+    /// <summary>Set once the accounts exist; nothing is sent before.</summary>
+    public UserStore? Users { get; set; }
+    public string ServerName { get; set; } = "Neolink.NET server";
+    /// <summary>The self-test waits on deliveries through this.</summary>
+    internal Action<string, string?>? Delivered { get; set; }
+
+    public PushService(string stateDir, SecretProtector? protector, RecordingSettings? recording, PushNet? net = null)
+    {
+        _file = Path.Combine(stateDir, "push.json");
+        _protector = protector;
+        _recording = recording;
+        _net = net ?? new PushNet();
+        _http = _net.CreateClient(() => AllowPrivate);
+        _topicKey = protector?.DeriveSubKey("neolink-push-topic-v1") ?? RandomNumberGenerator.GetBytes(32);
+        bool save = false;
+        try
+        {
+            var model = File.Exists(_file)
+                ? JsonSerializer.Deserialize<FileModel>(File.ReadAllText(_file), JsonOpts) ?? new FileModel()
+                : null;
+            save = model == null;
+            model ??= new FileModel();
+            _enabled = model.Enabled;
+            _allowPrivate = model.AllowPrivate;
+            byte[]? key = null;
+            bool lost = false;
+            if (model.ProtectedVapidKey is { Length: > 0 } sealedKey)
+            {
+                if (_protector?.Unprotect(sealedKey) is { } plain) key = Convert.FromBase64String(plain);
+                else
+                {
+                    // Left as it is until something new is saved, as notifications.json is.
+                    lost = true;
+                    Log.Warn("push.json: the phone alert key cannot be decrypted with this secret key " +
+                             $"({SecretProtector.KeyEnvVar} or secret.key changed): phones have to turn alerts on again");
+                }
+            }
+            else if (model.VapidKey is { Length: > 0 } plainKey) key = Convert.FromBase64String(plainKey);
+            else save = true;
+            if (key != null) _vapid.ImportPkcs8PrivateKey(key, out _);
+            // Subscriptions are made for one key: with a new key the old devices are useless.
+            if (!lost && key != null) _devices = model.Devices.Select(Open).OfType<PushDevice>().ToList();
+            if (CanProtect && (model.VapidKey != null || model.Devices.Any(d => d.Endpoint != null))) save = !lost;
+        }
+        catch (Exception ex)
+        {
+            _loadFailed = true;
+            _enabled = false;
+            _devices = new();
+            Log.Error($"push.json unreadable ({ex.Message}); phone alerts are off until it is repaired or removed");
+        }
+        if (save) lock (_gate) SaveLocked();
+    }
+
+    private PushDevice? Open(FileDevice f)
+    {
+        var endpoint = f.ProtectedEndpoint != null ? _protector?.Unprotect(f.ProtectedEndpoint) : f.Endpoint;
+        var auth = f.ProtectedAuth != null ? _protector?.Unprotect(f.ProtectedAuth) : f.Auth;
+        if (endpoint == null || auth == null || f.Session == null || f.Id.Length == 0)
+        {
+            Log.Warn($"push.json: device {f.Id} cannot be read and is left out");
+            return null;
+        }
+        return new PushDevice
+        {
+            Id = f.Id, User = f.User, Name = f.Name, Endpoint = endpoint, P256dh = f.P256dh, Auth = auth,
+            Cameras = f.Cameras, Kinds = f.Kinds, Session = f.Session, CreatedUtc = f.CreatedUtc, LastSentUtc = f.LastSentUtc,
+        };
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    public bool Enabled { get { lock (_gate) return _enabled && !_loadFailed; } }
+    public bool AllowPrivate { get { lock (_gate) return _allowPrivate; } }
+    public bool Broken => _loadFailed;
+
+    public void SetSettings(bool? enabled, bool? allowPrivate)
+    {
+        lock (_gate)
+        {
+            if (_loadFailed) throw new InvalidOperationException("push.json is unreadable");
+            if (enabled is { } e) _enabled = e;
+            if (allowPrivate is { } p) _allowPrivate = p;
+            SaveLocked();
+        }
+    }
+
+    /// <summary>The VAPID public key (base64url, uncompressed point): the applicationServerKey clients subscribe with.</summary>
+    public string PublicKey => System.Buffers.Text.Base64Url.EncodeToString(WebPush.PublicPoint(_vapid.ExportParameters(false)));
+
+    // ------------------------------------------------------------------ devices
+
+    public List<PushDevice> DevicesOf(string? user)
+    {
+        Sweep();
+        lock (_gate) return _devices.Where(d => user == null || Same(d.User, user)).ToList();
+    }
+
+    public int Count { get { lock (_gate) return _devices.Count; } }
+
+    /// <summary>Adds the device, or updates the account's device with the same endpoint. Status 200 or the error's.</summary>
+    public async Task<(PushDevice? Device, int Status, string? Error)> RegisterAsync(UserStore.SessionRef session,
+        PushRegistration r, CancellationToken ct)
+    {
+        if (_loadFailed) return (null, 503, "push.json is unreadable on the server");
+        if (!Enabled) return (null, 403, "phone alerts are switched off on this server");
+        if (PushNet.CheckUrl(r.Endpoint, out var uri) is { } bad) return (null, 400, bad);
+        var p256dh = WebPush.FromBase64Url(r.P256dh);
+        var auth = WebPush.FromBase64Url(r.Auth);
+        try { if (p256dh == null) throw new ArgumentException(); WebPush.PublicParameters(p256dh); }
+        catch (Exception) { return (null, 400, "p256dh must be the device's P-256 public key (65 bytes, base64url)"); }
+        if (auth?.Length != 16) return (null, 400, "auth must be the device's 16-byte secret (base64url)");
+        var name = string.IsNullOrWhiteSpace(r.Name) ? "Device" : r.Name.Trim();
+        if (name.Length > 64 || name.Any(char.IsControl)) return (null, 400, "name must be at most 64 printable characters");
+        List<string>? kinds = null;
+        if (r.Kinds != null)
+        {
+            kinds = r.Kinds.Select(k => k?.Trim().ToLowerInvariant() ?? "").Distinct().ToList();
+            if (kinds.Count == 0 || kinds.Any(k => !CameraRecordingSettings.KnownLabels.Contains(k)))
+                return (null, 400, "kinds must be one or more of: " + string.Join(", ", CameraRecordingSettings.KnownLabels));
+        }
+        if (r.Cameras is { Count: 0 or > 100 }) return (null, 400, "cameras must name 1 to 100 cameras, or be left out for all");
+        if (!TakeAction(session.User)) return (null, 429, "too many changes: try again in a few minutes");
+        try { await _net.VettedAsync(uri!.Host, AllowPrivate, ct).ConfigureAwait(false); }
+        catch (PushRefusedException ex) { return (null, 400, ex.Message); }
+
+        lock (_gate)
+        {
+            var device = _devices.FirstOrDefault(d => Same(d.User, session.User) && d.Endpoint == uri!.AbsoluteUri);
+            if (device == null)
+            {
+                if (_devices.Count(d => Same(d.User, session.User)) >= MaxPerAccount)
+                    return (null, 409, $"this account already has {MaxPerAccount} devices: remove one first");
+                if (_devices.Count >= MaxDevices) return (null, 409, "this server has too many devices");
+                device = new PushDevice
+                {
+                    Id = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(),
+                    User = session.User,
+                    Endpoint = uri!.AbsoluteUri,
+                    P256dh = r.P256dh!,
+                    Auth = r.Auth!,
+                    Session = session,
+                    CreatedUtc = DateTime.UtcNow,
+                };
+                _devices.Add(device);
+                Log.Info($"Phone alerts: device {device.Id} added for '{session.User}'");
+            }
+            device.P256dh = r.P256dh!.TrimEnd('=');
+            device.Auth = r.Auth!.TrimEnd('=');
+            device.Name = name;
+            device.Cameras = r.Cameras?.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            device.Kinds = kinds;
+            device.Session = session;
+            if (_flights.TryGetValue(device.Id, out var f)) (f.PausedUntil, f.Unanswered, f.FailingSince) = (default, 0, null); // a fresh start
+            SaveLocked();
+            return (device, 200, null);
+        }
+    }
+
+    /// <summary>Removes one device; with a <paramref name="user"/>, only that account's.</summary>
+    public bool Remove(string id, string? user)
+    {
+        lock (_gate)
+        {
+            int n = _devices.RemoveAll(d => d.Id == id && (user == null || Same(d.User, user)));
+            if (n == 0) return false;
+            ForgetLocked(id);
+            SaveLocked();
+            return true;
+        }
+    }
+
+    /// <summary>Removes the devices whose session has ended (signed out, password changed, account gone, expired).</summary>
+    public void Sweep()
+    {
+        var users = Users;
+        if (users == null || !users.Readable) return; // an unreadable account list proves nothing gone
+        lock (_gate)
+        {
+            var gone = _devices.Where(d => users.LiveUser(d.Session) == null).ToList();
+            if (gone.Count == 0) return;
+            foreach (var d in gone)
+            {
+                _devices.Remove(d);
+                ForgetLocked(d.Id);
+                Log.Info($"Phone alerts: device {d.Id} of '{d.User}' removed, as its session ended");
+            }
+            SaveLocked();
+        }
+    }
+
+    private void ForgetLocked(string id)
+    {
+        _flights.Remove(id);
+        foreach (var key in _bursts.Keys.Where(k => k.StartsWith(id + "\n", StringComparison.Ordinal)).ToList()) _bursts.Remove(key);
+    }
+
+    /// <summary>Whether the device is paused after it stopped answering.</summary>
+    internal bool Paused(string id)
+    {
+        lock (_gate) return _flights.TryGetValue(id, out var f) && f.PausedUntil > DateTime.UtcNow;
+    }
+
+    // ------------------------------------------------------------------ events
+
+    public void OnEventStarted(EventRecord rec) => Consider(rec);
+
+    /// <summary>An event a device's kinds turned away may match once a label arrives.</summary>
+    public void OnEventLabelsAdded(EventRecord rec) => Consider(rec);
+
+    public void OnEventClosed(EventRecord rec)
+    {
+        lock (_gate) _seen.Remove(rec.Id);
+    }
+
+    private void Consider(EventRecord rec)
+    {
+        try
+        {
+            var users = Users;
+            if (users is not { Enabled: true } || !Enabled) return;
+            var labels = rec.Labels.ToList();
+            // The camera's notification types, as for email and webhook.
+            if (_recording?.Get(rec.Camera).NotifiesFor(labels) == false) return;
+            Sweep();
+            var now = DateTime.UtcNow;
+            lock (_gate)
+            {
+                if (_seen.Count > 2000) _seen.Clear();
+                if (!_seen.TryGetValue(rec.Id, out var seen)) _seen[rec.Id] = seen = new HashSet<string>();
+                foreach (var d in _devices)
+                {
+                    if (d.Cameras != null && !d.Cameras.Contains(rec.Camera, StringComparer.OrdinalIgnoreCase)) continue;
+                    if (d.Kinds != null && !labels.Any(d.Kinds.Contains)) continue;
+                    // Checked at sending: a camera taken from the account stops its alerts at once.
+                    if (users.LiveUser(d.Session) is not { } owner || !owner.MaySee(rec.Camera)) continue;
+                    if (!seen.Add(d.Id)) continue;
+                    var key = d.Id + "\n" + rec.Camera;
+                    if (!_bursts.TryGetValue(key, out var b)) _bursts[key] = b = new Burst();
+                    if (now - b.Last >= CollapseWindow && !b.Scheduled)
+                    {
+                        b.Last = now;
+                        QueueLocked(d, EventPayload(rec, labels, 1), rec.Camera);
+                        continue;
+                    }
+                    b.Pending++;
+                    b.Latest = EventPayload(rec, labels, b.Pending);
+                    if (b.Scheduled) continue;
+                    b.Scheduled = true;
+                    var wait = b.Last + CollapseWindow - now;
+                    var (id, camera) = (d.Id, rec.Camera);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (wait > TimeSpan.Zero) await Task.Delay(wait).ConfigureAwait(false);
+                            Flush(id, camera, key);
+                        }
+                        catch (Exception ex) { Log.Warn($"Phone alerts: a merged alert failed: {Log.Flatten(ex)}"); }
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"{rec.Camera}: phone alert skipped after an unexpected error: {Log.Flatten(ex)}");
+        }
+    }
+
+    private void Flush(string id, string camera, string key)
+    {
+        var users = Users;
+        lock (_gate)
+        {
+            if (!_bursts.TryGetValue(key, out var b)) return;
+            b.Scheduled = false;
+            var payload = b.Latest;
+            b.Pending = 0;
+            b.Latest = null;
+            var d = _devices.FirstOrDefault(x => x.Id == id);
+            if (payload == null || d == null || !_enabled || users?.LiveUser(d.Session) is not { } owner || !owner.MaySee(camera)) return;
+            b.Last = DateTime.UtcNow;
+            QueueLocked(d, payload, camera);
+        }
+    }
+
+    /// <summary>The message: what happened, never a picture, an address or a token.</summary>
+    private byte[] EventPayload(EventRecord rec, List<string> labels, int count)
+    {
+        var kind = CameraRecordingSettings.KnownLabels.FirstOrDefault(labels.Contains) ?? labels.FirstOrDefault() ?? "motion";
+        return JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            v = 1,
+            type = "event",
+            id = rec.Id,
+            camera = rec.Camera,
+            kind,
+            labels = labels.Take(8),
+            start = rec.StartUtc.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ"),
+            server = Server,
+            count,
+        });
+    }
+
+    private string Server => (string.IsNullOrWhiteSpace(ServerName) ? "Neolink.NET server" : ServerName) is var s && s.Length > 64 ? s[..64] : s;
+
+    /// <summary>Starts the device's delivery, or leaves the message as the next one when a request is still out.</summary>
+    private void QueueLocked(PushDevice d, byte[] payload, string topic)
+    {
+        if (!_flights.TryGetValue(d.Id, out var f)) _flights[d.Id] = f = new Flight();
+        if (f.PausedUntil > DateTime.UtcNow) return;
+        if (f.Busy)
+        {
+            int at = f.Waiting.FindIndex(w => w.Topic == topic);
+            if (at >= 0) f.Waiting[at] = (payload, topic); // it carries the count
+            else f.Waiting.Add((payload, topic));
+            return;
+        }
+        f.Busy = true;
+        _ = Task.Run(() => FlyAsync(d, f, payload, topic));
+    }
+
+    /// <summary>Sends, then whatever arrived meanwhile; the first result is returned.</summary>
+    private async Task<string?> FlyAsync(PushDevice d, Flight f, byte[] payload, string topic, CancellationToken ct = default)
+    {
+        string? first = null;
+        bool isFirst = true;
+        while (true)
+        {
+            string? error;
+            try { error = await DeliverAsync(d, f, payload, topic, ct).ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                error = "unexpected error";
+                Log.Warn($"Phone alert to device {d.Id} failed: {Log.Flatten(ex)}");
+            }
+            if (isFirst) (first, isFirst) = (error, false);
+            lock (_gate)
+            {
+                if (f.Waiting.Count > 0 && f.PausedUntil <= DateTime.UtcNow && _devices.Contains(d))
+                {
+                    (payload, topic) = f.Waiting[0];
+                    f.Waiting.RemoveAt(0);
+                    ct = default;
+                    continue;
+                }
+                f.Waiting.Clear();
+                f.Busy = false;
+                return first;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ delivery
+
+    /// <summary>Sends a test message to one of the account's devices. The answer says only whether it went.</summary>
+    public async Task<(int Status, string? Error)> TestAsync(string user, string id, CancellationToken ct)
+    {
+        PushDevice? d;
+        Flight? f = null;
+        lock (_gate)
+        {
+            d = _devices.FirstOrDefault(x => x.Id == id && Same(x.User, user));
+            if (d != null && !_flights.TryGetValue(d.Id, out f)) _flights[d.Id] = f = new Flight();
+        }
+        if (d == null) return (404, "unknown device");
+        if (!Enabled) return (403, "phone alerts are switched off on this server");
+        bool Blocked() => f!.Busy || f.PausedUntil > DateTime.UtcNow;
+        lock (_gate) if (Blocked()) return (502, NotTaken); // not counted: nothing was sent
+        if (!TakeAction(user)) return (429, "too many tests: try again in a few minutes");
+        lock (_gate)
+        {
+            if (Blocked()) return (502, NotTaken);
+            f!.Busy = true;
+        }
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            v = 1,
+            type = "test",
+            server = Server,
+            time = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+        });
+        var error = await FlyAsync(d, f, payload, "test", ct).ConfigureAwait(false);
+        return error == null ? (200, null) : (502, NotTaken);
+    }
+
+    private const string Gone = "the push service no longer knows this device: it was removed";
+
+    /// <summary>One POST to the push service; null on success, else why not. Keeps the device's health.</summary>
+    private async Task<string?> DeliverAsync(PushDevice d, Flight f, byte[] payload, string topic, CancellationToken ct)
+    {
+        string? error;
+        bool unanswered;
+        // Per push host first: one host that never answers holds its own slots, not everyone's.
+        var host = HostGate(d);
+        await host.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await _sending.WaitAsync(ct).ConfigureAwait(false);
+            try { (error, unanswered) = await PostAsync(d, payload, topic, ct).ConfigureAwait(false); }
+            finally { _sending.Release(); }
+        }
+        finally { host.Release(); }
+
+        var now = DateTime.UtcNow;
+        bool giveUp = false;
+        lock (_gate)
+        {
+            if (error == null)
+            {
+                d.LastSentUtc = now;
+                f.Unanswered = 0;
+                f.FailingSince = null;
+            }
+            else if (error != Gone)
+            {
+                f.FailingSince ??= now;
+                f.Unanswered = unanswered ? f.Unanswered + 1 : 0;
+                if (f.Unanswered >= PauseAfterTimeouts)
+                {
+                    f.Unanswered = 0;
+                    f.PausedUntil = now + Pause;
+                    Log.Warn($"Phone alerts: device {d.Id} ({d.Host}) paused for {Pause.TotalMinutes:0} minutes, as its push service does not answer");
+                }
+                giveUp = now - f.FailingSince >= GiveUpAfter;
+            }
+        }
+        if (error != null && error != Gone) Log.Warn($"Phone alert to device {d.Id} ({d.Host}) failed: {error}");
+        if (giveUp && Remove(d.Id, null)) Log.Warn($"Phone alerts: device {d.Id} removed after a day of failed alerts");
+        Delivered?.Invoke(d.Id, error);
+        return error;
+    }
+
+    private SemaphoreSlim HostGate(PushDevice d)
+    {
+        var key = Uri.TryCreate(d.Endpoint, UriKind.Absolute, out var u) ? u.Authority : "";
+        lock (_gate)
+        {
+            if (!_hosts.TryGetValue(key, out var gate))
+            {
+                if (_hosts.Count > 2 * MaxDevices) _hosts.Clear(); // only reachable with churn; the slots heal
+                _hosts[key] = gate = new SemaphoreSlim(PerHost);
+            }
+            return gate;
+        }
+    }
+
+    /// <summary>The error (null = taken), and whether the push service failed to answer at all.</summary>
+    private async Task<(string? Error, bool Unanswered)> PostAsync(PushDevice d, byte[] payload, string topic, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(SendTimeout);
+        try
+        {
+            if (PushNet.CheckUrl(d.Endpoint, out var uri) is { } bad) return (bad, false);
+            var body = WebPush.Encrypt(payload, WebPush.FromBase64Url(d.P256dh)!, WebPush.FromBase64Url(d.Auth)!);
+            using var req = new HttpRequestMessage(HttpMethod.Post, uri) { Content = new ByteArrayContent(body) };
+            req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+            req.Content.Headers.ContentEncoding.Add("aes128gcm");
+            req.Headers.TryAddWithoutValidation("TTL", TtlSeconds.ToString());
+            req.Headers.TryAddWithoutValidation("Urgency", "high");
+            // Same topic: an undelivered alert for this camera is replaced, not stacked.
+            req.Headers.TryAddWithoutValidation("Topic", TopicOf(topic));
+            req.Headers.TryAddWithoutValidation("Authorization", Vapid(uri!));
+            using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            int code = (int)res.StatusCode;
+            if (code is >= 200 and < 300) return (null, false);
+            if (code is 404 or 410)
+            {
+                if (Remove(d.Id, null)) Log.Info($"Phone alerts: device {d.Id} removed, as its push service no longer knows it");
+                return (Gone, false);
+            }
+            if (code is >= 300 and < 400) return ($"the push service answered HTTP {code} (a redirect, not followed)", false);
+            return ($"the push service answered HTTP {code}", false);
+        }
+        catch (Exception ex) when (Unwrap<PushRefusedException>(ex) is { } refused)
+        {
+            return (refused.Message, false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return ("the push service did not answer in time", true);
+        }
+        catch (HttpRequestException ex)
+        {
+            return ($"could not reach the push service ({ex.HttpRequestError})", true);
+        }
+    }
+
+    private static T? Unwrap<T>(Exception? ex) where T : Exception
+    {
+        for (; ex != null; ex = ex.InnerException) if (ex is T t) return t;
+        return null;
+    }
+
+    /// <summary>RFC 8030 Topic: at most 32 base64url characters, keyed so it does not name the camera.</summary>
+    private string TopicOf(string text) =>
+        System.Buffers.Text.Base64Url.EncodeToString(HMACSHA256.HashData(_topicKey, Encoding.UTF8.GetBytes(text)))[..22];
+
+    private string Vapid(Uri endpoint)
+    {
+        var audience = WebPush.Origin(endpoint);
+        var now = DateTimeOffset.UtcNow;
+        lock (_gate)
+        {
+            if (_jwts.TryGetValue(audience, out var cached) && cached.Renew > now) return cached.Header;
+            var header = WebPush.VapidHeader(_vapid, audience, Contact, now.AddHours(12));
+            if (_jwts.Count > 100) _jwts.Clear();
+            _jwts[audience] = (header, now.AddHours(11));
+            return header;
+        }
+    }
+
+    // ------------------------------------------------------------------ plumbing
+
+    private bool TakeAction(string user)
+    {
+        var now = DateTime.UtcNow;
+        lock (_gate)
+        {
+            if (!_actions.TryGetValue(user, out var q)) _actions[user] = q = new Queue<DateTime>();
+            while (q.Count > 0 && now - q.Peek() > RateWindow) q.Dequeue();
+            if (q.Count >= RateActions) return false;
+            q.Enqueue(now);
+            return true;
+        }
+    }
+
+    private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private bool CanProtect => _protector is { KeySource: not "ephemeral" };
+
+    private void SaveLocked()
+    {
+        if (_loadFailed) return;
+        string? Seal(string plain) => CanProtect ? _protector!.Protect(plain) : null;
+        string? Plain(string plain) => CanProtect ? null : plain;
+        var key = Convert.ToBase64String(_vapid.ExportPkcs8PrivateKey());
+        var model = new FileModel
+        {
+            Enabled = _enabled,
+            AllowPrivate = _allowPrivate,
+            ProtectedVapidKey = Seal(key),
+            VapidKey = Plain(key),
+            Devices = _devices.Select(d => new FileDevice
+            {
+                Id = d.Id, User = d.User, Name = d.Name, Host = d.Host,
+                ProtectedEndpoint = Seal(d.Endpoint), ProtectedAuth = Seal(d.Auth),
+                Endpoint = Plain(d.Endpoint), Auth = Plain(d.Auth),
+                P256dh = d.P256dh, Cameras = d.Cameras, Kinds = d.Kinds, Session = d.Session,
+                CreatedUtc = d.CreatedUtc, LastSentUtc = d.LastSentUtc,
+            }).ToList(),
+        };
+        Neolink.Config.PrivateFile.Write(_file, JsonSerializer.Serialize(model, JsonOpts));
+    }
+}

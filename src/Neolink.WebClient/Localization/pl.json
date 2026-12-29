@@ -1712,5 +1712,11 @@
  "this account may not talk to this camera": "to konto nie może mówić przez tę kamerę",
  "If this recording is encrypted, someone with full access has to unlock it first.": "Jeśli to nagranie jest zaszyfrowane, najpierw musi je odblokować ktoś z pełnym dostępem.",
  "Jump to a saved moment": "Przejdź do zapisanego momentu",
- "No moments saved yet.": "Brak zapisanych momentów."
+ "No moments saved yet.": "Brak zapisanych momentów.",
+ "PHONE ALERTS": "ALERTY NA TELEFON",
+ "Phones and browsers that turn alerts on get one for each new event their account may see. Only what happened is sent, never a picture.": "Telefony i przeglądarki, które włączą alerty, dostają jeden przy każdym nowym zdarzeniu, które ich konto może zobaczyć. Wysyłane jest tylko to, co się stało, nigdy obraz.",
+ "Send phone alerts": "Wysyłaj alerty na telefon",
+ "Registered devices": "Zarejestrowane urządzenia",
+ "Allow push servers on the local network": "Zezwalaj na serwery push w sieci lokalnej",
+ "Only for a push server you run yourself, such as ntfy on your own network.": "Tylko dla własnego serwera push, na przykład ntfy w Twojej sieci."
 }
