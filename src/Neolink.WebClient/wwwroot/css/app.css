@@ -1705,6 +1705,9 @@ body.is-fullscreen .fs-exit { display: inline-flex; }
     background: color-mix(in srgb, var(--err) 45%, rgba(0, 0, 0, 0.55));
 }
 
+/* A viewer cannot stop the clip: only the countdown is left. */
+.tile.maxed .clip-overlay.clip-overlay-info { pointer-events: none; }
+
 /* On-video camera rail (maximized tile): PTZ and two-way talk in one quiet
    glass pill on the RIGHT edge, directly below the zoom HUD, visually one
    column of controls in the zoom HUD's own language (same glass, same radius,
@@ -5853,6 +5856,16 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
     padding: 4px 8px;
     font-size: 12px;
     max-width: 160px;
+}
+
+.user-role {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 6px;
+    font: inherit;
+    font-size: 12px;
 }
 
 /* Per-account camera picker, opened under its user row. */

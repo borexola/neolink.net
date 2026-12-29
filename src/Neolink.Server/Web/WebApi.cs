@@ -181,6 +181,8 @@ public sealed class WebApiOptions
     public CameraStateStore? CameraState { get; init; }
     /// <summary>Changes a camera's own login password and moves the running sessions to it.</summary>
     public CameraLogins? Logins { get; init; }
+    /// <summary>Test hook: receives the app's registered endpoints once they are all mapped.</summary>
+    internal Action<EndpointDataSource>? OnMapped { get; init; }
 }
 
 /// <summary>
@@ -344,7 +346,7 @@ public static class WebApi
         string? AnthropicEndpoint, string? AnthropicModel, string? AnthropicApiKey,
         string? Prompt, bool? NoThink, int? MaxFrames, int? TimeoutSeconds,
         int? SampleEverySeconds = null, string? ReasoningEffort = null, bool? InsecureTls = null);
-    private sealed record CredentialsRequest(string? Username, string? Password, string? Language = null);
+    private sealed record CredentialsRequest(string? Username, string? Password, string? Language = null, bool? Viewer = null);
     private sealed record LanguageRequest(string? Language);
     /// <summary>Partial like the AI request: null fields keep their stored value.</summary>
     private sealed record SecuritySettingsRequest(bool? Enabled, int? MaxAttempts, int? LockMinutes);
@@ -466,6 +468,7 @@ public static class WebApi
     }
     private sealed record PasswordRequest(string? Password);
     private sealed record UserCamerasRequest(List<string>? Cameras);
+    private sealed record UserViewerRequest(bool? Viewer);
     private sealed record AdminUiSettings(double? TrickleSpeed, string? StateDir, bool? ResetAdminPassword,
         bool? Talk = null, bool? ShowBackgroundTasks = null);
     private sealed record AdminRecordingSettings(string? Path, int? RetentionDays, int? PreSeconds,
@@ -630,6 +633,13 @@ public static class WebApi
                     return;
                 }
                 ctx.Items["authUser"] = user;
+                // Before the camera check, so the answer never tells a hidden camera from a visible one.
+                if (user.ReadOnly && !ViewerMay(ctx))
+                {
+                    ctx.Response.StatusCode = 403;
+                    await ctx.Response.WriteAsJsonAsync(new { error = ViewerRefusal });
+                    return;
+                }
                 // A camera outside the account's limit answers as if it did not exist.
                 if (CameraOfPath(ctx.Request.Path) is { } target && !CanSee(ctx, target))
                 {
@@ -673,6 +683,7 @@ public static class WebApi
                 resetAvailable = resetAdminPassword && userStore.Enabled,
                 user = user?.Name,
                 admin = user?.Admin ?? false,
+                viewer = user?.ReadOnly ?? false, // read-only: the pages hide what it may not do
                 // The account's own language (null = follows the default) and the
                 // default itself, so the UI can show both without a second call.
                 language = user?.Lang,
@@ -806,7 +817,7 @@ public static class WebApi
                 return Results.Json(new { error = "wrong username or password" }, statusCode: 401);
             }
             loginGuard.RecordSuccess(user.Name);
-            return Results.Json(new { token = userStore.IssueToken(user), user = user.Name, admin = user.Admin });
+            return Results.Json(new { token = userStore.IssueToken(user), user = user.Name, admin = user.Admin, viewer = user.ReadOnly });
         });
 
         // Sign-out ends the session on the server too, so a copied token stops working.
@@ -1050,6 +1061,7 @@ public static class WebApi
                 : Results.Json(userStore.List().Select(u => new
                 {
                     name = u.Name, admin = u.Admin, cameras = u.Cameras, ssoLogin = u.SsoLogin, ssoLinked = u.SsoLinked,
+                    viewer = u.Viewer,
                 })));
 
         // The provider username an account answers to; setting it again forgets the pinned identity.
@@ -1088,6 +1100,19 @@ public static class WebApi
             return Results.Json(new { ok = true });
         });
 
+        // The read-only switch of a normal account; applies to its open sessions at once.
+        app.MapPut("/api/users/{name}/viewer", (string name, UserViewerRequest req, HttpContext ctx) =>
+        {
+            if (!IsAdmin(ctx))
+                return Results.Json(new { error = "admin only" }, statusCode: 403);
+            if (req.Viewer is not { } viewer)
+                return Results.Json(new { error = "provide viewer: true|false" }, statusCode: 400);
+            if (!userStore.SetViewer(name, viewer))
+                return Results.Json(new { error = "unknown user (the admin cannot be a viewer)" }, statusCode: 400);
+            Log.Info($"Web user '{name}' role set by '{SessionName(ctx)}': {(viewer ? "viewer (read-only)" : "user")}");
+            return Results.Json(new { ok = true });
+        });
+
         app.MapPost("/api/users", (CredentialsRequest req, HttpContext ctx) =>
         {
             if (!IsAdmin(ctx))
@@ -1096,7 +1121,7 @@ public static class WebApi
                 return Results.Json(new { error = "provide username and password" }, statusCode: 400);
             try
             {
-                userStore.Add(req.Username.Trim(), req.Password, admin: false);
+                userStore.Add(req.Username.Trim(), req.Password, admin: false, viewer: req.Viewer == true);
                 return Results.Json(new { ok = true });
             }
             catch (ArgumentException ex)
@@ -4845,7 +4870,7 @@ public static class WebApi
                         ?? cam.Streams.FirstOrDefault())?.Kind ?? "mainStream";
             }
 
-            object ShapeSettings(WebCameraInfo cam, CameraRecordingSettings s)
+            object ShapeSettings(WebCameraInfo cam, CameraRecordingSettings s, bool hideNote = false)
             {
                 var ns = o.Notifier?.Store.Snapshot();
                 return new
@@ -4911,7 +4936,7 @@ public static class WebApi
                     // acts) while the feature is enabled globally in Settings → AI.
                     aiAvailable = o.Ai?.Enabled == true,
                     aiDescribe = s.AiDescribe,
-                    aiContext = s.AiContext ?? "",
+                    aiContext = hideNote ? "" : s.AiContext ?? "",
                     // Event notifications: per-camera opt-in per channel; "available"
                     // = that channel is configured, so the panel can say what to set
                     // up instead of offering a dead switch.
@@ -4929,7 +4954,8 @@ public static class WebApi
                 var cam = cameras.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
                 return cam == null
                     ? Results.Json(new { error = $"unknown camera '{name}'" }, statusCode: 404)
-                    : Results.Json(ShapeSettings(cam, recordingSettings.Get(cam.Name)));
+                    : Results.Json(ShapeSettings(cam, recordingSettings.Get(cam.Name),
+                        hideNote: userStore.Enabled && !IsAdmin(ctx))); // the AI scene note is the admin's own
             });
 
             app.MapPost("/api/cameras/{name}/recording", (string name, RecordingSettingsRequest req, HttpContext ctx) =>
@@ -5387,13 +5413,27 @@ public static class WebApi
                 return;
             }
             using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
+            using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var speaker = ctx.Items["authUser"] as UserRecord;
+            var token = speaker != null ? SessionToken(ctx) : null;
+            var access = WhileVisibleAsync(speaker, cam.Name, session,
+                token == null ? null : () => userStore.ValidateToken(token) is { ReadOnly: false });
             try
             {
-                await TalkFromWebSocketAsync(ws, cam.Name, cam.Control, ct).ConfigureAwait(false);
+                await TalkFromWebSocketAsync(ws, cam.Name, cam.Control, session.Token, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // The account lost the right to talk before the client said hello.
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 Log.Debug($"{cam.Name}: talk session ended: {Log.Flatten(ex)}");
+            }
+            finally
+            {
+                session.Cancel();
+                await access;
             }
         });
 
@@ -5463,6 +5503,7 @@ public static class WebApi
                 .AddInteractiveServerRenderMode();
         }
 
+        o.OnMapped?.Invoke(new CompositeEndpointDataSource(((IEndpointRouteBuilder)app).DataSources));
         var displayHost = NetUtil.DisplayHost(bindAddr);
         if (webUi)
             Log.Info($"  Web UI: http://{displayHost}:{port}/");
@@ -5557,6 +5598,23 @@ public static class WebApi
                 if (string.Equals(s.Path, path, StringComparison.OrdinalIgnoreCase))
                     return s.Hub;
         return null;
+    }
+
+    internal const string ViewerRefusal = "this account is read-only (viewer)";
+
+    /// <summary>The routes a viewer may write to: its own language, preferences and layout.</summary>
+    internal static readonly string[] ViewerWrites = { "/api/me/language", "/api/me/settings", "/api/me/settings/{page}" };
+
+    /// <summary>Whether a read-only account's request may pass. Refuses by default, so a new write route needs no
+    /// change here; it goes by the matched route, so no spelling of a path gets around it.</summary>
+    private static bool ViewerMay(HttpContext ctx)
+    {
+        var route = (ctx.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
+        // Sockets arrive as GET (CONNECT over HTTP/2) and carry both ways: only the live video one is watching.
+        if (ctx.WebSockets.IsWebSocketRequest) return route == "/api/stream";
+        if (route == "/api/talk") return false;
+        return HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method)
+               || (HttpMethods.IsPut(ctx.Request.Method) && ViewerWrites.Contains(route));
     }
 
     /// <summary>True for /api/cameras/{name}/snapshot[.jpg]: the paths whose auth
@@ -5925,14 +5983,17 @@ public static class WebApi
     /// ({"sampleRate": 48000}) describing its microphone PCM, then sends raw
     /// 16-bit LE mono PCM as binary messages until it closes the socket. Errors
     /// are reported in the close reason ("talk busy", "talk unsupported", ...).
+    /// <paramref name="access"/> fires when the account may no longer talk.
     /// </summary>
-    private static async Task TalkFromWebSocketAsync(WebSocket ws, string name, ICameraControl control, CancellationToken appCt)
+    private static async Task TalkFromWebSocketAsync(WebSocket ws, string name, ICameraControl control,
+        CancellationToken access, CancellationToken appCt)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(appCt);
         var ct = cts.Token;
+        using var talkCts = CancellationTokenSource.CreateLinkedTokenSource(ct, access);
         var buf = new byte[32 * 1024];
 
-        var first = await ws.ReceiveAsync(buf, ct).ConfigureAwait(false);
+        var first = await ws.ReceiveAsync(buf, access).ConfigureAwait(false);
         if (first.MessageType != WebSocketMessageType.Text)
         {
             await TryCloseAsync(ws, WebSocketCloseStatus.PolicyViolation, "expected a JSON hello first");
@@ -5949,7 +6010,7 @@ public static class WebApi
 
         var pcm = System.Threading.Channels.Channel.CreateUnbounded<byte[]>(
             new System.Threading.Channels.UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-        var talk = control.TalkAsync(sampleRate, pcm.Reader, ct);
+        var talk = control.TalkAsync(sampleRate, pcm.Reader, talkCts.Token);
 
         var receive = Task.Run(async () =>
         {
@@ -5969,7 +6030,8 @@ public static class WebApi
             }
         }, CancellationToken.None);
 
-        var finished = await Task.WhenAny(talk, receive).ConfigureAwait(false);
+        var refused = Task.Delay(Timeout.Infinite, talkCts.Token);
+        var finished = await Task.WhenAny(talk, receive, refused).ConfigureAwait(false);
         if (finished == receive)
         {
             // Client hung up: give the tail a moment to flush and release the
@@ -5993,11 +6055,14 @@ public static class WebApi
             }
         }
 
+        if (access.IsCancellationRequested && !appCt.IsCancellationRequested)
+            (status, reason) = (WebSocketCloseStatus.PolicyViolation, "this account may not talk to this camera");
+
         // Close gracefully BEFORE cancelling: cancelling a pending ReceiveAsync
         // aborts the socket, and the client would see code 1006 with no reason
         // instead of the message above.
         await TryCloseAsync(ws, status, reason);
-        cts.Cancel();
+        cts.Cancel(); // the talk's token and the refused delay follow
         try { await talk.ConfigureAwait(false); } catch { }
         try { await receive.ConfigureAwait(false); } catch { }
     }

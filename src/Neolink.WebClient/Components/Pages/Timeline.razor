@@ -55,7 +55,7 @@
             </button>
             <button class="tool-btn tl-step" title="@T["Forward 1 second · →   (Ctrl+→ or . for 0.1 s)"]" @onclick="() => StepAsync(1)">+1s</button>
             <button class="tool-btn tl-step" title="@T["Forward 10 seconds · L or Shift+→"]" @onclick="() => StepAsync(10)">+10s</button>
-            <button class="tool-btn tl-step" title="@(NextReachesNewest ? T["Next event, then the newest footage · ]"] : T["Next event · ]"])" @onclick="() => JumpEventAsync(1)">@UiIcon.Render("skip-fwd", 13)</button>
+            <button class="tool-btn tl-step" title="@(NextOffersNewest ? T["Next event, then the newest footage · ]"] : T["Next event · ]"])" @onclick="() => JumpEventAsync(1)">@UiIcon.Render("skip-fwd", 13)</button>
         </div>
 
         @* --- Events-only playback (beta): the day plays as just its incidents. --- *@
@@ -121,7 +121,7 @@
             @if (_supported)
             {
                 <button class="tool-btn tl-bm-btn @(_showBm ? "active" : "")"
-                        title="@T["Bookmarks: save a named stretch of this day, and jump back to saved moments · B"]"
+                        title="@(_viewer ? T["Jump to a saved moment"] + " · B" : T["Bookmarks: save a named stretch of this day, and jump back to saved moments · B"])"
                         @onclick="OpenBookmarks">@UiIcon.Render("bookmark", 13) <span class="tool-name">@T["Bookmark"]</span></button>
             }
             <button class="tool-btn tl-studio-btn @(_studio ? "active" : "")"
@@ -192,7 +192,7 @@
                     <span>+ − 0</span><span>@T["Zoom in / out / whole day"]</span>
                     <span>T</span><span>@T["Jump to an exact time"]</span>
                     <span>S</span><span>@T["Save a still (focused monitor, or a lone camera)"]</span>
-                    <span>B</span><span>@T["Bookmarks: save this moment / jump to a saved one"]</span>
+                    <span>B</span><span>@(_viewer ? T["Jump to a saved moment"] : T["Bookmarks: save this moment / jump to a saved one"])</span>
                 </div>
                 <div class="event-sub tl-keys-hint">
                     @T["Drag the thin day strip above the lanes to move the zoomed view. Double-click the lanes to zoom back out. Drag the divider beside the tracks to make the timeline taller; with a focused monitor, the handle beside the thumbnail rail resizes it the same way. Double-click a divider for its default."]
@@ -314,42 +314,48 @@
                     <button class="icon-btn" title="@T["Close"]" @onclick="() => _showBm = false">✕</button>
                 </div>
 
-                <div class="tl-export-sec">@T.F("Save a moment · {0}", DateText(_date))</div>
-                <input class="tl-bm-name" maxlength="80" spellcheck="false"
-                       placeholder="@T["Name this moment, e.g. My son's first walk"]"
-                       @bind="_bmName" @bind:event="oninput" />
-                <div class="tl-export-range">
-                    <label>@T["From"] <input class="tl-clock-edit" value="@_bmFrom" spellcheck="false" placeholder="HH:mm:ss"
-                                       @onchange="e => BmRangeEdited(e, from: true)" /></label>
-                    <span class="tl-export-arrow">→</span>
-                    <label>@T["To"] <input class="tl-clock-edit" value="@_bmTo" spellcheck="false" placeholder="HH:mm:ss"
-                                     @onchange="e => BmRangeEdited(e, from: false)" /></label>
-                    @if (RangeValid(_bmFrom, _bmTo, out var bmF, out var bmT))
-                    {
-                        <span class="tl-export-window" title="@T["Length of the chosen range"]">@SpanLabel((bmT - bmF).TotalSeconds)</span>
-                    }
-                </div>
-                <div class="tl-export-presets">
-                    @if (Zoomed)
-                    {
-                        <button class="chip" title="@T["The stretch of the day you are zoomed into"]"
-                                @onclick="@(() => { _bmFrom = TimeText(_viewStart); _bmTo = TimeText(Math.Min(_viewStart + _viewSpan, DaySeconds - 1)); })">@T["Zoomed view"]</button>
-                    }
-                    <button class="chip" title="@T["Five minutes starting at the cursor"]"
-                            @onclick="@(() => { _bmFrom = TimeText(_t); _bmTo = TimeText(Math.Min(_t + 300, DaySeconds - 1)); })">@T["Cursor + 5 min"]</button>
-                    <button class="chip" title="@T["Half a minute either side of the cursor"]"
-                            @onclick="@(() => { _bmFrom = TimeText(Math.Max(0, _t - 30)); _bmTo = TimeText(Math.Min(_t + 30, DaySeconds - 1)); })">@T["Cursor ± 30 s"]</button>
-                </div>
+                @if (!_viewer)
+                {
+                    <div class="tl-export-sec">@T.F("Save a moment · {0}", DateText(_date))</div>
+                    <input class="tl-bm-name" maxlength="80" spellcheck="false"
+                           placeholder="@T["Name this moment, e.g. My son's first walk"]"
+                           @bind="_bmName" @bind:event="oninput" />
+                    <div class="tl-export-range">
+                        <label>@T["From"] <input class="tl-clock-edit" value="@_bmFrom" spellcheck="false" placeholder="HH:mm:ss"
+                                           @onchange="e => BmRangeEdited(e, from: true)" /></label>
+                        <span class="tl-export-arrow">→</span>
+                        <label>@T["To"] <input class="tl-clock-edit" value="@_bmTo" spellcheck="false" placeholder="HH:mm:ss"
+                                         @onchange="e => BmRangeEdited(e, from: false)" /></label>
+                        @if (RangeValid(_bmFrom, _bmTo, out var bmF, out var bmT))
+                        {
+                            <span class="tl-export-window" title="@T["Length of the chosen range"]">@SpanLabel((bmT - bmF).TotalSeconds)</span>
+                        }
+                    </div>
+                    <div class="tl-export-presets">
+                        @if (Zoomed)
+                        {
+                            <button class="chip" title="@T["The stretch of the day you are zoomed into"]"
+                                    @onclick="@(() => { _bmFrom = TimeText(_viewStart); _bmTo = TimeText(Math.Min(_viewStart + _viewSpan, DaySeconds - 1)); })">@T["Zoomed view"]</button>
+                        }
+                        <button class="chip" title="@T["Five minutes starting at the cursor"]"
+                                @onclick="@(() => { _bmFrom = TimeText(_t); _bmTo = TimeText(Math.Min(_t + 300, DaySeconds - 1)); })">@T["Cursor + 5 min"]</button>
+                        <button class="chip" title="@T["Half a minute either side of the cursor"]"
+                                @onclick="@(() => { _bmFrom = TimeText(Math.Max(0, _t - 30)); _bmTo = TimeText(Math.Min(_t + 30, DaySeconds - 1)); })">@T["Cursor ± 30 s"]</button>
+                    </div>
+                }
                 @if (_bmError != null)
                 {
                     <div class="tl-export-est"><span class="tl-export-err">@_bmError</span></div>
                 }
-                <div class="tl-export-actions">
-                    <button class="chip" @onclick="() => _showBm = false">@T["Close"]</button>
-                    <button class="tl-play tl-export-go" disabled="@_bmBusy" @onclick="SaveBookmarkAsync">
-                        @UiIcon.Render("bookmark", 14) @T["Save bookmark"]
-                    </button>
-                </div>
+                @if (!_viewer)
+                {
+                    <div class="tl-export-actions">
+                        <button class="chip" @onclick="() => _showBm = false">@T["Close"]</button>
+                        <button class="tl-play tl-export-go" disabled="@_bmBusy" @onclick="SaveBookmarkAsync">
+                            @UiIcon.Render("bookmark", 14) @T["Save bookmark"]
+                        </button>
+                    </div>
+                }
 
                 @if (_bookmarks.Any())
                 {
@@ -361,8 +367,11 @@
                                  @onclick="() => JumpToBookmarkAsync(b)" @key="b.Id">
                                 <span class="tl-bm-row-name">@b.Name</span>
                                 <span class="tl-bm-row-when">@BookmarkDay(b) · @TimeText(b.From)–@TimeText(b.To)</span>
-                                <button class="icon-btn tl-bm-del" title="@T["Delete this bookmark (the footage stays)"]"
-                                        @onclick="() => DeleteBookmarkAsync(b)" @onclick:stopPropagation="true">✕</button>
+                                @if (!_viewer)
+                                {
+                                    <button class="icon-btn tl-bm-del" title="@T["Delete this bookmark (the footage stays)"]"
+                                            @onclick="() => DeleteBookmarkAsync(b)" @onclick:stopPropagation="true">✕</button>
+                                }
                             </div>
                         }
                     </div>
@@ -370,7 +379,7 @@
                 else
                 {
                     <div class="event-sub tl-export-hint">
-                        @T["Nothing saved yet. Zoom or scrub to a moment worth keeping, set the range above, name it, save; it appears as a gold ribbon on the timeline from then on."]
+                        @(_viewer ? T["No moments saved yet."] : T["Nothing saved yet. Zoom or scrub to a moment worth keeping, set the range above, name it, save; it appears as a gold ribbon on the timeline from then on."])
                     </div>
                 }
             </div>
@@ -665,6 +674,8 @@
 
     private string _server = "";
     private string? _token; // web-UI session (shared with the live view via localStorage)
+    private DateTime _roleChecked;
+    private bool _viewer; // read-only account: bookmarks are there to jump to, not to save or delete
     private DateTime _date = DateTime.Today;
     private double _t;
     private bool _playing;
@@ -971,6 +982,7 @@
             if (string.IsNullOrWhiteSpace(_server))
                 _server = _origin;
 
+            await LoadRoleAsync();
             await LoadServerPrefsAsync(); // signed in: the account's copy wins
             _prefsReady = true; // no local copy (new browser): the layout waited for the account's
             StateHasChanged();
@@ -1764,6 +1776,10 @@
     /// <summary>Past today's last event, Next goes on to the newest 24/7 footage. Not in Events only, which plays just events.</summary>
     private bool NextReachesNewest => _date == DateTime.Today && _continuous && !_skipEvents;
 
+    /// <summary>The tooltip says so only when a camera on the page has such footage today.</summary>
+    private bool NextOffersNewest => NextReachesNewest
+        && Included.Any(c => _cov.TryGetValue(c.Name, out var segs) && segs.Count > 0);
+
     /// <summary>Snap to the previous/next detection across the included cameras:
     /// the fastest way to review a day: [ and ] hop from incident to incident.</summary>
     private async Task JumpEventAsync(int dir)
@@ -1902,7 +1918,7 @@
     private async Task ClockLoopAsync()
     {
         _clock = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
-        _lastTick = DateTime.UtcNow;
+        _lastTick = _roleChecked = DateTime.UtcNow;
         try
         {
             while (await _clock.WaitForNextTickAsync())
@@ -1910,6 +1926,13 @@
                 var now = DateTime.UtcNow;
                 var elapsed = (now - _lastTick).TotalSeconds;
                 _lastTick = now;
+
+                // The role can change while the page just sits there, whatever day it shows.
+                if (now - _roleChecked > TimeSpan.FromSeconds(60))
+                {
+                    _roleChecked = now;
+                    _ = InvokeAsync(CheckRoleAsync); // not awaited: playback goes on meanwhile
+                }
 
                 // Viewing TODAY, footage keeps arriving: refresh the coverage
                 // once a minute so new segments show up while the page is open.
@@ -2440,7 +2463,8 @@
                     if (el.TryGetProperty("error", out var err)) msg = err.GetString();
                 }
                 catch { }
-                _bmError = msg ?? T["could not save the bookmark"];
+                _bmError = msg == null ? T["could not save the bookmark"] : T[msg];
+                await NoteRefusalAsync(res);
             }
         }
         catch
@@ -2451,6 +2475,32 @@
         {
             _bmBusy = false;
         }
+    }
+
+    /// <summary>A refused write may mean the account was made a viewer while the page was open.</summary>
+    private async Task<bool> NoteRefusalAsync(HttpResponseMessage res)
+    {
+        if (res.StatusCode == System.Net.HttpStatusCode.Forbidden)
+            await LoadRoleAsync();
+        return _viewer;
+    }
+
+    private async Task CheckRoleAsync()
+    {
+        try { await LoadRoleAsync(); }
+        catch { /* the page was left meanwhile */ }
+    }
+
+    private readonly RoleChecks _roleChecks = new();
+
+    private async Task LoadRoleAsync()
+    {
+        if (await _roleChecks.AskAsync(Http, ApiBase, () => _token) is not { } role
+            || role.Viewer == _viewer) return;
+        _viewer = role.Viewer;
+        if (_viewer) _bmName = ""; // a half-typed bookmark does not come back with the role
+        else _bmError = null;
+        StateHasChanged();
     }
 
     /// <summary>Mirror of the server's ordering: newest day first, then start time.</summary>
@@ -2472,6 +2522,8 @@
             using var res = await Http.SendAsync(req);
             if (res.IsSuccessStatusCode || res.StatusCode == System.Net.HttpStatusCode.NotFound)
                 _bookmarks.RemoveAll(x => x.Id == b.Id); // 404 = someone else already deleted it
+            else if (await NoteRefusalAsync(res))
+                _bmError = T[ViewerAccount.Refusal];
         }
         catch { /* transient: it stays in the list, deleting again works */ }
     }

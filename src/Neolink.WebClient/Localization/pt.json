@@ -601,7 +601,6 @@
  "Neolink.NET · Timeline": "Neolink.NET · Linha do tempo",
  "Neolink.NET: back to the full camera wall": "Neolink.NET: voltar ao mural de câmeras completo",
  "Network": "Rede",
- "New accounts are normal users: they can view and control cameras and review events, but cannot manage users or server settings. Each account keeps its own layout and filters.": "As novas contas são usuários comuns: podem ver e controlar câmeras e revisar eventos, mas não gerenciar usuários nem configurações do servidor. Cada conta mantém seu próprio leiaute e filtros.",
  "New admin password": "Nova senha de administrador",
  "New footage (event clips, previews, thumbnails and 24/7 segments) is written encrypted (AES-256-GCM) so a stolen disk or a copied backup exposes nothing. Playback, seeking and exports work exactly as before; footage recorded before turning this on keeps playing unencrypted. Applies after a restart, to new recordings only. ⚠ The key is the server's <b>secret.key</b> in the state dir (or <b>NEOLINK_SECRET_KEY</b>); <b>back it up</b>: without it, encrypted footage is unrecoverable.": "As novas gravações (clipes de eventos, prévias, miniaturas e segmentos 24/7) são escritas criptografadas (AES-256-GCM), de modo que um disco roubado ou um backup copiado não expõe nada. Reprodução, busca e exportação funcionam exatamente como antes; o que foi gravado antes de ligar isso continua reproduzindo sem criptografia. Vale após uma reinicialização, só para gravações novas. ⚠ A chave é o <b>secret.key</b> do servidor no diretório de estado (ou <b>NEOLINK_SECRET_KEY</b>); <b>faça backup</b>: sem ela, as gravações criptografadas são irrecuperáveis.",
  "Newer": "Mais recente",
@@ -1701,5 +1700,17 @@
  "Instant timeline scrubbing": "Navegação instantânea na linha do tempo",
  "A lightweight keyframe index is saved for instant preview while dragging the timeline (click to turn off)": "Um índice leve de quadros-chave é salvo para pré-visualização instantânea ao arrastar a linha do tempo (clique para desativar)",
  "Save a lightweight keyframe index for instant preview while dragging the timeline": "Salvar um índice leve de quadros-chave para pré-visualização instantânea ao arrastar a linha do tempo",
- "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Salva um quadro-chave do fluxo secundário a cada poucos segundos em um índice compacto para pré-visualização instantânea ao arrastar a linha do tempo. Usa espaço extra em disco, cerca de 0,4 a 0,7 GB por câmera por dia com um fluxo secundário de 720p, e segue a retenção contínua."
+ "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Salva um quadro-chave do fluxo secundário a cada poucos segundos em um índice compacto para pré-visualização instantânea ao arrastar a linha do tempo. Usa espaço extra em disco, cerca de 0,4 a 0,7 GB por câmera por dia com um fluxo secundário de 720p, e segue a retenção contínua.",
+ "viewer": "espectador",
+ "User": "Usuário",
+ "Viewer (read-only)": "Espectador (somente leitura)",
+ "Role of {0}": "Função de {0}",
+ "Role of the new account": "Função da nova conta",
+ "cannot change the role": "não foi possível alterar a função",
+ "A <b>user</b> can view and control cameras and review events, but cannot manage users or server settings. A <b>viewer</b> can only watch: live video, recordings, events and downloads, with no camera controls, talk, saving bookmarks or deleting. Each account keeps its own layout and filters.": "Um <b>usuário</b> pode ver e controlar as câmeras e revisar eventos, mas não gerenciar usuários nem as configurações do servidor. Um <b>espectador</b> só pode assistir: vídeo ao vivo, gravações, eventos e downloads, sem controlar câmeras, conversar, salvar marcadores ou excluir. Cada conta mantém seu próprio layout e filtros.",
+ "this account is read-only (viewer)": "esta conta é somente leitura (espectador)",
+ "this account may not talk to this camera": "esta conta não pode falar por esta câmera",
+ "If this recording is encrypted, someone with full access has to unlock it first.": "Se esta gravação estiver criptografada, alguém com acesso completo precisa desbloqueá-la primeiro.",
+ "Jump to a saved moment": "Ir para um momento salvo",
+ "No moments saved yet.": "Nenhum momento salvo ainda."
 }

@@ -26,7 +26,7 @@ Two switches, both required:
    here instead of on your first event.
 2. **Per camera**: camera ⚙ → EVENTS → **AI descriptions**. Only opted-in
    cameras send frames anywhere. The toggle reveals the **scene notes**
-   field, described below.
+   field, described below. Once accounts exist, only the admin sees that note.
 
 Requires event recording (a `recording` section in the config).
 

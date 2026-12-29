@@ -24,6 +24,8 @@ configured they are open, like everything else. Feature discovery is live: the
 server probes the camera once per connection and the web UI only shows the
 controls the camera actually supports.
 
+Signed in with a web account that is a viewer (read-only), control requests answer 403.
+
 ## RTSP audio backchannel (two-way talk without the web UI)
 
 Cameras with a speaker also expose an **ONVIF Profile-T audio backchannel** on the

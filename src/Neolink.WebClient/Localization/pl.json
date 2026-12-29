@@ -601,7 +601,6 @@
  "Neolink.NET · Timeline": "Neolink.NET · Oś czasu",
  "Neolink.NET: back to the full camera wall": "Neolink.NET: powrót do pełnej ściany kamer",
  "Network": "Sieć",
- "New accounts are normal users: they can view and control cameras and review events, but cannot manage users or server settings. Each account keeps its own layout and filters.": "Nowe konta to zwykli użytkownicy: mogą oglądać i sterować kamerami oraz przeglądać zdarzenia, ale nie mogą zarządzać użytkownikami ani ustawieniami serwera. Każde konto zachowuje własny układ i filtry.",
  "New admin password": "Nowe hasło administratora",
  "New footage (event clips, previews, thumbnails and 24/7 segments) is written encrypted (AES-256-GCM) so a stolen disk or a copied backup exposes nothing. Playback, seeking and exports work exactly as before; footage recorded before turning this on keeps playing unencrypted. Applies after a restart, to new recordings only. ⚠ The key is the server's <b>secret.key</b> in the state dir (or <b>NEOLINK_SECRET_KEY</b>); <b>back it up</b>: without it, encrypted footage is unrecoverable.": "Nowe nagrania (klipy zdarzeń, podglądy, miniatury i segmenty 24/7) są zapisywane zaszyfrowane (AES-256-GCM), więc skradziony dysk czy skopiowana kopia zapasowa nic nie ujawnią. Odtwarzanie, przewijanie i eksport działają jak dotąd; materiał nagrany przed włączeniem nadal odtwarza się niezaszyfrowany. Obowiązuje po restarcie, tylko dla nowych nagrań. ⚠ Kluczem jest <b>secret.key</b> serwera w katalogu stanu (lub <b>NEOLINK_SECRET_KEY</b>); <b>zrób kopię zapasową</b>: bez niego zaszyfrowane nagrania są nie do odzyskania.",
  "Newer": "Nowsze",
@@ -1701,5 +1700,17 @@
  "Instant timeline scrubbing": "Natychmiastowe przewijanie osi czasu",
  "A lightweight keyframe index is saved for instant preview while dragging the timeline (click to turn off)": "Lekki indeks klatek kluczowych jest zapisywany dla natychmiastowego podglądu podczas przeciągania osi czasu (kliknij, aby wyłączyć)",
  "Save a lightweight keyframe index for instant preview while dragging the timeline": "Zapisuj lekki indeks klatek kluczowych dla natychmiastowego podglądu podczas przeciągania osi czasu",
- "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Zapisuje jedną klatkę kluczową podstrumienia co kilka sekund w kompaktowym indeksie pomocniczym, zapewniając natychmiastowy podgląd podczas przeciągania osi czasu. Zajmuje dodatkowe miejsce na dysku, około 0,4 do 0,7 GB na kamerę dziennie przy podstrumieniu 720p, i podlega retencji nagrań ciągłych."
+ "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Zapisuje jedną klatkę kluczową podstrumienia co kilka sekund w kompaktowym indeksie pomocniczym, zapewniając natychmiastowy podgląd podczas przeciągania osi czasu. Zajmuje dodatkowe miejsce na dysku, około 0,4 do 0,7 GB na kamerę dziennie przy podstrumieniu 720p, i podlega retencji nagrań ciągłych.",
+ "viewer": "widz",
+ "User": "Użytkownik",
+ "Viewer (read-only)": "Widz (tylko podgląd)",
+ "Role of {0}": "Rola konta {0}",
+ "Role of the new account": "Rola nowego konta",
+ "cannot change the role": "nie można zmienić roli",
+ "A <b>user</b> can view and control cameras and review events, but cannot manage users or server settings. A <b>viewer</b> can only watch: live video, recordings, events and downloads, with no camera controls, talk, saving bookmarks or deleting. Each account keeps its own layout and filters.": "<b>Użytkownik</b> może oglądać kamery i nimi sterować oraz przeglądać zdarzenia, ale nie może zarządzać użytkownikami ani ustawieniami serwera. <b>Widz</b> może tylko oglądać obraz na żywo, nagrania i zdarzenia oraz je pobierać, bez sterowania kamerą, rozmowy, zapisywania zakładek i usuwania. Każde konto zachowuje własny układ i filtry.",
+ "this account is read-only (viewer)": "to konto ma tylko podgląd (widz)",
+ "this account may not talk to this camera": "to konto nie może mówić przez tę kamerę",
+ "If this recording is encrypted, someone with full access has to unlock it first.": "Jeśli to nagranie jest zaszyfrowane, najpierw musi je odblokować ktoś z pełnym dostępem.",
+ "Jump to a saved moment": "Przejdź do zapisanego momentu",
+ "No moments saved yet.": "Brak zapisanych momentów."
 }

@@ -431,7 +431,7 @@ public sealed class ApiDetect
 /// Language is the signed-in account's own choice (null = follows the server's);
 /// DefaultLanguage is what everyone else gets, including the sign-in screen.</summary>
 public sealed record ApiAuthStatus(bool Enabled, bool SetupRequired, bool ResetAvailable,
-    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null, ApiSso? Sso = null);
+    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null, ApiSso? Sso = null, bool Viewer = false);
 
 /// <summary>Identity-provider sign-in as the login screen needs it. Home: the page address it works from.</summary>
 public sealed record ApiSso(string? Name, bool Auto, string Home);
@@ -452,11 +452,11 @@ public sealed class ApiSsoSettings
 }
 
 /// <summary>POST /api/auth/login|setup reply.</summary>
-public sealed record ApiAuthToken(string Token, string User, bool Admin);
+public sealed record ApiAuthToken(string Token, string User, bool Admin, bool Viewer = false);
 
-/// <summary>GET /api/users: one account row. Cameras: the only ones it may see; null = all.</summary>
+/// <summary>GET /api/users: one account row. Cameras: the only ones it may see; null = all. Viewer: read-only.</summary>
 public sealed record ApiUserInfo(string Name, bool Admin, List<string>? Cameras = null,
-    string? SsoLogin = null, bool SsoLinked = false);
+    string? SsoLogin = null, bool SsoLinked = false, bool Viewer = false);
 
 /// <summary>GET /api/admin/rtsp-users: the config.json "users" names (passwords never leave the server).</summary>
 public sealed record ApiRtspUsers(bool Writable, bool RestartNeeded, List<string> Users);

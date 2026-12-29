@@ -601,7 +601,6 @@
  "Neolink.NET · Timeline": "Neolink.NET · Cronología",
  "Neolink.NET: back to the full camera wall": "Neolink.NET: volver al muro de cámaras completo",
  "Network": "Red",
- "New accounts are normal users: they can view and control cameras and review events, but cannot manage users or server settings. Each account keeps its own layout and filters.": "Las cuentas nuevas son usuarios normales: pueden ver y controlar cámaras y revisar eventos, pero no gestionar usuarios ni ajustes del servidor. Cada cuenta conserva su propia disposición y filtros.",
  "New admin password": "Nueva contraseña de administrador",
  "New footage (event clips, previews, thumbnails and 24/7 segments) is written encrypted (AES-256-GCM) so a stolen disk or a copied backup exposes nothing. Playback, seeking and exports work exactly as before; footage recorded before turning this on keeps playing unencrypted. Applies after a restart, to new recordings only. ⚠ The key is the server's <b>secret.key</b> in the state dir (or <b>NEOLINK_SECRET_KEY</b>); <b>back it up</b>: without it, encrypted footage is unrecoverable.": "Las grabaciones nuevas (clips de eventos, vistas previas, miniaturas y segmentos 24/7) se escriben cifradas (AES-256-GCM), de modo que un disco robado o una copia de seguridad no revelan nada. Reproducción, búsqueda y exportación funcionan como antes; lo grabado antes de activarlo sigue reproduciéndose sin cifrar. Se aplica tras un reinicio, solo a grabaciones nuevas. ⚠ La clave es la <b>secret.key</b> del servidor en el directorio de estado (o <b>NEOLINK_SECRET_KEY</b>); <b>haga copia de seguridad</b>: sin ella, las grabaciones cifradas son irrecuperables.",
  "Newer": "Más reciente",
@@ -1701,5 +1700,17 @@
  "Instant timeline scrubbing": "Desplazamiento instantáneo en la línea de tiempo",
  "A lightweight keyframe index is saved for instant preview while dragging the timeline (click to turn off)": "Se guarda un índice ligero de fotogramas clave para una vista previa instantánea al arrastrar la línea de tiempo (haga clic para desactivar)",
  "Save a lightweight keyframe index for instant preview while dragging the timeline": "Guardar un índice ligero de fotogramas clave para una vista previa instantánea al arrastrar la línea de tiempo",
- "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Guarda un fotograma clave del flujo secundario cada pocos segundos en un índice compacto para obtener una vista previa instantánea al arrastrar la línea de tiempo. Usa espacio adicional en disco, aproximadamente de 0,4 a 0,7 GB por cámara y día con un flujo secundario de 720p, y sigue la retención continua."
+ "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Guarda un fotograma clave del flujo secundario cada pocos segundos en un índice compacto para obtener una vista previa instantánea al arrastrar la línea de tiempo. Usa espacio adicional en disco, aproximadamente de 0,4 a 0,7 GB por cámara y día con un flujo secundario de 720p, y sigue la retención continua.",
+ "viewer": "espectador",
+ "User": "Usuario",
+ "Viewer (read-only)": "Espectador (solo lectura)",
+ "Role of {0}": "Rol de {0}",
+ "Role of the new account": "Rol de la cuenta nueva",
+ "cannot change the role": "no se puede cambiar el rol",
+ "A <b>user</b> can view and control cameras and review events, but cannot manage users or server settings. A <b>viewer</b> can only watch: live video, recordings, events and downloads, with no camera controls, talk, saving bookmarks or deleting. Each account keeps its own layout and filters.": "Un <b>usuario</b> puede ver y controlar las cámaras y revisar eventos, pero no gestionar usuarios ni la configuración del servidor. Un <b>espectador</b> solo puede mirar: vídeo en directo, grabaciones, eventos y descargas, sin controlar cámaras, hablar, guardar marcadores ni borrar. Cada cuenta conserva su propio diseño y sus filtros.",
+ "this account is read-only (viewer)": "esta cuenta es de solo lectura (espectador)",
+ "this account may not talk to this camera": "esta cuenta no puede hablar por esta cámara",
+ "If this recording is encrypted, someone with full access has to unlock it first.": "Si esta grabación está cifrada, alguien con acceso completo tiene que desbloquearla primero.",
+ "Jump to a saved moment": "Ir a un momento guardado",
+ "No moments saved yet.": "Aún no hay momentos guardados."
 }

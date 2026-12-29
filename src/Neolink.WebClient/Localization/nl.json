@@ -601,7 +601,6 @@
  "Neolink.NET · Timeline": "Neolink.NET · Tijdlijn",
  "Neolink.NET: back to the full camera wall": "Neolink.NET: terug naar de volledige camerawand",
  "Network": "Netwerk",
- "New accounts are normal users: they can view and control cameras and review events, but cannot manage users or server settings. Each account keeps its own layout and filters.": "Nieuwe accounts zijn gewone gebruikers: ze kunnen camera's bekijken en bedienen en gebeurtenissen doornemen, maar geen gebruikers of serverinstellingen beheren. Elk account behoudt zijn eigen indeling en filters.",
  "New admin password": "Nieuw beheerderswachtwoord",
  "New footage (event clips, previews, thumbnails and 24/7 segments) is written encrypted (AES-256-GCM) so a stolen disk or a copied backup exposes nothing. Playback, seeking and exports work exactly as before; footage recorded before turning this on keeps playing unencrypted. Applies after a restart, to new recordings only. ⚠ The key is the server's <b>secret.key</b> in the state dir (or <b>NEOLINK_SECRET_KEY</b>); <b>back it up</b>: without it, encrypted footage is unrecoverable.": "Nieuwe beelden (gebeurtenisclips, voorvertoningen, miniaturen en 24/7-segmenten) worden versleuteld weggeschreven (AES-256-GCM), zodat een gestolen schijf of gekopieerde back-up niets prijsgeeft. Afspelen, zoeken en exporteren werken precies als voorheen; beelden opgenomen vóór het inschakelen blijven onversleuteld afspeelbaar. Geldt na een herstart, alleen voor nieuwe opnamen. ⚠ De sleutel is de <b>secret.key</b> van de server in de statusmap (of <b>NEOLINK_SECRET_KEY</b>); <b>maak er een back-up van</b>: zonder die zijn versleutelde beelden onherstelbaar.",
  "Newer": "Nieuwer",
@@ -1701,5 +1700,17 @@
  "Instant timeline scrubbing": "Direct tijdlijn-scrubben",
  "A lightweight keyframe index is saved for instant preview while dragging the timeline (click to turn off)": "Er wordt een compacte keyframe-index opgeslagen voor directe weergave tijdens het slepen over de tijdlijn (klik om uit te schakelen)",
  "Save a lightweight keyframe index for instant preview while dragging the timeline": "Sla een compacte keyframe-index op voor directe weergave tijdens het slepen over de tijdlijn",
- "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Slaat elke paar seconden één keyframe van de substream op in een compacte sidecar-index voor directe beeldweergave tijdens het slepen over de tijdlijn. Gebruikt extra schijfruimte, ongeveer 0,4 tot 0,7 GB per camera per dag bij een 720p-substream, en volgt de bewaartermijn voor continu-opnames."
+ "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Slaat elke paar seconden één keyframe van de substream op in een compacte sidecar-index voor directe beeldweergave tijdens het slepen over de tijdlijn. Gebruikt extra schijfruimte, ongeveer 0,4 tot 0,7 GB per camera per dag bij een 720p-substream, en volgt de bewaartermijn voor continu-opnames.",
+ "viewer": "kijker",
+ "User": "Gebruiker",
+ "Viewer (read-only)": "Kijker (alleen bekijken)",
+ "Role of {0}": "Rol van {0}",
+ "Role of the new account": "Rol van het nieuwe account",
+ "cannot change the role": "rol kan niet worden gewijzigd",
+ "A <b>user</b> can view and control cameras and review events, but cannot manage users or server settings. A <b>viewer</b> can only watch: live video, recordings, events and downloads, with no camera controls, talk, saving bookmarks or deleting. Each account keeps its own layout and filters.": "Een <b>gebruiker</b> kan camera's bekijken en bedienen en gebeurtenissen nalopen, maar geen gebruikers of serverinstellingen beheren. Een <b>kijker</b> kan alleen kijken: live video, opnamen, gebeurtenissen en downloads, zonder camerabediening, praten, verwijderen of bladwijzers opslaan. Elk account houdt zijn eigen indeling en filters.",
+ "this account is read-only (viewer)": "dit account mag alleen bekijken (kijker)",
+ "this account may not talk to this camera": "dit account mag niet via deze camera spreken",
+ "If this recording is encrypted, someone with full access has to unlock it first.": "Als deze opname versleuteld is, moet iemand met volledige toegang die eerst ontgrendelen.",
+ "Jump to a saved moment": "Naar een opgeslagen moment springen",
+ "No moments saved yet.": "Nog geen momenten opgeslagen."
 }

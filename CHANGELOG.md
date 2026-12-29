@@ -9,11 +9,14 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 ### Added
 
 - **Opt-in instant timeline scrubbing.** A new per-camera *Instant timeline scrubbing* toggle under *Recording → Continuous (24/7)* (off by default, sub-stream cameras only) saves one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline.
+- **Viewer accounts that can only watch.** An account set to "Viewer (read-only)" under Users sees live video, recordings and events and can download them, but changes nothing (#95).
 
 ### Changed
 
 - **Clearer footage cards on the Monitor page.** Each camera shows its days of 24/7 footage and events as bars, with archived days in a lighter shade, so cameras are easy to compare.
 - **Timeline: Next event goes on to the newest footage after today's last event (#94),** about 20 seconds behind live.
+- **Two-way talk ends when the account signs out or loses the camera,** within a few seconds.
+- **A camera's AI scene note is shown to the admin only.** Servers without accounts show it as before.
 
 ### Fixed
 
@@ -21,12 +24,14 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **A damaged audio frame can no longer leave a camera without sound until a restart.**
 - **Home Assistant add-on: automatic MQTT turns TLS off again for a plain broker.** A TLS setting left over from another broker stopped the connection.
 - **The Events page shows a message when the server can't be reached,** instead of hanging on "Loading...", and recovers by itself.
+- **Server settings no longer shows a Recording tab that loads forever** to anyone but the admin, and the Language tab no longer says "Loading..." to them.
 - **The Timeline shows the right picture in the recording still being written.** The last minutes of today always played from the start of that file, and playback fell behind.
 - **New events appear on an open Timeline within a minute,** without a reload.
 - **Today's Timeline has footage right after midnight.** 24/7 recording starts a new file when the day changes, instead of finishing the old one under yesterday.
 - **Short recordings can be skipped through in the Home Assistant sidebar.** Finished videos under 4 MB always played from the start there.
 - **Deleted events no longer stay in search results** when a large delete is only partly accepted, and events the server kept stay visible.
 - **Reolink camera logins never go through a system proxy.**
+- **An account that could not be saved can be created again** once the disk is writable, instead of "already exists".
 - **Settings files with tokens and keys are private from the first byte written,** and still save on storage that refuses file permissions.
 - **Smaller fixes:** cameras can't be named `.` or `..`, folder fields holding only spaces count as empty, a camera's own event clips accept the RTSP login like other clips, odd numbers from a camera no longer fail a request, and the ingress path check is stricter.
 

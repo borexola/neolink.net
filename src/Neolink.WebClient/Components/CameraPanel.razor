@@ -1566,14 +1566,18 @@
                             </div>
                             @* Scene notes: what is ROUTINE in this camera's view. The
                                threat call (green/yellow/red) is mostly context, and this
-                               field is the model's only source of it. Saved on blur. *@
-                            <div class="control-row ai-context-row">
-                                <textarea class="ai-context" maxlength="500" rows="2"
-                                          placeholder="@T["Scene notes for the AI, e.g. 'faces the street, passing cars are routine; the white SUV belongs here'"]"
-                                          title="@T["Owner's notes sent with every event: tell the model what this camera watches and what counts as normal, so its descriptions and threat levels fit the scene"]"
-                                          value="@(_recording.AiContext ?? "")"
-                                          @onchange='e => SetRecordingAsync(aiContext: (string?)e.Value ?? "")'></textarea>
-                            </div>
+                               field is the model's only source of it. Saved on blur.
+                               The server gives it to the admin only, so nobody else gets the box. *@
+                            @if (IsAdmin && _noteLoaded)
+                            {
+                                <div class="control-row ai-context-row">
+                                    <textarea class="ai-context" maxlength="500" rows="2"
+                                              placeholder="@T["Scene notes for the AI, e.g. 'faces the street, passing cars are routine; the white SUV belongs here'"]"
+                                              title="@T["Owner's notes sent with every event: tell the model what this camera watches and what counts as normal, so its descriptions and threat levels fit the scene"]"
+                                              value="@(_recording.AiContext ?? "")"
+                                              @onchange='e => SetRecordingAsync(aiContext: (string?)e.Value ?? "")'></textarea>
+                                </div>
+                            }
                         }
                     }
                 }
@@ -3048,6 +3052,13 @@
             await LoadAsync();
             return;
         }
+        // The dialog can stay open while an admin signs in after someone else: read the note before showing it.
+        if (!IsAdmin) _noteLoaded = false;
+        else if (!_noteLoaded && !_loading && _recording is { } shown)
+        {
+            await LoadRecordingAsync();
+            if (_recording == null) (_recording, _noteLoaded) = (shown, false); // no answer: the tab stays, the next refresh asks again
+        }
         // The probe concluded "offline" but the wall's state feed now says the
         // camera is back: probe again, so an open panel grows its device tabs
         // without a close/reopen. Rate-limited: the wall refresh drives this,
@@ -3073,6 +3084,16 @@
     }
     private DateTime _lastAutoProbe;
     private DateTime _onlineSince;
+
+    // Whether _recording was read as an admin: only then is an empty note really empty, and safe to edit.
+    private bool _noteLoaded;
+
+    private async Task LoadRecordingAsync()
+    {
+        bool admin = IsAdmin;
+        _recording = await GetAsync<ApiRecordingSettings>("recording");
+        _noteLoaded = admin;
+    }
 
     private async Task LoadAsync()
     {
@@ -3125,7 +3146,7 @@
         // pure server state (retention, event-type filter), readable even while the
         // camera is offline. Fetch and render them FIRST so the panel is useful in a
         // few milliseconds instead of waiting on the camera's capability probe.
-        _recording = await GetAsync<ApiRecordingSettings>("recording"); // null when the server records nothing
+        await LoadRecordingAsync(); // null when the server records nothing
         if (_recording != null) _camTab = "recording";
         _loading = false;
         _probing = true;
@@ -3567,7 +3588,7 @@
             emailEvents, webhookEvents, sdFill, notifyTypes, scrub,
         };
         if (await PostAsync("recording", body))
-            _recording = await GetAsync<ApiRecordingSettings>("recording");
+            await LoadRecordingAsync();
     }
 
     /// <summary>Blank/invalid input clears the override (the API takes negative = clear).
@@ -3686,7 +3707,7 @@
         _retentionConfirm = null;
         _retentionInputKey++;
         // Snap the input back to what is actually stored.
-        _recording = await GetAsync<ApiRecordingSettings>("recording");
+        await LoadRecordingAsync();
     }
 
     private Task ToggleEventTypeAsync(string label)

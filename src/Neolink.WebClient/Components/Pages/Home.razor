@@ -167,6 +167,10 @@
         {
             <div class="notice error">@_error</div>
         }
+        else if (_cameras.Count == 0 && _authUser != null && !_authAdmin)
+        {
+            <div class="notice">@T["No cameras are configured."]</div>
+        }
         else if (_cameras.Count == 0)
         {
             <div class="notice">
@@ -246,8 +250,11 @@
                     {
                         <span class="cam-rec-badge" title="@T["Recording 24/7 to disk"]">● @T["REC"]</span>
                     }
-                    <button class="icon-btn solo-btn" title="@T["Camera settings & controls"]"
-                            @onclick="() => { _panelCamera = cam.Name; _sidebarOpen = false; }" @onclick:stopPropagation="true">@UiIcon.Render("gear", 16)</button>
+                    @if (!_authViewer)
+                    {
+                        <button class="icon-btn solo-btn" title="@T["Camera settings & controls"]"
+                                @onclick="() => { _panelCamera = cam.Name; _sidebarOpen = false; }" @onclick:stopPropagation="true">@UiIcon.Render("gear", 16)</button>
+                    }
                 </div>
                 <div class="cam-streams">
                     @* A stream chip is a LINK: it navigates to /cameras/{name}/{stream},
@@ -318,7 +325,7 @@
                     <span class="sidebar-user-id" title="@T.F("Signed in as {0}", _authUser)">
                         <span class="sidebar-user-icon">@UiIcon.Render(_authAdmin ? "shield" : "user", 14)</span>
                         <span class="sidebar-user-name">@_authUser</span>
-                        <span class="sidebar-user-role">@(_authAdmin ? T["admin"] : T["user"])</span>
+                        <span class="sidebar-user-role">@(_authAdmin ? T["admin"] : _authViewer ? T["viewer"] : T["user"])</span>
                     </span>
                     <button class="chip chip-off sidebar-signout" title="@T["Sign out"]" @onclick="LogoutAsync">@T["Sign out"]</button>
                 </div>
@@ -356,12 +363,15 @@
                                 <span class="rail-btn-dot" title="@T["Filters active"]"></span>
                             }
                         </button>
-                        <button class="rail-btn" title="@T["Dismiss all events (mark everything reviewed)"]" @onclick="DismissAllAsync">
-                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
-                                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>
-                            </svg>
-                        </button>
+                        @if (!_authViewer)
+                        {
+                            <button class="rail-btn" title="@T["Dismiss all events (mark everything reviewed)"]" @onclick="DismissAllAsync">
+                                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                                     stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>
+                                </svg>
+                            </button>
+                        }
                     </div>
                 </div>
                 @* Wrapper anchors the edge scroll arrows; JS (stripNavInit) toggles
@@ -402,8 +412,11 @@
                                 {
                                     <span class="event-live">● @T["REC"]</span>
                                 }
-                                <button class="icon-btn event-dismiss" title="@T["Dismiss (mark reviewed)"]"
-                                        @onclick="() => DismissAsync(ev)" @onclick:stopPropagation="true">✕</button>
+                                @if (!_authViewer)
+                                {
+                                    <button class="icon-btn event-dismiss" title="@T["Dismiss (mark reviewed)"]"
+                                            @onclick="() => DismissAsync(ev)" @onclick:stopPropagation="true">✕</button>
+                                }
                             </div>
                             <div class="event-meta">
                                 <span class="event-title">
@@ -538,7 +551,7 @@
             {
                 <span class="toolbar-version" title="@T["Neolink.NET server version"]">v@(_version)</span>
             }
-            @if (_emgError && _emgStatus != null && !_showServerSettings)
+            @if (_authAdmin && _emgError && _emgStatus != null && !_showServerSettings)
             {
                 @* The settings dialog owns the usual status line; without this the
                    toolbar's off switch would fail in complete silence. *@
@@ -605,8 +618,16 @@
         @if (_talkError != null)
         {
             <div class="perf-toast" role="status">
-                <span><b>@T["Two-way talk:"]</b> @_talkError</span>
+                <span><b>@T["Two-way talk:"]</b> @T[_talkError]</span>
                 <button class="chip" @onclick="() => _talkError = null">@T["Got it"]</button>
+            </div>
+        }
+
+        @if (_refusal != null)
+        {
+            <div class="perf-toast" role="status">
+                <span>@_refusal</span>
+                <button class="chip" @onclick="() => _refusal = null">@T["Got it"]</button>
             </div>
         }
 
@@ -748,11 +769,14 @@
                                 <span class="tile-privacy-icon">@UiIcon.Render("eye-off", 22)</span>
                                 <span>@T["suspended"]</span>
                                 <small>@T["not viewed or recorded here"]</small>
-                                <button type="button" class="tile-resume-btn"
-                                        title="@T.F("Resume {0} in Neolink.NET: viewing and recording start again", camera.Name)"
-                                        @onclick="() => ResumeCameraAsync(camera.Name)" @onclick:stopPropagation="true">
-                                    @UiIcon.Render("play", 12) @T["Resume"]
-                                </button>
+                                @if (!_authViewer)
+                                {
+                                    <button type="button" class="tile-resume-btn"
+                                            title="@T.F("Resume {0} in Neolink.NET: viewing and recording start again", camera.Name)"
+                                            @onclick="() => ResumeCameraAsync(camera.Name)" @onclick:stopPropagation="true">
+                                        @UiIcon.Render("play", 12) @T["Resume"]
+                                    </button>
+                                }
                             </div>
                         }
                         else if (camera is { Privacy: true })
@@ -841,7 +865,7 @@
                             <span class="tile-spacer"></span>
                             @* JS-owned (neolink.audioInit): shown only when the stream has audio *@
                             <button type="button" class="icon-btn" data-audio-toggle style="display:none"></button>
-                            @if (camera?.OnDemand != null)
+                            @if (camera?.OnDemand != null && !_authViewer)
                             {
                                 @* On every tile, not just the maximized one: recording on
                                    demand shouldn't require blowing the camera up first. *@
@@ -867,8 +891,8 @@
                             @* Always-on indicator while an on-demand clip records (any trigger:
                                UI button or HA switch). Counts down to the automatic stop; on the
                                maximized tile it doubles as the stop button (CSS gates clicks). *@
-                            <div class="clip-overlay" role="button"
-                                 title="@T["Recording a clip: stops by itself; click to stop now"]"
+                            <div class="clip-overlay @(_authViewer ? "clip-overlay-info" : "")" role="@(_authViewer ? null : "button")"
+                                 title="@(_authViewer ? null : T["Recording a clip: stops by itself; click to stop now"])"
                                  @onclick="() => ToggleClipAsync(camera!)"
                                  @onclick:stopPropagation="true" @ondblclick:stopPropagation="true">
                                 <span class="clip-overlay-dot"></span>
@@ -886,7 +910,7 @@
                                 <span class="talk-overlay-label">@(_talkPhase == "live" ? T["TALKING"] : T["CONNECTING…"])</span>
                             </div>
                         }
-                        @if (_maxIndex == index && slot.Camera != null)
+                        @if (_maxIndex == index && slot.Camera != null && (!_authViewer || DetectSurface()?.VideoId == $"vid-{index}"))
                         {
                             @* On-video camera rail: a quiet glass pill on the right edge,
                                directly under the zoom HUD (same look, same edge, the two
@@ -894,7 +918,7 @@
                                hold-to-pan pad flying out to the LEFT of the rail; the mic
                                starts/stops two-way talk; the gear opens the camera's
                                settings dialog (every camera has one, so the rail always
-                               renders on the maximized tile). Pointer events stop here so
+                               renders on the maximized tile, except for a viewer). Pointer events stop here so
                                holding an arrow never starts the digital-zoom drag. *@
                             var railCam = slot.Camera!;
                             <div class="cam-rail @(_ptzPadOpen || TalkActive(railCam) ? "open" : "")"
@@ -965,8 +989,11 @@
                                     {
                                         @BoxesButton
                                     }
-                                    <button class="cam-rail-btn" title="@T["Camera settings & controls"]"
-                                            @onclick="() => _panelCamera = railCam">@UiIcon.Render("gear", 14)</button>
+                                    @if (!_authViewer)
+                                    {
+                                        <button class="cam-rail-btn" title="@T["Camera settings & controls"]"
+                                                @onclick="() => _panelCamera = railCam">@UiIcon.Render("gear", 14)</button>
+                                    }
                                 </div>
                             </div>
                         }
@@ -982,7 +1009,7 @@
         </div>
     </main>
 
-    @if (_panelCamera != null)
+    @if (_panelCamera != null && !_authViewer)
     {
         <CameraPanel Server="@ApiBase" MediaServer="@_server" CameraName="@_panelCamera"
                      Camera="_cameras.FirstOrDefault(c => c.Name == _panelCamera)"
@@ -990,7 +1017,7 @@
                      CanEditRecording="@(!_authEnabled || _authAdmin)"
                      IsAdmin="@(!_authEnabled || _authAdmin)"
                      OnZoneSaved="DetectZones.Forget"
-                     OnClose="() => _panelCamera = null" />
+                     OnClose="CloseCameraPanelAsync" />
     }
 
     @if (_quickView is { Camera: not null } qv)
@@ -1035,11 +1062,14 @@
                         <span class="tile-privacy-icon">@UiIcon.Render("eye-off", 22)</span>
                         <span>@T["suspended"]</span>
                         <small>@T["not viewed or recorded here"]</small>
-                        <button type="button" class="tile-resume-btn"
-                                title="@T.F("Resume {0} in Neolink.NET: viewing and recording start again", qv.Camera)"
-                                @onclick="() => ResumeCameraAsync(qv.Camera!)" @onclick:stopPropagation="true">
-                            @UiIcon.Render("play", 12) @T["Resume"]
-                        </button>
+                        @if (!_authViewer)
+                        {
+                            <button type="button" class="tile-resume-btn"
+                                    title="@T.F("Resume {0} in Neolink.NET: viewing and recording start again", qv.Camera)"
+                                    @onclick="() => ResumeCameraAsync(qv.Camera!)" @onclick:stopPropagation="true">
+                                @UiIcon.Render("play", 12) @T["Resume"]
+                            </button>
+                        }
                     </div>
                 }
                 else if (qvCam is { Privacy: true })
@@ -1207,13 +1237,15 @@
            .quick-view and .event-player): staged edits must not be lost to a
            stray click, so only the header ✕ closes this panel. *@
         <div class="backdrop panel-backdrop"></div>
+        // Everyone but the admin has these three tabs only, whatever an earlier session left or still loads.
+        if (!_authAdmin && _settingsTab is not ("connection" or "alerts" or "language")) _settingsTab = "connection";
         @* Head and foot are pinned; only the sections scroll. The unsaved state
            lives in BOTH: a badge in the header and the save bar in the footer,
            so it can never scroll out of sight. *@
         <aside class="campanel auth-panel settings-panel settings-wide" role="dialog" aria-label="@T["Server settings"]">
             <div class="campanel-head">
                 <span class="campanel-title">🛠 @T["SERVER SETTINGS"]</span>
-                @if (_adminConfig != null && AdminPendingCount is var pend and > 0)
+                @if (_authAdmin && _adminConfig != null && AdminPendingCount is var pend and > 0)
                 {
                     <span class="unsaved-badge"
                           title="@T["Nothing is written until you click Save to config.json below. Closing this panel discards the changes."]">
@@ -1242,16 +1274,19 @@
                        server's, and a non-admin must be able to change their own. *@
                     <button class="settings-tab @(_settingsTab == "language" ? "active" : "")" role="tab"
                             @onclick='() => { _settingsTab = "language"; _langError = null; }'>@UiIcon.Render("globe", 13) @T["Language"]</button>
-                    @* Shown even with no recording section in config.json, that IS
-                       the off state, and the tab is where someone looks to turn it on. *@
-                    <button class="settings-tab @(_settingsTab == "recording" ? "active" : "")" role="tab"
-                            @onclick='() => _settingsTab = "recording"'>@UiIcon.Render("rec", 13) @T["Recording"]</button>
-                    @if (_adminHasMqtt)
+                    @if (_authAdmin)
+                    {
+                        @* Shown even with no recording section in config.json, that IS
+                           the off state, and the tab is where an admin looks to turn it on. *@
+                        <button class="settings-tab @(_settingsTab == "recording" ? "active" : "")" role="tab"
+                                @onclick='() => _settingsTab = "recording"'>@UiIcon.Render("rec", 13) @T["Recording"]</button>
+                    }
+                    @if (_authAdmin && _adminHasMqtt)
                     {
                         <button class="settings-tab @(_settingsTab == "mqtt" ? "active" : "")" role="tab"
                                 @onclick='() => _settingsTab = "mqtt"'>@UiIcon.Render("activity", 13) Home Assistant</button>
                     }
-                    @if (_notif != null)
+                    @if (_authAdmin && _notif != null)
                     {
                         <button class="settings-tab @(_settingsTab == "notifications" ? "active" : "")" role="tab"
                                 @onclick='() => _settingsTab = "notifications"'>
@@ -1262,7 +1297,7 @@
                             }
                         </button>
                     }
-                    @if (_ai != null)
+                    @if (_authAdmin && _ai != null)
                     {
                         <button class="settings-tab @(_settingsTab == "ai" ? "active" : "")" role="tab"
                                 @onclick='() => _settingsTab = "ai"'>
@@ -1273,7 +1308,7 @@
                             }
                         </button>
                     }
-                    @if (_emg != null)
+                    @if (_authAdmin && _emg != null)
                     {
                         <button class="settings-tab @(_settingsTab == "experimental" ? "active" : "")" role="tab"
                                 @onclick='() => _settingsTab = "experimental"'>
@@ -1300,19 +1335,22 @@
                             <div class="notice small">
                                 @((MarkupString)T["Where this page sends its API calls and pulls video from. <b>Leave it blank in normal setups</b>: the UI automatically talks to the server that served it. Set it only when this UI runs somewhere else than the Neolink.NET server (a dev build, a separately hosted copy) or you want this browser to control a <i>different</i> Neolink.NET instance, e.g. <code>http://192.168.1.10:8655</code>."])
                             </div>
-                            <div class="control-row"><span>@T["Two-way talk microphone"]</span>
-                                <select class="notif-input" @bind="_micId" @bind:after="MicChangedAsync">
-                                    <option value="">@T["System default"]</option>
-                                    @foreach (var m in _mics)
-                                    {
-                                        <option value="@m.Id">@m.Label</option>
-                                    }
-                                </select>
-                                <button class="chip" @onclick="RefreshMicsAsync">@T["Refresh"]</button>
-                            </div>
-                            <div class="notice small">
-                                @T["Which microphone two-way talk uses on this device. Pick one explicitly when the system default is not a real microphone (a headset amplifier, a virtual cable); talk streams silence from those. Refresh may ask for microphone permission: device names only show once it is granted."]
-                            </div>
+                            @if (!_authViewer)
+                            {
+                                <div class="control-row"><span>@T["Two-way talk microphone"]</span>
+                                    <select class="notif-input" @bind="_micId" @bind:after="MicChangedAsync">
+                                        <option value="">@T["System default"]</option>
+                                        @foreach (var m in _mics)
+                                        {
+                                            <option value="@m.Id">@m.Label</option>
+                                        }
+                                    </select>
+                                    <button class="chip" @onclick="RefreshMicsAsync">@T["Refresh"]</button>
+                                </div>
+                                <div class="notice small">
+                                    @T["Which microphone two-way talk uses on this device. Pick one explicitly when the system default is not a real microphone (a headset amplifier, a virtual cable); talk streams silence from those. Refresh may ask for microphone permission: device names only show once it is granted."]
+                                </div>
+                            }
                             <div class="campanel-divider"></div>
                             <div class="campanel-subtitle">@T["CONTROL CREDENTIALS (LEGACY)"]</div>
                             <div class="control-row"><span>@T["Username"]</span>
@@ -1430,6 +1468,11 @@
                                             }
                                             @if (!u.Admin)
                                             {
+                                                <select class="user-role" aria-label="@T.F("Role of {0}", u.Name)"
+                                                        @bind:get="@(u.Viewer ? "viewer" : "user")" @bind:set="v => SetUserViewerAsync(u.Name, v)">
+                                                    <option value="user">@T["User"]</option>
+                                                    <option value="viewer">@T["Viewer (read-only)"]</option>
+                                                </select>
                                                 <button class="chip @(_camsEditUser == u.Name ? "chip-active" : "")"
                                                         @onclick="() => EditUserCameras(u)">@T["cameras…"]</button>
                                             }
@@ -1478,10 +1521,14 @@
                                 <input class="user-pass-input" placeholder="@T["username"]" @bind="_newUserName" autocomplete="off" />
                                 <input class="user-pass-input" type="password" placeholder="@T["password (min 8)"]"
                                        @bind="_newUserPass" autocomplete="new-password" />
+                                <select class="user-role" aria-label="@T["Role of the new account"]" @bind="_newUserRole">
+                                    <option value="user">@T["User"]</option>
+                                    <option value="viewer">@T["Viewer (read-only)"]</option>
+                                </select>
                                 <button class="chip" @onclick="AddUserAsync">@T["add"]</button>
                             </div>
                             <div class="notice small">
-                                @T["New accounts are normal users: they can view and control cameras and review events, but cannot manage users or server settings. Each account keeps its own layout and filters."]
+                                @((MarkupString)T["A <b>user</b> can view and control cameras and review events, but cannot manage users or server settings. A <b>viewer</b> can only watch: live video, recordings, events and downloads, with no camera controls, talk, saving bookmarks or deleting. Each account keeps its own layout and filters."])
                             </div>
                             @if (_security != null)
                             {
@@ -1774,7 +1821,7 @@
                         </div>
                     }
 
-                    @if (_settingsTab is not ("connection" or "users" or "alerts" or "experimental") && _adminConfig == null)
+                    @if (_settingsTab is not ("connection" or "users" or "alerts" or "language" or "experimental") && _adminConfig == null)
                     {
                         @if (_adminError != null)
                         {
@@ -3564,7 +3611,7 @@
                 {
                     <span class="event-sub">✓ @T["reviewed"]</span>
                 }
-                else
+                else if (!_authViewer)
                 {
                     <span class="event-sub">@T["will be marked reviewed on close"]</span>
                 }
@@ -4857,6 +4904,7 @@
     private string? _authToken;
     private string? _authUser;
     private bool _authAdmin;
+    private bool _authViewer; // read-only account: every control that changes something is left out
     private bool _authEnabled;
     private bool _setupRequired;
     private bool _resetAvailable;
@@ -4886,6 +4934,7 @@
     private readonly List<ApiUserInfo> _uiUsers = new();
     private string _newUserName = "";
     private string _newUserPass = "";
+    private string _newUserRole = "user";
     private string? _usersError;
     private string? _pwEditUser;
     private string _pwEditPass = "";
@@ -5341,6 +5390,8 @@
             _resetAvailable = st.ResetAvailable;
             _authUser = st.User;
             _authAdmin = st.Admin;
+            _authViewer = st.Viewer;
+            if (st is { Viewer: true, User: not null }) await BecomeViewerAsync(st.User);
             _sso = st.Sso;
             _showLogin = _authEnabled && _authUser == null;
             await ApplyAccountLanguageAsync(st);
@@ -5350,6 +5401,70 @@
                 _showSetupPrompt = true;
         }
         catch { /* unreachable server: the camera fetch reports it */ }
+    }
+
+    private readonly SeenEvents _seen = new();
+    private readonly RoleChecks _roleChecks = new();
+    private string? _refusal; // why the server refused a write, once the role changed under this page
+
+    /// <summary>Looks at the role again; it can change while the page is open.</summary>
+    private async Task RefreshRoleAsync()
+    {
+        if (await _roleChecks.AskAsync(Http, ApiBase, () => _authToken) is not { } role
+            || role.Viewer == _authViewer || _bgStop) return;
+        if (role.Viewer)
+        {
+            if (_talkCamera != null) _talkError = ViewerAccount.TalkRefusal; // cut off here, before the server says so
+            await BecomeViewerAsync(role.User);
+        }
+        else
+        {
+            _authViewer = false;
+            _refusal = null;
+            ClearTalkRefusal();
+        }
+        await InvokeAsync(StateHasChanged);
+    }
+
+    /// <summary>The same without anyone waiting, so a server slow to answer holds nothing up.</summary>
+    private async Task CheckRoleAsync()
+    {
+        try { await RefreshRoleAsync(); }
+        catch { /* the page was left meanwhile */ }
+    }
+
+    private void ClearTalkRefusal()
+    {
+        if (_talkError == ViewerAccount.TalkRefusal) _talkError = null;
+    }
+
+    /// <summary>The account is a viewer from now on: closes what a viewer may not have open, so that it does
+    /// not come back with the role either, and loads what this account has opened.</summary>
+    private async Task BecomeViewerAsync(string user)
+    {
+        _authViewer = true;
+        _panelCamera = null;
+        _ptzPadOpen = _ptzPresetsOpen = false;
+        StopTalk();
+        await _seen.LoadAsync(JS, user);
+    }
+
+    /// <summary>After a control's request: a refusal because the account was made a viewer meanwhile is
+    /// shown, and the controls go away. Anything else stays as quiet as it was.</summary>
+    private async Task NoteRefusalAsync(HttpResponseMessage res)
+    {
+        if (res.StatusCode != System.Net.HttpStatusCode.Forbidden || string.IsNullOrEmpty(_authToken)) return;
+        var why = await ApiErrorAsync(res);
+        await RefreshRoleAsync();
+        if (_authViewer && why != null) _refusal = T[why];
+        await InvokeAsync(StateHasChanged);
+    }
+
+    /// <summary>The dialog shows its own refusals; closing it picks up a role that changed meanwhile.</summary>
+    private async Task CloseCameraPanelAsync()
+    {
+        _panelCamera = null;
+        if (!string.IsNullOrEmpty(_authToken)) await RefreshRoleAsync();
     }
 
     // ------------------------------------------------------------ UI language
@@ -5440,6 +5555,9 @@
         _authToken = tok.Token;
         _authUser = tok.User;
         _authAdmin = tok.Admin;
+        _authViewer = tok.Viewer;
+        _talkError = null; // it was about whoever was here before
+        if (tok.Viewer) await BecomeViewerAsync(tok.User);
         _authEnabled = true;
         _setupRequired = false;
         _showLogin = false;
@@ -5569,11 +5687,14 @@
 
     private async Task LogoutAsync()
     {
+        await EndTalkAsync(); // first: the server would end it as a refusal
         var tgCancel = CancelTelegramConnectAsync(); // built now, while the session can still sign it
         if (!_isShell) _ = SignOutOnServerAsync(tgCancel); // the desktop app keeps using its own session
         _authToken = null;
         _authUser = null;
-        _authAdmin = false;
+        _authAdmin = _authViewer = false;
+        _refusal = null;
+        ClearTalkRefusal();
         _emgArmed = false; // the badge is admin-only knowledge
         _showServerSettings = false; // admin tabs are gone with the session
         await JS.InvokeVoidAsync("neolink.lsSet", "neolink.auth", "");
@@ -5704,10 +5825,13 @@
     {
         _authToken = null;
         _authUser = null;
-        _authAdmin = false;
+        _authAdmin = _authViewer = false;
+        _refusal = null;
+        ClearTalkRefusal();
         _emgArmed = false; // the badge is admin-only knowledge
         _showServerSettings = false; // admin tabs are gone with the session
         _showLogin = true;
+        await EndTalkAsync();
         // Detach immediately instead of waiting for the next render: a hidden tab
         // renders to nobody, and audio must not outlive the session it was paid for.
         try { await ReconcilePlayersAsync(); }
@@ -5823,7 +5947,7 @@
     {
         _usersError = null;
         var req = ApiRequest(HttpMethod.Post, "/api/users");
-        req.Content = JsonContent.Create(new { username = _newUserName.Trim(), password = _newUserPass });
+        req.Content = JsonContent.Create(new { username = _newUserName.Trim(), password = _newUserPass, viewer = _newUserRole == "viewer" });
         using var res = await Http.SendAsync(req);
         if (!res.IsSuccessStatusCode)
         {
@@ -5832,7 +5956,26 @@
         }
         _newUserName = "";
         _newUserPass = "";
+        _newUserRole = "user";
         await LoadUsersAsync();
+    }
+
+    private async Task SetUserViewerAsync(string name, string? role)
+    {
+        string? error = null;
+        try
+        {
+            var req = ApiRequest(HttpMethod.Put, $"/api/users/{Uri.EscapeDataString(name)}/viewer");
+            req.Content = JsonContent.Create(new { viewer = role == "viewer" });
+            using var res = await Http.SendAsync(req);
+            if (!res.IsSuccessStatusCode) error = await ApiErrorAsync(res) ?? T["cannot change the role"];
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+        }
+        await LoadUsersAsync(); // the list shows what the server holds, refused or not
+        _usersError ??= error;
     }
 
     private async Task SetUserPasswordAsync(string name)
@@ -7332,8 +7475,13 @@
 
     // ------------------------------------------------------------ review-strip filters
 
+    /// <summary>Unreviewed, as this account sees it. A viewer cannot clear the strip for everyone, so theirs
+    /// drops what they opened and anything older than a day.</summary>
+    private bool AwaitsReview(ApiEvent e) =>
+        !e.Reviewed && (!_authViewer || (e.Start >= DateTime.UtcNow.AddDays(-1) && !_seen.Contains(e.Id)));
+
     /// <summary>The strip after the user's real-time filters (type + camera).</summary>
-    private IEnumerable<ApiEvent> StripEvents => _events.Where(e => !e.Reviewed
+    private IEnumerable<ApiEvent> StripEvents => _events.Where(e => AwaitsReview(e)
         && !_hiddenCams.Contains(e.Camera)
         && e.Labels.Any(l => !_hiddenTypes.Contains(l)));
 
@@ -7440,6 +7588,8 @@
                 catch { /* interop not ready: assume visible */ }
                 await RefreshCamerasAsync();
                 await RefreshEventsAsync();
+                // The role can change while the page just sits there; an admin's cannot.
+                if (!_pageHidden && !_authAdmin && !string.IsNullOrEmpty(_authToken)) _ = CheckRoleAsync();
                 await EvaluateBatteryTilesAsync();
                 await RefreshEmergencyArmedAsync();
                 await RefreshDetectIfNeededAsync();
@@ -7612,6 +7762,8 @@
             using var res = await Http.SendAsync(req);
             if (res.IsSuccessStatusCode)
                 await RefreshCamerasAsync(); // pick up the cleared suspended flag
+            else
+                await NoteRefusalAsync(res);
         }
         catch { /* transient: the next poll reflects the real state */ }
         finally
@@ -7623,6 +7775,7 @@
 
     private async Task ToggleClipAsync(ApiCamera cam)
     {
+        if (_authViewer) return; // the countdown on the tile is only an indicator then
         bool start = !ClipActive(cam.Name);
         // Optimistic flip so the button answers instantly; the response corrects it.
         if (start && cam.OnDemand is { } od)
@@ -7634,6 +7787,7 @@
             var req = ApiRequest(HttpMethod.Post, $"/api/cameras/{Uri.EscapeDataString(cam.Name)}/record");
             req.Content = JsonContent.Create(new { active = start });
             using var res = await Http.SendAsync(req);
+            await NoteRefusalAsync(res);
             if (res.IsSuccessStatusCode
                 && await res.Content.ReadFromJsonAsync<ApiOnDemand>() is { } state && state.Active)
                 _clipEnds[cam.Name] = DateTime.UtcNow.AddSeconds(state.RemainingSeconds);
@@ -8182,6 +8336,7 @@
 
     private async Task DismissAsync(ApiEvent ev)
     {
+        if (_authViewer) { await _seen.AddAsync(JS, ev.Id); return; }
         if (!await PostEventReviewAsync(ev, reviewed: true)) return;
         int i = _events.FindIndex(e => e.Id == ev.Id);
         if (i >= 0) _events[i] = _events[i] with { Reviewed = true };
@@ -8220,6 +8375,7 @@
                 _error = "Not authorized; set your credentials under server settings (⚙).";
                 return false;
             }
+            await NoteRefusalAsync(res);
             return res.IsSuccessStatusCode;
         }
         catch (Exception ex)
@@ -9008,7 +9164,7 @@
     private readonly Dictionary<string, bool> _talkCaps = new(StringComparer.OrdinalIgnoreCase);
 
     private bool TalkSupported(string? cam) =>
-        cam != null && _talkCaps.TryGetValue(cam, out var t) && t;
+        cam != null && !_authViewer && _talkCaps.TryGetValue(cam, out var t) && t;
 
     // ---- microphone choice (per device, localStorage, hardware is not an
     // account trait, so this never follows the account) ----
@@ -9050,7 +9206,7 @@
     private bool _ptzPadOpen;
 
     private bool PtzSupported(string? cam) =>
-        cam != null && _ptzCaps.TryGetValue(cam, out var p) && p;
+        cam != null && !_authViewer && _ptzCaps.TryGetValue(cam, out var p) && p;
 
     private async Task PtzMoveAsync(string cam, string command)
     {
@@ -9058,7 +9214,8 @@
         {
             var req = ApiRequest(HttpMethod.Post, $"/api/cameras/{Uri.EscapeDataString(cam)}/ptz");
             req.Content = JsonContent.Create(new { command, speed = 32f });
-            using var _ = await Http.SendAsync(req);
+            using var res = await Http.SendAsync(req);
+            await NoteRefusalAsync(res);
         }
         catch
         {
@@ -9103,7 +9260,8 @@
         {
             var req = ApiRequest(HttpMethod.Post, $"/api/cameras/{Uri.EscapeDataString(cam)}/ptzpreset");
             req.Content = JsonContent.Create(new { id });
-            using var _ = await Http.SendAsync(req);
+            using var res = await Http.SendAsync(req);
+            await NoteRefusalAsync(res);
             await Task.Delay(1500); // the highlight shows which preset the head is heading for
         }
         catch
@@ -9183,6 +9341,30 @@
         _ = JS.InvokeVoidAsync("neolink.talkStop");
     }
 
+    /// <summary>Hangs up along with the session, and waits for it, so the server has nothing left to refuse.</summary>
+    private async Task EndTalkAsync()
+    {
+        if (_talkCamera == null) return;
+        try { await JS.InvokeVoidAsync("neolink.talkStop"); }
+        catch { /* the browser is gone, and the microphone with it */ }
+    }
+
+    /// <summary>The server ended the talk. When it was the session that ended, the camera list answers 401 and
+    /// the sign-in screen says it all; otherwise the refusal is shown and the role looked at again.</summary>
+    private async Task TalkRefusedAsync()
+    {
+        var token = _authToken;
+        try
+        {
+            await RefreshCamerasAsync();
+            if (_bgStop || token != _authToken) return;
+            if (_talkCamera == null && _talkError == null) _talkError = ViewerAccount.TalkRefusal; // not over a talk started since
+            StateHasChanged();
+            await RefreshRoleAsync();
+        }
+        catch { /* the page was left meanwhile */ }
+    }
+
     /// <summary>Ends the talk session once its camera no longer has a talk surface
     /// (view restored, quick view closed, tile cleared...). One chokepoint, called
     /// after every render, instead of hooks in each state mutation.</summary>
@@ -9192,7 +9374,7 @@
         bool maxed = _maxIndex is int m && string.Equals(
             _slots.ElementAtOrDefault(m)?.Camera, _talkCamera, StringComparison.OrdinalIgnoreCase);
         bool quick = string.Equals(_quickView?.Camera, _talkCamera, StringComparison.OrdinalIgnoreCase);
-        if (!maxed && !quick) StopTalk();
+        if ((!maxed && !quick) || _authViewer) StopTalk();
     }
 
     private string? TalkUrl(string cam)
@@ -9231,9 +9413,16 @@
                     _ = JS.InvokeVoidAsync("neolink.unmute", videoId);
                 break;
             case "error":
-                _talkError = string.IsNullOrWhiteSpace(detail) ? T["could not start"] : detail;
                 _talkCamera = null;
                 _talkPhase = "off";
+                if (detail == ViewerAccount.TalkRefusal)
+                {
+                    _talkError = null; // an older message must not hide this one
+                    if (!string.IsNullOrEmpty(_authToken)) _ = TalkRefusedAsync();
+                    break;
+                }
+                _talkError = string.IsNullOrWhiteSpace(detail) ? T["could not start"] : detail;
+                if (!string.IsNullOrEmpty(_authToken)) _ = CheckRoleAsync(); // the account may have lost the right to talk
                 break;
             case "silent":
                 // The session stays live: this is a diagnosis, not a failure.

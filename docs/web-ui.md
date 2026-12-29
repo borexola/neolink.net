@@ -176,7 +176,22 @@ localhost, like two-way talk.
 Accounts live on the *Users* tab (admin): the admin manages users and
 passwords, and normal users view, control and review without touching server
 settings. Controls that stop recording (suspend, reboot, privacy mode, the
-camera's own SD recording) are the admin's. The same tab holds **sign-in protection**: an account locks for a
+camera's own SD recording) are the admin's.
+
+A **viewer (read-only)** account, chosen per user on the same tab, can only
+watch: live video, recordings, the Timeline, events, search, SD card
+recordings and downloads, plus its own layout and language. It has no camera
+controls, talk, settings, bookmark saving, reviewing or deleting, and the
+server refuses them too. It combines with a per-camera limit. The server
+applies a change at once; open pages show it within about ten seconds, the
+Timeline within a minute.
+
+RTSP logins are separate: the role and the camera limit do not cover the RTSP
+port, and without RTSP users anyone on the network can open the streams there.
+Versions before 1.2.10 do not know the role: going back makes viewers normal
+users, and they stay so after the next update.
+
+The same tab holds **sign-in protection**: an account locks for a
 set time after a set number of failed sign-ins (10 unless changed), and an
 address that keeps failing across accounts (password spraying) is blocked
 outright. The first-run setup switches it on; an install from before it

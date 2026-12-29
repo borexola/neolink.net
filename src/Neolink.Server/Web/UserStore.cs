@@ -4,6 +4,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Neolink.Web;
 
@@ -22,6 +23,12 @@ public sealed class UserRecord
     public Dictionary<string, string>? Pages { get; set; }
     /// <summary>The only cameras a normal user may see; null = all of them. Admins always see all.</summary>
     public List<string>? Cameras { get; set; }
+    /// <summary>Read-only account: watches and plays back, changes nothing. Written only when set.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Viewer { get; set; }
+    /// <summary>The viewer rules apply: never to an admin, whatever the file says.</summary>
+    [JsonIgnore]
+    public bool ReadOnly => Viewer && !Admin;
     /// <summary>The identity-provider username this account answers to; null = password sign-in only.</summary>
     public string? SsoLogin { get; set; }
     /// <summary>"issuer subject" of the provider identity that first signed in as <see cref="SsoLogin"/>.</summary>
@@ -229,7 +236,7 @@ public sealed class UserStore
     }
 
     /// <summary>Creates an account. The very first one becomes the admin.</summary>
-    public UserRecord Add(string name, string password, bool admin, string? language = null)
+    public UserRecord Add(string name, string password, bool admin, string? language = null, bool viewer = false)
     {
         ValidateName(name);
         ValidatePassword(password);
@@ -243,9 +250,15 @@ public sealed class UserStore
                 Hash = HashPassword(password),
                 Admin = admin,
                 Lang = language,
+                Viewer = viewer && !admin,
             };
             _users.Add(user);
-            SaveLocked();
+            try { SaveLocked(); }
+            catch
+            {
+                _users.Remove(user); // so that a retry can create it
+                throw;
+            }
             return user;
         }
     }
@@ -403,9 +416,9 @@ public sealed class UserStore
         }
     }
 
-    public List<(string Name, bool Admin, List<string>? Cameras, string? SsoLogin, bool SsoLinked)> List()
+    public List<(string Name, bool Admin, List<string>? Cameras, string? SsoLogin, bool SsoLinked, bool Viewer)> List()
     {
-        lock (_gate) return _users.Select(u => (u.Name, u.Admin, u.Cameras, u.SsoLogin, u.SsoPin != null)).ToList();
+        lock (_gate) return _users.Select(u => (u.Name, u.Admin, u.Cameras, u.SsoLogin, u.SsoPin != null, u.ReadOnly)).ToList();
     }
 
     /// <summary>Limits a normal user to these cameras (null = all); their open sessions follow at once.</summary>
@@ -418,6 +431,25 @@ public sealed class UserStore
             // A fresh list, never mutated after: requests read it without the lock.
             user.Cameras = cameras?.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             SaveLocked();
+            return true;
+        }
+    }
+
+    /// <summary>Makes a normal user read-only, or gives the full rights back; their open sessions follow at once.</summary>
+    public bool SetViewer(string name, bool viewer)
+    {
+        lock (_gate)
+        {
+            var user = Find(name);
+            if (user == null || user.Admin) return false;
+            if (user.Viewer == viewer) return true;
+            user.Viewer = viewer;
+            try { SaveLocked(); }
+            catch
+            {
+                user.Viewer = !viewer; // as the file still has it, so that a retry writes
+                throw;
+            }
             return true;
         }
     }

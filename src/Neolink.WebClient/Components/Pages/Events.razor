@@ -121,9 +121,12 @@
             {
                 <button class="chip" title="@T["Back to the rolling last 24 hours"]" @onclick="ClearRangeAsync">↺ 24h</button>
             }
-            <button class="chip @(_selectMode ? "chip-active" : "")"
-                    title="@(_selectMode ? T["Leave selection mode without deleting"] : T["Pick multiple events to delete at once"])"
-                    @onclick="ToggleSelectModeAsync">@UiIcon.Render("trash", 13) @T["Delete…"]</button>
+            @if (!_viewer)
+            {
+                <button class="chip @(_selectMode ? "chip-active" : "")"
+                        title="@(_selectMode ? T["Leave selection mode without deleting"] : T["Pick multiple events to delete at once"])"
+                        @onclick="ToggleSelectModeAsync">@UiIcon.Render("trash", 13) @T["Delete…"]</button>
+            }
             @* The sparkle only once a model is configured; a magnifier otherwise. *@
             <button class="chip ev-adv-btn @(_searchResults != null ? "chip-active" : "")"
                     title="@(_searchAi ? T["AI search is on: complex phrases use your local AI"] : T["AI is not configured: structured search only (type, camera, date)"])"
@@ -319,20 +322,27 @@
                     </div>
                     @* Encrypted recordings (Video Doorbell, Elite): the camera decrypts once
                        it has the password, which goes to the server in a POST body only. *@
-                    <div class="control-row row-inline">
-                        @if (!_sdUnlockOpen)
-                        {
-                            <button class="chip" title="@T["For cameras set to encrypt their SD recordings"]"
-                                    @onclick="() => _sdUnlockOpen = true">@UiIcon.Render("lock", 13) @T["Encrypted recording?"]</button>
-                        }
-                        else
-                        {
-                            <input class="ret-input" type="password" autocomplete="off"
-                                   placeholder="@T["recording password"]" @bind="_sdUnlockPassword" />
-                            <button class="chip" disabled="@string.IsNullOrEmpty(_sdUnlockPassword)"
-                                    @onclick="UnlockSdAsync">@T["Unlock"]</button>
-                        }
-                    </div>
+                    @if (_viewer)
+                    {
+                        <div class="notice small">@UiIcon.Render("lock", 13) @T["If this recording is encrypted, someone with full access has to unlock it first."]</div>
+                    }
+                    else
+                    {
+                        <div class="control-row row-inline">
+                            @if (!_sdUnlockOpen)
+                            {
+                                <button class="chip" title="@T["For cameras set to encrypt their SD recordings"]"
+                                        @onclick="() => _sdUnlockOpen = true">@UiIcon.Render("lock", 13) @T["Encrypted recording?"]</button>
+                            }
+                            else
+                            {
+                                <input class="ret-input" type="password" autocomplete="off"
+                                       placeholder="@T["recording password"]" @bind="_sdUnlockPassword" />
+                                <button class="chip" disabled="@string.IsNullOrEmpty(_sdUnlockPassword)"
+                                        @onclick="UnlockSdAsync">@T["Unlock"]</button>
+                            }
+                        </div>
+                    }
                 }
                 else
                 {
@@ -383,7 +393,7 @@
                         <div class="ev-day-head">@DayLabel(day.Key) <span class="event-day-count">@day.Count()</span></div>
                         @foreach (var ev in day)
                         {
-                            <div class="event-row @(ev.Reviewed ? "reviewed" : "") @(_selected?.Id == ev.Id ? "selected" : "") @(_selectMode && _selectedIds.Contains(ev.Id) ? "picked" : "")"
+                            <div class="event-row @(IsNew(ev) ? "" : "reviewed") @(_selected?.Id == ev.Id ? "selected" : "") @(_selectMode && _selectedIds.Contains(ev.Id) ? "picked" : "")"
                                  @key="ev.Id" role="listitem"
                                  title="@(_selectMode ? T["Click to select or deselect"] : T["Play this event"])"
                                  @onclick="() => RowClickAsync(ev)">
@@ -421,7 +431,7 @@
                                     </span>
                                     <span class="event-sub">@ev.Camera · @ev.Start.ToLocalTime().ToString("HH:mm:ss") · @Ago(ev.Start)</span>
                                 </div>
-                                @if (!ev.Reviewed)
+                                @if (IsNew(ev))
                                 {
                                     <span class="event-new-dot" title="@T["Unreviewed"]"></span>
                                 }
@@ -602,7 +612,7 @@
                         {
                             <span class="event-sub">✓ @T["reviewed"]</span>
                         }
-                        else
+                        else if (!_viewer)
                         {
                             <span class="event-sub">@T["marking as reviewed…"]</span>
                         }
@@ -635,7 +645,7 @@
                        value="@_searchQ" @oninput="e => _searchQ = (string?)e.Value ?? string.Empty" disabled="@_searchBusy" />
                 <div class="ev-adv-hint">
                     @T["Search in plain language: event type, camera, time and what happened."]
-                    @if (!_searchAi)
+                    @if (!_searchAi && !_viewer)
                     {
                         @(" ")@T["Configure a local AI model in the AI settings to unlock description-based matching."]
                     }
@@ -1367,12 +1377,14 @@
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
-            while (await timer.WaitForNextTickAsync(_pollCts.Token))
+            for (int tick = 1; await timer.WaitForNextTickAsync(_pollCts.Token); tick++)
             {
-                if (_sdMode || _showDelete || _delBusy || _advOpen || !_supported) continue;
                 bool hidden = false;
                 try { hidden = await JS.InvokeAsync<bool>("neolink.pageHidden"); } catch { }
                 if (hidden) continue; // nobody is looking; the first visible tick catches up
+                // The role can change while the page just sits there, on the SD card or in a dialog too.
+                if (tick % 2 == 0) _ = InvokeAsync(CheckRoleAsync);
+                if (_sdMode || _showDelete || _delBusy || _advOpen || !_supported) continue;
                 // The server was away: load everything again, which clears the message once it answers.
                 if (_pendingEventId != null || (_error != null && _error != EventGoneText))
                 {
@@ -1440,6 +1452,10 @@
                 return;
             }
             _supported = features.Events;
+            // Waited for once, before any event opens and is marked reviewed; after that nothing waits for it.
+            if (_roleAsked) _ = CheckRoleAsync();
+            else await LoadRoleAsync();
+            _roleAsked = true;
             if (!_supported) { _error = null; _loading = false; return; }
 
             if (_cameras.Count == 0) await LoadCamerasAsync(); // the first load may have failed
@@ -1737,6 +1753,12 @@
             using var res = await Http.SendAsync(req);
             if (!res.IsSuccessStatusCode)
             {
+                if (await IsViewerRefusalAsync(res))
+                {
+                    _sdNote = T[ViewerAccount.Refusal]; // beside the player: the list stays, a viewer may browse it
+                    _ = CheckRoleAsync();
+                    return;
+                }
                 _sdError = T.F("Request failed ({0})", (int)res.StatusCode);
                 return;
             }
@@ -1928,7 +1950,7 @@
         Source()
             // Search results are explicit intent: hidden-camera prefs never trim them.
             .Where(e => _searchResults != null || CamVisible(e.Camera))
-            .Where(e => _searchResults != null || !_unreviewedOnly || !e.Reviewed)
+            .Where(e => _searchResults != null || !_unreviewedOnly || IsNew(e))
             // Only rated events are subject to the threat filter: one with no AI
             // level yet (or ever) is not "at" a hidden level.
             .Where(e => _searchResults != null || e.AiLevel == null || !_hiddenLevels.Contains(e.AiLevel))
@@ -2259,6 +2281,11 @@
                 }
                 catch { /* not JSON: the status line is all we have */ }
                 _delServerError ??= $"{(int)res.StatusCode} {res.ReasonPhrase}";
+                if (res.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                {
+                    await LoadRoleAsync();
+                    _delServerError = T[_delServerError];
+                }
                 if (!estimate && deleted > 0)
                     _delServerError = T.F(
                         "{0}: {1} of the selected events were already deleted before this failure; the rest are untouched.",
@@ -2372,13 +2399,65 @@
         if (watched is { Reviewed: false }) await MarkReviewedAsync(watched);
     }
 
+    /// <summary>Not opened yet: by anyone, or for a viewer, who cannot mark it for the others, in this browser.</summary>
+    private bool IsNew(ApiEvent ev) => !ev.Reviewed && !(_viewer && _seen.Contains(ev.Id));
+
+    private bool _viewer; // read-only account: nothing here is reviewed, deleted or unlocked
+    private readonly SeenEvents _seen = new();
+
+    private readonly RoleChecks _roleChecks = new();
+    private bool _roleAsked;
+
+    private static async Task<bool> IsViewerRefusalAsync(HttpResponseMessage res)
+    {
+        if (res.StatusCode != System.Net.HttpStatusCode.Forbidden) return false;
+        try
+        {
+            return (await res.Content.ReadFromJsonAsync<JsonElement>()).TryGetProperty("error", out var e)
+                && e.GetString() == ViewerAccount.Refusal;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>LoadRoleAsync without anyone waiting, so a server slow to answer holds nothing up.</summary>
+    private async Task CheckRoleAsync()
+    {
+        try { await LoadRoleAsync(); }
+        catch { /* the page was left meanwhile */ }
+    }
+
+    /// <summary>Looks at the role again. Becoming a viewer closes what a viewer may not have open, except a
+    /// delete dialog still waiting for its answer: that is about to say why it was refused.</summary>
+    private async Task LoadRoleAsync()
+    {
+        if (await _roleChecks.AskAsync(Http, ApiBase, () => _token) is not { } role
+            || role.Viewer == _viewer || _pollCts.IsCancellationRequested) return;
+        _viewer = role.Viewer;
+        if (_viewer)
+        {
+            _selectMode = _sdUnlockOpen = false;
+            _selectedIds.Clear();
+            _sdUnlockPassword = "";
+            if (!_delBusy && !_deleting) _showDelete = false;
+            await _seen.LoadAsync(JS, role.User);
+        }
+        else if (_sdNote == T[ViewerAccount.Refusal]) _sdNote = null;
+        StateHasChanged();
+    }
+
     private async Task MarkReviewedAsync(ApiEvent ev)
     {
+        if (_viewer) { await _seen.AddAsync(JS, ev.Id); return; }
         try
         {
             var req = Req(HttpMethod.Post, $"/api/events/{Uri.EscapeDataString(ev.Id)}/review");
             req.Content = JsonContent.Create(new { reviewed = true });
             using var res = await Http.SendAsync(req);
+            if (res.StatusCode == System.Net.HttpStatusCode.Forbidden)
+            {
+                await LoadRoleAsync(); // made a viewer while the page was open
+                if (_viewer) await _seen.AddAsync(JS, ev.Id);
+            }
             if (!res.IsSuccessStatusCode) return;
         }
         catch { return; }

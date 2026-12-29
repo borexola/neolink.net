@@ -1219,19 +1219,19 @@ public static class SelfTest
         Test("camera clock: drift is fixed, zone and DST offsets are kept", () =>
         {
             var utc = new DateTime(2026, 10, 9, 18, 0, 0);
-            const int regina = 21600; // UTC-6, seconds west
-            Assert(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 12, 0, 5), utc, regina) == null, "in sync");
-            Assert(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 13, 0, 10), utc, regina) == null,
+            const int utcMinus6 = 21600; // seconds west
+            Assert(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 12, 0, 5), utc, utcMinus6) == null, "in sync");
+            Assert(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 13, 0, 10), utc, utcMinus6) == null,
                 "an hour off is the camera's own DST: left alone");
-            AssertEq(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 12, 0, 18), utc, regina),
+            AssertEq(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 12, 0, 18), utc, utcMinus6),
                 (DateTime?)new DateTime(2026, 10, 9, 12, 0, 0));
-            AssertEq(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 12, 7, 0), utc, regina),
+            AssertEq(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 12, 7, 0), utc, utcMinus6),
                 (DateTime?)new DateTime(2026, 10, 9, 12, 0, 0));
-            AssertEq(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 13, 9, 0), utc, regina),
+            AssertEq(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 13, 9, 0), utc, utcMinus6),
                 (DateTime?)new DateTime(2026, 10, 9, 13, 0, 0));
-            AssertEq(Streaming.CameraClock.Correction(new DateTime(2000, 1, 1, 0, 3, 0), utc, regina),
+            AssertEq(Streaming.CameraClock.Correction(new DateTime(2000, 1, 1, 0, 3, 0), utc, utcMinus6),
                 (DateTime?)new DateTime(2026, 10, 9, 12, 0, 0));
-            Assert(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 0, 0, 0), utc, regina) == null,
+            Assert(Streaming.CameraClock.Correction(new DateTime(2026, 10, 9, 0, 0, 0), utc, utcMinus6) == null,
                 "a plausible date many hours off is not guessed at");
         });
 
@@ -16813,6 +16813,382 @@ public static class SelfTest
                 cts.Cancel();
                 if (server != null) try { server.GetAwaiter().GetResult(); } catch { }
                 try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+        Test("viewer accounts: users.json, and what the flag survives", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                const string pw = "selftest-password";
+                var hash = Web.UserStore.HashPassword(pw);
+                var file = Path.Combine(dir, "users.json");
+                // A file from before the role, and an admin marked viewer by hand.
+                File.WriteAllText(file, $$"""{"secret":"c2VjcmV0","users":[{"name":"admin","hash":"{{hash}}","admin":true,"viewer":true},{"name":"alice","hash":"{{hash}}","admin":false}]}""");
+                var store = new Web.UserStore(dir);
+                bool Role(Web.UserStore s, string name) => s.List().Single(u => u.Name == name).Viewer;
+                Assert(store.Verify("alice", pw) != null && !Role(store, "alice"), "an old account is a normal user");
+                Assert(!Role(store, "admin") && store.Verify("admin", pw) is { ReadOnly: false }, "an admin is never a viewer, whatever the file says");
+                Assert(!store.SetViewer("admin", true) && !store.SetViewer("nobody", true), "only a normal account takes the role");
+                store.Add("bob", pw, admin: false);
+                Assert(!System.Text.Json.JsonDocument.Parse(File.ReadAllText(file)).RootElement.GetProperty("users")
+                    .EnumerateArray().Single(u => u.GetProperty("name").GetString() == "bob").TryGetProperty("viewer", out _),
+                    "a normal account's entry is written as before");
+                Assert(!store.Add("root2", pw, admin: true, viewer: true).ReadOnly, "nor can an admin be created as one");
+
+                Assert(store.SetViewer("alice", true) && store.Add("carol", pw, admin: false, viewer: true).ReadOnly, "set, and created as one");
+                void Kept(string after) => Assert(Role(store, "alice") && Role(new Web.UserStore(dir), "alice"), $"the role is lost after {after}");
+                Kept("a reload");
+                Assert(store.SetPassword("alice", "another password"), "password changed");
+                Kept("a password change");
+                store.SetCameras("alice", new List<string> { "yard" });
+                store.RenameCamera("yard", "garden");
+                Kept("a camera rename");
+                store.RenameCamera("garden", null);
+                Kept("a camera's deletion");
+                Assert(store.SetSsoLogin("alice", "alice@example.com"), "login set");
+                Kept("setting the SSO login");
+                Assert(store.ResolveSso("https://idp.example.com", "s-1", "alice@example.com") is { ReadOnly: true }, "an SSO session is read-only too");
+                Kept("the SSO pin");
+                store.SetSsoLogin("alice", null);
+                Kept("clearing the SSO login");
+                store.SetPassword("admin", "a reset password");
+                store.SetLanguage("alice", "de");
+                store.SetSettings("alice", "{}");
+                Kept("an admin password reset and own settings");
+                Assert(store.SetViewer("alice", false) && !Role(new Web.UserStore(dir), "alice"), "and it can be taken back");
+            }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        });
+
+        Test("accounts: a new account or role that could not be saved is taken back, and a retry writes it", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var file = Path.Combine(dir, "users.json");
+                var store = new Web.UserStore(dir);
+                store.Add("alice", "selftest-password", admin: false);
+                bool Role(Web.UserStore s) => s.List().Single(u => u.Name == "alice").Viewer;
+                foreach (var viewer in new[] { true, false })
+                {
+                    // A directory in the file's place fails the save on every system, for root too.
+                    File.Move(file, file + ".aside");
+                    Directory.CreateDirectory(file);
+                    bool threw = false;
+                    try { store.SetViewer("alice", viewer); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { threw = true; }
+                    Assert(threw, "the failed save is reported");
+                    Assert(Role(store) == !viewer, "the list shows the old role");
+                    Directory.Delete(file);
+                    File.Move(file + ".aside", file);
+                    Assert(Role(new Web.UserStore(dir)) == !viewer, "and so does the file");
+                    Assert(store.SetViewer("alice", viewer) && Role(store) == viewer, "the retry succeeds");
+                    Assert(Role(new Web.UserStore(dir)) == viewer, "and is still there after a restart");
+                }
+                File.Move(file, file + ".aside");
+                Directory.CreateDirectory(file);
+                bool refused = false;
+                try { store.Add("bob", "selftest-password", admin: false, viewer: true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { refused = true; }
+                Assert(refused && store.List().All(u => u.Name != "bob"), "an account that could not be saved is not listed");
+                Directory.Delete(file);
+                File.Move(file + ".aside", file);
+                store.Add("bob", "selftest-password", admin: false, viewer: true);
+                Assert(new Web.UserStore(dir).List().Single(u => u.Name == "bob").Viewer, "a retry creates it");
+            }
+            finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        });
+
+        Test("web api: a viewer watches and plays back, and every write route refuses it", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            const string evId = "yard~2026-01-05~101112-sf01", hiddenEv = "hall~2026-01-05~101112-sf02";
+            foreach (var (id, cam, folder) in new[] { (evId, "yard", "101112-sf01"), (hiddenEv, "hall", "101112-sf02") })
+            {
+                var evDir = Path.Combine(dir, "recordings", cam, "2026-01-05", "detections", folder);
+                Directory.CreateDirectory(evDir);
+                File.WriteAllText(Path.Combine(evDir, "event.json"),
+                    $$"""{"id":"{{id}}","camera":"{{cam}}","startUtc":"2026-01-05T10:11:12Z","endUtc":"2026-01-05T10:11:30Z","labels":["person"]}""");
+                File.WriteAllBytes(Path.Combine(evDir, "clip.mp4"), new byte[64]);
+            }
+            var segDir = Path.Combine(dir, "recordings", "yard", "2026-01-05", "continuous");
+            Directory.CreateDirectory(segDir);
+            File.WriteAllBytes(Path.Combine(segDir, "10-00-00.mp4"), FMp4.BuildInit(VideoCodec.H264,
+                new byte[] { 0x67, 0x42, 0xE0, 0x1F, 0xA0 }, new byte[] { 0x68, 0xCE, 0x38, 0x80 }, null, 640, 360));
+            File.WriteAllText(Path.Combine(dir, "config.json"), """{ "cameras": [ { "name": "yard", "address": "127.0.0.1:9" } ] }""");
+
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            try
+            {
+                int port = FreeTcpPort();
+                var store = new Recording.EventStore(Path.Combine(dir, "recordings"));
+                store.Load();
+                var users = new Web.UserStore(dir);
+                var protector = new Notifications.SecretProtector(dir);
+                var yard = new BackchannelStub("yard");
+                Web.WebCameraInfo Cam(Streaming.ICameraControl c) => new(c.CameraName,
+                    new List<Web.WebStreamInfo> { new("mainStream", $"/{c.CameraName}/mainStream", new Streaming.StreamHub(c.CameraName)) },
+                    c, PermittedUsers: null);
+                var cams = new[] { Cam(yard), Cam(new SnapStub("hall")) };
+                Microsoft.AspNetCore.Routing.EndpointDataSource? mapped = null;
+                // Every optional service is wired, so every route the server can have is mapped.
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = cams,
+                    Users = new Dictionary<string, string> { ["rtspuser"] = "rtsp pass" },
+                    RtspPort = 8654,
+                    Events = store,
+                    RecordingSettings = new Recording.RecordingSettings(dir),
+                    UserStore = users,
+                    Secrets = protector,
+                    Notifier = new Notifications.Notifier(new Notifications.NotificationStore(dir, protector), "selftest"),
+                    Ai = new Ai.AiStore(dir, protector),
+                    Emergency = new Notifications.EmergencyMode(new Notifications.EmergencyStore(dir),
+                        () => Array.Empty<Notifications.EmergencyCamera>()),
+                    CameraClock = new Streaming.CameraClockStore(dir),
+                    CameraState = new Web.CameraStateStore(dir),
+                    Detect = (new Detect.DetectStore(dir), new Detect.DetectAssets(dir, allowDownload: false)),
+                    Monitor = new Web.SystemMonitor(dir, null, () => 0),
+                    Logs = new Web.LogBuffer(),
+                    TalkEnabled = true,
+                    Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                    OnMapped = source => mapped = source,
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(20) };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+
+                (int Status, string Body) Send(string method, string path, string? token, string? json = null)
+                {
+                    using var req = new HttpRequestMessage(new HttpMethod(method), path);
+                    if (token != null) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    if (json != null) req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                    using var res = http.Send(req);
+                    return ((int)res.StatusCode, res.Content.ReadAsStringAsync().Result);
+                }
+                void Expect(int status, string method, string path, string? token, string? json = null)
+                {
+                    var (got, body) = Send(method, path, token, json);
+                    Assert(got == status, $"{method} {path}: expected {status}, got {got} {body}");
+                }
+                System.Text.Json.JsonElement Json(string path, string token) =>
+                    System.Text.Json.JsonDocument.Parse(Send("GET", path, token).Body).RootElement;
+                System.Net.WebSockets.ClientWebSocket Socket(string path, string? token, out int refused)
+                {
+                    var ws = new System.Net.WebSockets.ClientWebSocket();
+                    ws.Options.CollectHttpResponseDetails = true;
+                    var url = $"ws://127.0.0.1:{port}{path}" + (token == null ? "" : $"&token={Uri.EscapeDataString(token)}");
+                    try { ws.ConnectAsync(new Uri(url), CancellationToken.None).Wait(TimeSpan.FromSeconds(10)); }
+                    catch (AggregateException) { }
+                    refused = ws.State == System.Net.WebSockets.WebSocketState.Open ? 0 : (int)ws.HttpStatusCode;
+                    return ws;
+                }
+
+                // Without accounts nothing is refused: writes and talk work as they always did.
+                Expect(200, "POST", "/api/cameras/yard/led", null, """{"state":"open"}""");
+                using (var open = Socket("/api/talk?camera=yard", null, out int no)) AssertEq(no, 0);
+                const string note = "faces the street";
+                string Note(string? token) => System.Text.Json.JsonDocument.Parse(Send("GET", "/api/cameras/yard/recording", token).Body)
+                    .RootElement.GetProperty("aiContext").GetString()!;
+                Expect(200, "POST", "/api/cameras/yard/recording", null, $$"""{"aiContext":"{{note}}"}""");
+                AssertEq(Note(null), note);
+
+                const string pw = "selftest-password";
+                users.Add("admin", pw, admin: true);
+                users.Add("normal", pw, admin: false);
+                var login = PostJson(http, "/api/auth/login", $$"""{"username":"admin","password":"{{pw}}"}""");
+                var admin = login.GetProperty("token").GetString()!;
+                Expect(200, "POST", "/api/users", admin, $$"""{"username":"watcher","password":"{{pw}}","viewer":true}""");
+                string SignIn(string name) => PostJson(http, "/api/auth/login",
+                    $$"""{"username":"{{name}}","password":"{{pw}}"}""").GetProperty("token").GetString()!;
+                string normal = SignIn("normal"), viewer = SignIn("watcher");
+                bool ReplySaysViewer(string name) => PostJson(http, "/api/auth/login",
+                    $$"""{"username":"{{name}}","password":"{{pw}}"}""").GetProperty("viewer").GetBoolean();
+                Assert(ReplySaysViewer("watcher") && !ReplySaysViewer("normal") && !ReplySaysViewer("admin"), "the login reply names the role");
+                bool SaysViewer(string token) => Json("/api/auth/status", token).GetProperty("viewer").GetBoolean();
+                Assert(SaysViewer(viewer) && !SaysViewer(normal) && !SaysViewer(admin), "the sign-in state names the role");
+                Assert(Json("/api/users", admin).EnumerateArray().All(u =>
+                    u.GetProperty("viewer").GetBoolean() == (u.GetProperty("name").GetString() == "watcher")), "and so does the account list");
+
+                // Every route the server mapped, with every method that can write. New write routes land here by
+                // themselves; the two lists are spelled out so that widening them has to be deliberate.
+                string[] own = { "/api/me/language", "/api/me/settings", "/api/me/settings/{page}" };
+                string[] signIn = { "/api/auth/login", "/api/auth/logout", "/api/auth/setup", "/api/auth/reset-admin" };
+                var routes = mapped!.Endpoints.OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
+                    .Select(e => (Pattern: e.RoutePattern.RawText!,
+                        Methods: e.Metadata.GetMetadata<Microsoft.AspNetCore.Routing.IHttpMethodMetadata>()?.HttpMethods))
+                    .ToList();
+                bool Writes(IReadOnlyList<string>? methods) => methods == null || methods.Count == 0 || methods.Any(m => m is not ("GET" or "HEAD"));
+                var outside = routes.Where(r => Writes(r.Methods) && !r.Pattern.StartsWith("/api/", StringComparison.Ordinal)).ToList();
+                Assert(outside.Count == 0, $"a write route outside /api is not behind the sign-in: {string.Join(", ", outside)}");
+                var openRoutes = routes.Where(r => Writes(r.Methods) && r.Pattern.StartsWith("/api/auth/", StringComparison.Ordinal))
+                    .Select(r => r.Pattern).Except(signIn).ToList();
+                Assert(openRoutes.Count == 0, $"/api/auth is not behind the sign-in either: {string.Join(", ", openRoutes)}");
+                int walked = 0;
+                var leaks = new List<string>();
+                foreach (var pattern in routes.Select(r => r.Pattern).Distinct())
+                {
+                    // /api/auth/ is not behind the sign-in: its write routes were checked against the list above.
+                    if (!pattern.StartsWith("/api/", StringComparison.Ordinal) || pattern.StartsWith("/api/auth/", StringComparison.Ordinal)) continue;
+                    var path = System.Text.RegularExpressions.Regex.Replace(pattern, @"\{([^}]*)\}", m => m.Groups[1].Value switch
+                    {
+                        "name" or "camera" => pattern.StartsWith("/api/users/", StringComparison.Ordinal) ? "watcher" : "yard",
+                        "id" => Uri.EscapeDataString(evId),
+                        "date" => "2026-01-05",
+                        _ => "x",
+                    });
+                    foreach (var method in new[] { "POST", "PUT", "DELETE", "PATCH" })
+                    {
+                        if (method == "PUT" && own.Contains(pattern)) continue;
+                        walked++;
+                        var (status, body) = Send(method, path, viewer, "{}");
+                        if (status != 403 || !body.Contains("read-only", StringComparison.Ordinal)) leaks.Add($"{method} {pattern}: {status}");
+                    }
+                }
+                Assert(leaks.Count == 0, $"a viewer got through: {string.Join(", ", leaks)}");
+                int writeRoutes = routes.Count(r => Writes(r.Methods));
+                Assert(writeRoutes >= 70 && walked >= 400, $"too few routes were walked ({writeRoutes} write routes, {walked} requests): is one of the services not wired?");
+                // What only the admin may read. New /api/admin routes land here by themselves.
+                var adminReads = routes.Where(r => r.Methods?.Contains("GET") == true
+                        && r.Pattern.StartsWith("/api/admin/", StringComparison.Ordinal)).Select(r => r.Pattern)
+                    .Concat(new[] { "/api/users", "/api/system/viewers", "/api/background" }).ToList();
+                Assert(adminReads.Count >= 12, $"too few admin pages were found: {string.Join(", ", adminReads)}");
+                foreach (var path in adminReads)
+                {
+                    foreach (var who in new[] { viewer, normal }) Expect(403, "GET", path, who);
+                    Assert(Send("GET", path, admin).Status != 403, $"GET {path}: the admin is refused");
+                }
+                // No spelling of a path gets around it.
+                foreach (var odd in new[] { "/API/Cameras/yard/PTZ", "/api/cameras/yard/ptz/", "/api/cameras/yard/%70tz", "/api/me/settings/../../cameras/yard/ptz" })
+                    Expect(403, "POST", odd, viewer, """{"command":"left"}""");
+                Expect(403, "POST", $"/api/cameras/yard/reboot?token={Uri.EscapeDataString(viewer)}", null);
+                Assert(users.List().Count == 3 && users.List().Single(u => u.Name == "watcher").Viewer, "and nothing was changed");
+                Expect(403, "PUT", "/api/users/watcher/viewer", normal, """{"viewer":false}"""); // nor by a normal user
+                Expect(403, "PUT", "/api/users/normal/viewer", normal, """{"viewer":false}""");
+                Expect(400, "PUT", "/api/users/admin/viewer", admin, """{"viewer":true}""");
+                Expect(400, "PUT", "/api/users/normal/viewer", admin, "{}");
+
+                // What it may do.
+                var evPath = $"/api/events/{Uri.EscapeDataString(evId)}";
+                AssertEq(Json("/api/cameras", viewer).GetArrayLength(), 2);
+                AssertEq(Json("/api/events", viewer).GetArrayLength(), 2);
+                AssertEq(Json("/api/events/search?q=person", viewer).GetProperty("events").GetArrayLength(), 2);
+                foreach (var ok in new[] { evPath, evPath + "/clip", evPath + "/clip?dl=1", "/api/cameras/hall/snapshot",
+                             "/api/cameras/yard/capabilities", "/api/cameras/yard/recording", "/api/recordings/yard", "/api/recordings/yard/2026-01-05",
+                             "/api/recordings/yard/2026-01-05/10-00-00.mp4", "/api/recordings/yard/2026-01-05/export?from=00:00&to=23:59&estimate=1",
+                             "/api/recordings/yard/2026-01-05/export?from=00:00&to=23:59", "/api/bookmarks", "/api/me/settings" })
+                    Expect(200, "GET", ok, viewer);
+                Expect(200, "PUT", "/api/me/settings", viewer, """{"grid":4}""");
+                AssertEq(Json("/api/me/settings", viewer).GetProperty("grid").GetInt32(), 4);
+                Expect(200, "PUT", "/api/me/settings/events", viewer, """{"rate":2}""");
+                Expect(200, "PUT", "/api/me/language", viewer, """{"language":"de"}""");
+                using (var live = Socket("/api/stream?path=/yard/mainStream", viewer, out int no)) AssertEq(no, 0);
+                foreach (var path in new[] { "/api/talk?camera=yard", "/api/system/logs?x=1", "/api/features?x=1" }) // a socket goes both ways, on any route
+                    using (var ws = Socket(path, viewer, out int no)) AssertEq(no, 403);
+
+                // Once accounts exist the scene note for the AI is the admin's alone, and nobody else can blank it.
+                AssertEq(Note(admin), note);
+                AssertEq(Note(normal), "");
+                AssertEq(Note(viewer), "");
+                foreach (var who in new[] { normal, viewer })
+                    Expect(403, "POST", "/api/cameras/yard/recording", who, """{"aiContext":""}""");
+                Expect(200, "POST", "/api/cameras/yard/recording", admin, """{"events":true}"""); // another setting leaves it alone
+                AssertEq(Note(admin), note);
+                AssertEq(new Recording.RecordingSettings(dir).Get("yard").AiContext ?? "", note);
+
+                // A camera limit and the role add up.
+                Expect(200, "PUT", "/api/users/watcher/cameras", admin, """{"cameras":["yard"]}""");
+                AssertEq(Json("/api/cameras", viewer).GetArrayLength(), 1);
+                foreach (var hidden in new[] { "/api/cameras/hall/recording", "/api/recordings/hall", $"/api/events/{Uri.EscapeDataString(hiddenEv)}/clip" })
+                    Expect(404, "GET", hidden, viewer);
+                Expect(403, "POST", "/api/cameras/yard/ptz", viewer, """{"command":"left"}""");
+                Expect(403, "POST", "/api/cameras/hall/ptz", viewer, """{"command":"left"}""");
+
+                // The role changes under an open session, both ways, from the next request on.
+                Expect(403, "POST", evPath + "/review", viewer, """{"reviewed":true}""");
+                Expect(200, "PUT", "/api/users/watcher/viewer", admin, """{"viewer":false}""");
+                Assert(!SaysViewer(viewer), "the open session is a normal user's now");
+                Expect(200, "POST", evPath + "/review", viewer, """{"reviewed":true}""");
+                Expect(200, "PUT", "/api/users/watcher/viewer", admin, """{"viewer":true}""");
+                Expect(403, "POST", evPath + "/review", viewer, """{"reviewed":false}""");
+                Assert(Json(evPath, admin).GetProperty("reviewed").GetBoolean(), "the refused review changed nothing");
+
+                // Normal users and the admin are where they were.
+                foreach (var who in new[] { normal, admin })
+                {
+                    Expect(200, "POST", "/api/cameras/yard/led", who, """{"state":"open"}""");
+                    Expect(200, "POST", "/api/cameras/yard/ptz", who, """{"command":"left"}""");
+                    Expect(200, "POST", evPath + "/review", who, """{"reviewed":true}""");
+                }
+                Expect(200, "POST", "/api/cameras/yard/recording", admin, """{"events":true}""");
+                Expect(403, "POST", "/api/cameras/yard/recording", normal, """{"events":true}"""); // as before the role
+                Expect(403, "POST", "/api/users", normal, "{}");
+                // An RTSP login over Basic is not an account: snapshots answer as before.
+                using (var req = new HttpRequestMessage(HttpMethod.Get, "/api/cameras/hall/snapshot"))
+                {
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic",
+                        Convert.ToBase64String("rtspuser:rtsp pass"u8.ToArray()));
+                    using var res = http.Send(req);
+                    AssertEq((int)res.StatusCode, 200);
+                }
+
+                // Talking ends within seconds of the right to: made a viewer, the camera taken away, or signed out.
+                System.Net.WebSockets.ClientWebSocket Talk(string token)
+                {
+                    lock (yard.Received) yard.Received.Clear();
+                    var talk = Socket("/api/talk?camera=yard", token, out int no);
+                    AssertEq(no, 0);
+                    talk.SendAsync("""{"sampleRate":16000}"""u8.ToArray(), System.Net.WebSockets.WebSocketMessageType.Text, true, default).Wait();
+                    talk.SendAsync(new byte[320], System.Net.WebSockets.WebSocketMessageType.Binary, true, default).Wait();
+                    var heard = System.Diagnostics.Stopwatch.StartNew();
+                    while (heard.Elapsed < TimeSpan.FromSeconds(5)) { lock (yard.Received) if (yard.Received.Count == 320) break; Thread.Sleep(20); }
+                    lock (yard.Received) AssertEq(yard.Received.Count, 320);
+                    return talk;
+                }
+                void TalkEnds(string what, string change, string undo, string json, string undoJson)
+                {
+                    using var talk = Talk(normal);
+                    // It outlives several checks while nothing changes.
+                    var ended = talk.ReceiveAsync(new byte[256], CancellationToken.None);
+                    if (what == "made a viewer") Assert(!ended.Wait(TimeSpan.FromSeconds(7)), "a normal user keeps talking");
+                    Expect(200, "PUT", change, admin, json);
+                    Assert(ended.Wait(TimeSpan.FromSeconds(9)), $"{what}: the open talk ends");
+                    AssertEq(talk.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+                    Assert(talk.CloseStatusDescription is { Length: > 0 } and not "bye", "and says why");
+                    using (var again = Socket("/api/talk?camera=yard", normal, out int code)) AssertEq(code, what == "made a viewer" ? 403 : 404);
+                    Expect(200, "PUT", undo, admin, undoJson);
+                }
+                TalkEnds("made a viewer", "/api/users/normal/viewer", "/api/users/normal/viewer", """{"viewer":true}""", """{"viewer":false}""");
+                TalkEnds("the camera taken away", "/api/users/normal/cameras", "/api/users/normal/cameras", """{"cameras":["hall"]}""", """{"cameras":null}""");
+                var leaving = SignIn("normal");
+                using (var talk = Talk(leaving))
+                {
+                    var ended = talk.ReceiveAsync(new byte[256], CancellationToken.None);
+                    Expect(200, "POST", "/api/auth/logout", leaving);
+                    Assert(ended.Wait(TimeSpan.FromSeconds(9)), "signed out: the open talk ends");
+                    AssertEq(talk.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+                    using var again = Socket("/api/talk?camera=yard", leaving, out int code);
+                    AssertEq(code, 401);
+                }
+            }
+            finally
+            {
+                cts.Cancel();
+                try { server?.Wait(TimeSpan.FromSeconds(15)); } catch { }
+                try { Directory.Delete(dir, recursive: true); } catch { }
             }
         });
 
