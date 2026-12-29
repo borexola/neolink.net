@@ -381,8 +381,11 @@ public sealed class ScrubTrackWriter : IDisposable
     public void Enqueue(HubVideo v, IStreamHub hub, DateTime localNow)
     {
         if (_disposed || !v.Keyframe) return;
-        if (hub.Codec is not { } codec || hub.Sps is not { Length: > 0 } sps || hub.Pps is not { Length: > 0 } pps)
-            return;
+        // The keyframe's own parameters: at a resolution change the hub may already hold the next set.
+        var own = v.Params ?? (hub.Codec is { } hc && hub.Sps is { } hs && hub.Pps is { } hp
+            ? new VideoParams(hc, hs, hp, hub.Vps, hub.Width, hub.Height) : null);
+        if (own is not { Sps.Length: > 0, Pps.Length: > 0 }) return;
+        var codec = own.Codec;
 
         long tick = Environment.TickCount64;
         if (localNow.Date == _lastEnqueuedDay && _minIntervalMs > 0 && tick - _lastEnqueuedMs < _minIntervalMs)
@@ -409,7 +412,7 @@ public sealed class ScrubTrackWriter : IDisposable
         Interlocked.Add(ref _queuedBytes, sample.Length);
         try
         {
-            _queue.Add(new QueueItem(localNow, timeMs, codec, sps, pps, hub.Vps, hub.Width, hub.Height, sample));
+            _queue.Add(new QueueItem(localNow, timeMs, codec, own.Sps, own.Pps, own.Vps, own.Width, own.Height, sample));
         }
         catch (InvalidOperationException)
         {

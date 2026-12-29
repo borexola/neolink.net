@@ -1193,6 +1193,7 @@
             var cams = await GetJsonAsync<List<ApiCamera>>("/api/cameras");
             _cameras.Clear();
             _scrubCams.Clear();
+            _scrubCtxSig = null; // the list is read again: the page asks for every camera again
             if (cams != null)
             {
                 _cameras.AddRange(cams);
@@ -1532,6 +1533,19 @@
             // through it: zoomed in, the same pixel distance seeks far finer.
             _t = _viewStart + Math.Clamp(fraction, 0, 1) * _viewSpan;
             await SyncVideosAsync();
+            StateHasChanged();
+        });
+    }
+
+    /// <summary>During a drag that previews some cameras itself: the plain seek for the others.</summary>
+    [JSInvokable]
+    public async Task OnTimelineScrubRest(double fraction, string[] previewed)
+    {
+        await InvokeAsync(async () =>
+        {
+            if (!_scrubbing) return; // late, the drag is over: its last seek stands
+            _t = _viewStart + Math.Clamp(fraction, 0, 1) * _viewSpan;
+            await SyncVideosAsync(previewed);
             StateHasChanged();
         });
     }
@@ -2023,11 +2037,12 @@
     /// One batched interop call per tick: this runs twice a second while playing,
     /// so per-camera round trips would multiply with the wall size.
     /// </summary>
-    private async Task SyncVideosAsync()
+    private async Task SyncVideosAsync(string[]? previewed = null)
     {
         var entries = new List<object>();
         foreach (var cam in Included)
         {
+            if (previewed?.Contains(cam.Name, StringComparer.OrdinalIgnoreCase) == true) continue;
             var seg = SegmentAt(cam.Name);
             if (seg == null)
             {

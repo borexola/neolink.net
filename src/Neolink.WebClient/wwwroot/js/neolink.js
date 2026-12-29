@@ -983,6 +983,7 @@
         retryAt: 0, // after a failed or closed socket: no new one before this
         backoff: 0,
         onFail: null, // set by a drag: go on as a plain drag
+        onOpen: null, // set by a plain drag that waits for the socket: preview from here on
 
         hasWebCodecs() {
             return typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
@@ -1046,6 +1047,11 @@
         failed() {
             this.backoff = Math.min(60000, this.backoff ? this.backoff * 2 : 1000);
             this.retryAt = performance.now() + this.backoff;
+            this.onOpen = null;
+            this.toPlain();
+        },
+
+        toPlain() {
             const f = this.onFail;
             this.onFail = null;
             if (f) f();
@@ -1065,11 +1071,22 @@
             ws.binaryType = 'arraybuffer';
             this.ws = ws;
             this.wsReady = false;
+            // An upgrade nobody answers counts as a failure too.
+            const connectTimer = setTimeout(() => {
+                if (this.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+                this.ws = null;
+                try { ws.close(); } catch { }
+                this.failed();
+            }, 3000);
             ws.onopen = () => {
+                clearTimeout(connectTimer);
                 if (this.ws !== ws) return;
                 this.wsReady = true;
                 ws._good = setTimeout(() => { if (this.ws === ws) this.backoff = 0; }, 10000);
                 this.bumpIdle();
+                const f = this.onOpen;
+                this.onOpen = null;
+                if (f) f();
                 if (this.lastT != null) this.sendAll(this.lastT, true);
             };
             ws.onmessage = (ev) => {
@@ -1082,6 +1099,7 @@
                 }
             };
             ws.onclose = () => {
+                clearTimeout(connectTimer);
                 clearTimeout(ws._good);
                 if (this.ws === ws) {
                     this.ws = null;
@@ -1140,6 +1158,13 @@
             } catch { }
         },
 
+        // A shown tile that this drag does not preview.
+        hasRest() {
+            const mine = new Set(this.ctx.cameras.map(n => this.canvasAndTile(n).tile));
+            for (const t of document.querySelectorAll('.tl-tile')) if (!mine.has(t)) return true;
+            return false;
+        },
+
         canvasAndTile(camName) {
             const ids = this.camIds.get(camName);
             const canvas = document.getElementById(ids?.canvasId || ('tlc-' + encodeURIComponent(camName)));
@@ -1173,9 +1198,14 @@
 
         onText(msg) {
             if (!msg || !msg.camera) return;
-            if (msg.type === 'disabled') {
+            if (msg.type === 'denied' || msg.type === 'disabled') {
+                // Not this account's camera (any more), or its scrubbing was switched off: stop asking until the
+                // page's camera list is read again. Its tile follows the plain way from here.
+                const name = String(msg.camera).toLowerCase();
+                this.ctx.cameras = this.ctx.cameras.filter(n => n.toLowerCase() !== name);
                 const { tile } = this.canvasAndTile(msg.camera);
-                if (tile) tile.classList.remove('tl-scrub-active', 'tl-scrub-mse-active');
+                if (tile) this.clearTileHandoff(tile);
+                if (this.ctx.cameras.length === 0) this.toPlain();
                 return;
             }
             if (msg.type === 'gap') {
@@ -1488,6 +1518,8 @@
             this.handoffTimer = 0;
             this.dragging = false;
             this.lastT = null;
+            this.onOpen = null;
+            this.onFail = null;
             this.closeSocket();
             for (const st of this.cams.values()) {
                 if (st.wcDecoder) {
@@ -2333,6 +2365,7 @@
         tlSync(videoId, url, offset, playing, rate, muted, live) {
             const v = document.getElementById(videoId);
             if (!v) return 0;
+            if (tlScrub.dragging) playing = false; // a preview drag shows stills on every tile
             clearTimeout(v._tlRetry);
             v._tlArgs = [videoId, url, offset, playing, rate, muted, live];
             // Busy veil: while the player has no decodable picture under the
@@ -2549,14 +2582,8 @@
                 const pad = (v) => String(v).padStart(2, '0');
                 return `${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`;
             };
-            const updateAt = (e, forceWs) => {
-                if (tlPinching) return null;
-                const r = el.getBoundingClientRect();
-                if (r.width <= 0) return null;
-                const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-                const vs = parseFloat(el.dataset.vs || '0');
-                const span = parseFloat(el.dataset.vspan || '86400');
-                const t = Math.max(0, Math.min(86399.9, vs + f * span));
+            let painted = null; // where the preview drag last put the cursor
+            const paint = (f, t) => {
                 const tText = fmtTime(t);
 
                 const cur = document.getElementById('tl-cursor');
@@ -2575,9 +2602,30 @@
                 setText(document.getElementById('tl-clock'), tText);
                 const ov = document.getElementById('tl-ov-cursor');
                 if (ov) ov.style.left = ((t / 86400) * 100) + '%';
-
+            };
+            const updateAt = (e, forceWs) => {
+                if (tlPinching) return null;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0) return null;
+                const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+                const vs = parseFloat(el.dataset.vs || '0');
+                const span = parseFloat(el.dataset.vspan || '86400');
+                const t = Math.max(0, Math.min(86399.9, vs + f * span));
+                painted = [f, t];
+                paint(f, t);
                 tlScrub.sendAll(t, forceWs);
                 return f;
+            };
+            // In a preview drag the tiles that do not preview get beta's seek, at beta's pace.
+            const sendRest = (e) => {
+                const now = performance.now();
+                if (tlPinching || now - lastSent < 70 || !tlScrub.hasRest()) return;
+                lastSent = now;
+                const r = el.getBoundingClientRect();
+                const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+                // The page draws the cursor where that seek was; put it back under the pointer.
+                dotnetRef.invokeMethodAsync('OnTimelineScrubRest', f, tlScrub.ctx.cameras)
+                    .then(() => { if (tlScrub.dragging && painted) paint(painted[0], painted[1]); }).catch(() => { });
             };
             const down = (e) => {
                 if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -2597,36 +2645,54 @@
                     el.addEventListener('pointerup', up);
                     return;
                 }
+                try { el.setPointerCapture(e.pointerId); } catch { }
+                // A plain drag until the socket is open, and again when it fails: no drag waits for it.
+                // A release moments ago left the page in the preview state: it is taken over or ended here.
+                let previewing = !!tlScrub.handoffTimer;
                 clearTimeout(tlScrub.handoffTimer);
                 tlScrub.handoffTimer = 0;
-                tlScrub.dragging = true;
-                dotnetRef.invokeMethodAsync('OnTimelineScrubState', true).catch(() => { });
-                document.querySelectorAll('.tl-tile').forEach(t => {
-                    if (t._scrubHandoffCleanup) t._scrubHandoffCleanup();
-                    const v = t.querySelector('video:not(.tl-scrub-video)');
-                    if (v) {
-                        try { if (!v.paused) v.pause(); } catch { }
+                const preview = () => {
+                    previewing = true;
+                    tlScrub.onOpen = null;
+                    tlScrub.onFail = plain;
+                    tlScrub.dragging = true;
+                    dotnetRef.invokeMethodAsync('OnTimelineScrubState', true).catch(() => { });
+                    document.querySelectorAll('.tl-tile').forEach(t => {
+                        if (t._scrubHandoffCleanup) t._scrubHandoffCleanup();
+                        const v = t.querySelector('video:not(.tl-scrub-video)');
+                        if (v) {
+                            try { if (!v.paused) v.pause(); } catch { }
+                        }
+                    });
+                    updateAt(e, true);
+                    sendRest(e);
+                };
+                const plain = () => {
+                    if (previewing) {
+                        previewing = false;
+                        tlScrub.dragging = false;
+                        document.querySelectorAll('.tl-tile.tl-scrub-active, .tl-tile.tl-scrub-mse-active')
+                            .forEach(t => tlScrub.clearTileHandoff(t));
+                        dotnetRef.invokeMethodAsync('OnTimelineScrubState', false).catch(() => { });
                     }
-                });
-                try { el.setPointerCapture(e.pointerId); } catch { }
-                // The socket fails: the rest of this drag is a plain one.
-                let plain = false;
-                tlScrub.onFail = () => {
-                    plain = true;
-                    tlScrub.dragging = false;
-                    document.querySelectorAll('.tl-tile.tl-scrub-active, .tl-tile.tl-scrub-mse-active')
-                        .forEach(t => tlScrub.clearTileHandoff(t));
-                    dotnetRef.invokeMethodAsync('OnTimelineScrubState', false).catch(() => { });
+                    tlScrub.onFail = null;
+                    tlScrub.onOpen = tlScrub.usable() ? preview : null;
                     send(e, false);
                 };
-                updateAt(e, true);
-                const move = (ev) => { e = ev; if (plain) send(ev, false); else updateAt(ev, false); };
+                if (tlScrub.ensureSocket()) preview(); else plain();
+                const move = (ev) => {
+                    e = ev;
+                    if (!previewing) { send(ev, false); return; }
+                    updateAt(ev, false);
+                    sendRest(ev);
+                };
                 const up = (ev) => {
                     el.removeEventListener('pointermove', move);
                     el.removeEventListener('pointerup', up);
                     el.removeEventListener('pointercancel', up);
                     tlScrub.onFail = null;
-                    if (plain) { send(ev.type === 'pointercancel' ? e : ev, true); return; }
+                    tlScrub.onOpen = null;
+                    if (!previewing) { send(ev.type === 'pointercancel' ? e : ev, true); return; }
                     const f = updateAt(ev, true);
                     tlScrub.dragging = false;
                     if (f != null) {

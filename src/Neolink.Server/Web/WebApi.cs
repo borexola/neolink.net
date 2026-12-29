@@ -6353,6 +6353,9 @@ public static class WebApi
     private static bool IsScrubDate(string? s) => s is { Length: 10 }
         && DateTime.TryParseExact(s, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out _);
 
+    /// <summary>A camera name is also a folder name: nothing longer is a camera.</summary>
+    private const int MaxScrubCameraName = 255;
+
     private static async Task ScrubTimelineWebSocketAsync(WebSocket ws, ScrubTrackStore store,
         IReadOnlyList<WebCameraInfo> cameras, Func<string, bool> canSeeNow, Func<bool>? signedIn,
         Func<string, bool> scrubEnabled, CancellationToken appCt)
@@ -6381,6 +6384,30 @@ public static class WebApi
         string? Known(string? name) => string.IsNullOrWhiteSpace(name) ? null
             : cameras.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))?.Name;
 
+        // A camera the account may not see, or that does not exist, is refused on its own, by the name the page
+        // used: the page drops it and the socket stays for the rest. A session that ended closes the socket.
+        // An honest page is refused each of its cameras once at most: more names than that close the socket.
+        var denied = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var refusedNames = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        void Refuse(string cam)
+        {
+            if (signedIn?.Invoke() == false)
+            {
+                EndForAuth("signed out");
+                return;
+            }
+            if (refusedNames.TryAdd(cam, 0) && refusedNames.Count > cameras.Count + 16)
+            {
+                EndForAuth("too many cameras");
+                return;
+            }
+            requestedCams.TryRemove(cam, out _);
+            lastReqs.TryRemove(cam, out _);
+            pending.TryRemove(cam, out _);
+            denied[cam] = 0;
+            signal.Release();
+        }
+
         // Watch for sign-out or revoked camera access (mirrors WhileVisibleAsync on /api/stream).
         var accessWatch = Task.Run(async () =>
         {
@@ -6395,13 +6422,7 @@ public static class WebApi
                         return;
                     }
                     foreach (var cn in requestedCams.Keys)
-                    {
-                        if (!canSeeNow(cn))
-                        {
-                            EndForAuth("access revoked");
-                            return;
-                        }
-                    }
+                        if (!canSeeNow(cn)) Refuse(cn);
                 }
             }
             catch (OperationCanceledException) { }
@@ -6479,12 +6500,12 @@ public static class WebApi
                             && string.Equals(mp.GetString(), "mse", StringComparison.OrdinalIgnoreCase) ? "mse" : "webcodecs";
                         if (string.IsNullOrWhiteSpace(camera) || !IsScrubDate(date) || !double.IsFinite(t))
                             continue;
-                        if (!canSeeNow(camera))
+                        if (camera.Length > MaxScrubCameraName) continue; // no camera: not kept, not answered
+                        if (Known(camera) is not { } known || !canSeeNow(known))
                         {
-                            EndForAuth("access revoked");
-                            return;
+                            Refuse(camera);
+                            continue;
                         }
-                        if (Known(camera) is not { } known) continue; // no such camera: nothing to keep
                         var req = new ScrubWsRequest(known, date!, t, mode);
                         requestedCams.TryAdd(known, 0);
                         lastReqs[known] = req;
@@ -6513,10 +6534,18 @@ public static class WebApi
                 await signal.WaitAsync(ct).ConfigureAwait(false);
                 if (Volatile.Read(ref stopRequested)) break;
 
+                foreach (var dc in denied.Keys.ToList())
+                {
+                    if (!denied.TryRemove(dc, out _)) continue;
+                    states.Remove(dc);
+                    await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { type = "denied", camera = dc }),
+                        WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                }
+
                 foreach (var ik in pendingIdx.Keys.ToList())
                 {
                     if (!pendingIdx.TryRemove(ik, out var upd)) continue;
-                    if (!canSeeNow(upd.Camera)) { EndForAuth("access revoked"); return; }
+                    if (!canSeeNow(upd.Camera)) continue;
                     var idxJson = JsonSerializer.SerializeToUtf8Bytes(new
                     {
                         type = "index",
@@ -6532,8 +6561,7 @@ public static class WebApi
                 {
                     if (!pending.TryRemove(key, out var req)) continue;
                     var cam = cameras.FirstOrDefault(c => string.Equals(c.Name, req.Camera, StringComparison.OrdinalIgnoreCase));
-                    if (cam == null) continue;
-                    if (!canSeeNow(cam.Name)) { EndForAuth("access revoked"); return; }
+                    if (cam == null || !canSeeNow(cam.Name)) { Refuse(req.Camera); continue; }
 
                     string mode = string.Equals(req.Mode, "mse", StringComparison.OrdinalIgnoreCase) ? "mse" : "webcodecs";
                     states.TryGetValue(cam.Name, out var st);
@@ -6640,6 +6668,8 @@ public static class WebApi
                     BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(p), BitConverter.DoubleToInt64Bits(hit.TimeSeconds)); p += 8;
                     BinaryPrimitives.WriteUInt32LittleEndian(packet.AsSpan(p), seq); p += 4;
                     payload.CopyTo(packet, p);
+                    // Sending the config can wait on a slow page: the right to see is checked again before the picture goes.
+                    if (!canSeeNow(cam.Name)) { Refuse(req.Camera); continue; }
 
                     await ws.SendAsync(packet, WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
                 }

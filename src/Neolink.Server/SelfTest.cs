@@ -16895,6 +16895,70 @@ public static class SelfTest
             }
         });
 
+        Test("scrub track: a keyframe is stored with its own parameters, not the hub's", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var store = new Recording.EventStore(dir);
+                var scrubStore = new Recording.ScrubTrackStore(store);
+                var hub = new Streaming.StreamHub("pcam");
+                byte[] Idr(int len, byte fill)
+                {
+                    var nal = new byte[len];
+                    Array.Fill(nal, fill);
+                    nal[0] = 0x65;
+                    nal[1] = 0x80;
+                    return nal;
+                }
+                byte[] Au(params byte[][] nals)
+                {
+                    var ms = new MemoryStream();
+                    foreach (var n in nals) { ms.Write(new byte[] { 0, 0, 0, 1 }); ms.Write(n); }
+                    return ms.ToArray();
+                }
+                var spsA = Convert.FromBase64String("Z0LgH5Z0Cg/I");
+                var spsB = (byte[])spsA.Clone();
+                spsB[3] = 0x28; // another set: level 4.0
+                var pps = new byte[] { 0x68, 0xCE, 0x38, 0x80 };
+                var a = new Streaming.VideoParams(VideoCodec.H264, spsA, pps, null, 640, 360);
+                var b = new Streaming.VideoParams(VideoCodec.H264, spsB, pps, null, 1280, 720);
+                byte[] idrA = Idr(48, 0xA1), idrB = Idr(64, 0xB2);
+                // The hub is already on the second set when the first keyframe is written.
+                hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null, Au(spsB, pps, idrB)));
+                var day = new DateTime(2026, 12, 6, 10, 0, 0);
+                void Check(Recording.ScrubTrackStore from, string where)
+                {
+                    var fa = from.TryGetFrame("pcam", "2026-12-06", 10 * 3600);
+                    var fb = from.TryGetFrame("pcam", "2026-12-06", 10 * 3600 + 5.0);
+                    Assert(fa != null && fb != null, $"{where}: both keyframes are found");
+                    Assert(fa!.Sample.AsSpan(fa.Sample.Length - idrA.Length).SequenceEqual(idrA)
+                        && fb!.Sample.AsSpan(fb.Sample.Length - idrB.Length).SequenceEqual(idrB), $"{where}: each is its own picture");
+                    Assert(fa.Config.Width == 640 && fa.Config.Height == 360 && fa.Config.Description.AsSpan().IndexOf(spsA) >= 0,
+                        $"{where}: the first keyframe has the first set ({fa.Config.Width}x{fa.Config.Height})");
+                    Assert(fb!.Config.Width == 1280 && fb.Config.Height == 720 && fb.Config.Description.AsSpan().IndexOf(spsB) >= 0,
+                        $"{where}: the second keyframe has the second set ({fb.Config.Width}x{fb.Config.Height})");
+                }
+                using (var writer = new Recording.ScrubTrackWriter("pcam", store, scrubStore, minIntervalMs: 0))
+                {
+                    writer.Enqueue(new Streaming.HubVideo(1, Au(spsA, pps, idrA), true, 0, Params: a), hub, day);
+                    writer.Enqueue(new Streaming.HubVideo(2, Au(spsB, pps, idrB), true, 90000, Params: b), hub, day.AddSeconds(5));
+                    var deadline = DateTime.UtcNow.AddSeconds(5);
+                    while (DateTime.UtcNow < deadline
+                           && !(scrubStore.TryGetFrame("pcam", "2026-12-06", 10 * 3600 + 5.0) is { TimeSeconds: >= 10 * 3600 + 4.5 }))
+                        Thread.Sleep(20);
+                    Check(scrubStore, "open file");
+                }
+                Check(scrubStore, "closed file");
+                Check(new Recording.ScrubTrackStore(store), "read back from disk");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
         Test("web API: /api/timeline/scrub WebSocket (opt-in disabled, webcodecs, mse, gap)", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
@@ -17221,7 +17285,7 @@ public static class SelfTest
                     }
                     Assert(got429, "second concurrent scrub socket rejected with HTTP 429");
 
-                    // 2) Lost camera access closes the open socket via the 5s watcher
+                    // 2) Lost camera access refuses that camera via the 5s watcher; the socket stays open
                     var req = Encoding.UTF8.GetBytes("{\"camera\":\"apicam\",\"date\":\"2026-12-05\",\"t\":36000,\"mode\":\"webcodecs\"}");
                     ws1.SendAsync(req, System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
                     var buf = new byte[4096];
@@ -17231,10 +17295,23 @@ public static class SelfTest
                     users.SetCameras("viewer", new List<string> { "other" });
                     using var watchCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
                     watchCts.CancelAfter(TimeSpan.FromSeconds(8));
-                    var closed = ws1.ReceiveAsync(buf, watchCts.Token).GetAwaiter().GetResult();
-                    AssertEq(closed.MessageType, System.Net.WebSockets.WebSocketMessageType.Close);
-                    AssertEq(ws1.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+                    string NextText()
+                    {
+                        while (true)
+                        {
+                            var m = ws1.ReceiveAsync(buf, watchCts.Token).GetAwaiter().GetResult();
+                            Assert(m.MessageType != System.Net.WebSockets.WebSocketMessageType.Close, "a revoked camera does not close the socket");
+                            if (m.MessageType == System.Net.WebSockets.WebSocketMessageType.Text) return Encoding.UTF8.GetString(buf, 0, m.Count);
+                        }
+                    }
+                    string denied = NextText();
+                    Assert(denied.Contains("\"denied\"", StringComparison.Ordinal) && denied.Contains("apicam", StringComparison.Ordinal), $"the revoked camera is refused: {denied}");
+                    ws1.SendAsync(req, System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+                    denied = NextText();
+                    Assert(denied.Contains("\"denied\"", StringComparison.Ordinal), $"and asked again, refused again: {denied}");
+                    AssertEq(ws1.State, System.Net.WebSockets.WebSocketState.Open);
                 }
+                Web.WebApi.MaxScrubSockets = prevCap; // ws1's slot goes after the test's own close
 
                 // 3) Sign-out closes the socket
                 users.SetCameras("viewer", new List<string> { "apicam" });
@@ -18368,7 +18445,7 @@ public static class SelfTest
                 foreach (var c in new[] { "apicam", "hidecam" })
                     recSettings.Update(c, events: true, continuous: true, eventTypes: null, setEventTypes: false, scrub: true);
                 var users = new Web.UserStore(dir);
-                users.Add("boss", "secret123", admin: true);
+                var boss = users.Add("boss", "secret123", admin: true);
                 var watcher = users.Add("watcher", "secret123", admin: false, viewer: true);
                 users.SetCameras("watcher", new List<string> { "apicam" });
                 var token = users.IssueToken(watcher);
@@ -18413,6 +18490,51 @@ public static class SelfTest
                 var frame = ws.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
                 AssertEq(frame.MessageType, System.Net.WebSockets.WebSocketMessageType.Binary);
                 Ask("hidecam");
+                var refused = ws.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
+                AssertEq(refused.MessageType, System.Net.WebSockets.WebSocketMessageType.Text);
+                var refusal = Encoding.UTF8.GetString(buf, 0, refused.Count);
+                Assert(refusal.Contains("\"denied\"", StringComparison.Ordinal) && refusal.Contains("hidecam", StringComparison.Ordinal), $"a hidden camera is refused on its own: {refusal}");
+                AssertEq(ws.State, System.Net.WebSockets.WebSocketState.Open);
+                // A camera that does not exist looks the same, to this account and to one that sees every camera.
+                Ask("nocam");
+                var none = ws.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
+                AssertEq(Encoding.UTF8.GetString(buf, 0, none.Count), refusal.Replace("hidecam", "nocam"));
+                using (var all = new System.Net.WebSockets.ClientWebSocket())
+                {
+                    all.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/api/timeline/scrub?token={Uri.EscapeDataString(users.IssueToken(boss))}"), cts.Token).GetAwaiter().GetResult();
+                    all.SendAsync(Encoding.UTF8.GetBytes("{\"camera\":\"nocam\",\"date\":\"2026-12-05\",\"t\":36000,\"mode\":\"webcodecs\"}"),
+                        System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+                    var same = all.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
+                    AssertEq(Encoding.UTF8.GetString(buf, 0, same.Count), refusal.Replace("hidecam", "nocam"));
+                }
+                // A flood of made-up names, the replies left unread: a few are refused, then the socket is closed.
+                using (var flood = new System.Net.WebSockets.ClientWebSocket())
+                {
+                    flood.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/api/timeline/scrub?token={Uri.EscapeDataString(users.IssueToken(boss))}"), cts.Token).GetAwaiter().GetResult();
+                    void Name(string camera) => flood.SendAsync(Encoding.UTF8.GetBytes(
+                            $"{{\"camera\":\"{camera}\",\"date\":\"2026-12-05\",\"t\":36000}}"),
+                        System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
+                    Name(new string('n', 256)); // longer than a camera's name can be: no answer at all
+                    try { for (int i = 0; i < 2000; i++) Name($"made-up-{i}"); } catch (System.Net.WebSockets.WebSocketException) { }
+                    int refusals = 0;
+                    try
+                    {
+                        System.Net.WebSockets.WebSocketReceiveResult got;
+                        while ((got = flood.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult()).MessageType == System.Net.WebSockets.WebSocketMessageType.Text)
+                        {
+                            var said = Encoding.UTF8.GetString(buf, 0, got.Count);
+                            Assert(said.Contains("\"denied\"", StringComparison.Ordinal) && said.Contains("made-up-", StringComparison.Ordinal), $"only made-up names are refused: {said}");
+                            refusals++;
+                        }
+                        AssertEq(flood.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+                    }
+                    catch (System.Net.WebSockets.WebSocketException) { } // closed under the rest of the flood
+                    Assert(flood.State != System.Net.WebSockets.WebSocketState.Open, "the socket is closed");
+                    Assert(refusals <= 2 + 16, $"no more refusals than the server has cameras, and a few ({refusals})");
+                }
+                // A session that ended still closes the socket.
+                users.RevokeToken(token);
+                Ask("apicam");
                 var closed = ws.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
                 AssertEq(closed.MessageType, System.Net.WebSockets.WebSocketMessageType.Close);
                 AssertEq(ws.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
