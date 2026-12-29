@@ -737,6 +737,9 @@
         lastSendAt: 0,
         lastT: null,
         cams: new Map(),
+        retryAt: 0, // after a failed or closed socket: no new one before this
+        backoff: 0,
+        onFail: null, // set by a drag: go on as a plain drag
 
         hasWebCodecs() {
             return typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
@@ -792,8 +795,22 @@
             this.idleTimer = setTimeout(() => this.closeSocket(), 60000);
         },
 
+        usable() {
+            return this.ctx.cameras.length > 0 && performance.now() >= this.retryAt;
+        },
+
+        // Any failure looks alike to a page (no HTTP status): wait, longer each time.
+        failed() {
+            this.backoff = Math.min(60000, this.backoff ? this.backoff * 2 : 1000);
+            this.retryAt = performance.now() + this.backoff;
+            const f = this.onFail;
+            this.onFail = null;
+            if (f) f();
+        },
+
         ensureSocket() {
             if (!this.ctx.date || !this.ctx.cameras?.length) return false;
+            if (performance.now() < this.retryAt) return false;
             const url = this.buildWsUrl();
             if (this.ws && this.wsUrl === url && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
                 this.bumpIdle();
@@ -808,6 +825,7 @@
             ws.onopen = () => {
                 if (this.ws !== ws) return;
                 this.wsReady = true;
+                ws._good = setTimeout(() => { if (this.ws === ws) this.backoff = 0; }, 10000);
                 this.bumpIdle();
                 if (this.lastT != null) this.sendAll(this.lastT, true);
             };
@@ -821,10 +839,12 @@
                 }
             };
             ws.onclose = () => {
+                clearTimeout(ws._good);
                 if (this.ws === ws) {
                     this.ws = null;
                     this.wsReady = false;
                     this.resetConfigIds();
+                    this.failed();
                 }
             };
             ws.onerror = () => {
@@ -2100,6 +2120,7 @@
             if (!v.muted && v.volume !== 1) v.volume = 1;
             if (!url) {
                 busy(false);
+                if (tile && !tlScrub.dragging) tlScrub.clearTileHandoff(tile);
                 delete v.dataset.tlUrl;
                 if (v.getAttribute('src')) { v.removeAttribute('src'); try { v.load(); } catch { } }
                 return 0;
@@ -2305,7 +2326,7 @@
                 if (e.target.closest('.tl-overview')) return; // the day strip pans, never scrubs
                 if (e.target.closest('.tl-bm')) return; // a bookmark ribbon click jumps (Blazor), never scrubs
                 e.preventDefault();
-                if (tlScrub.ctx.cameras.length === 0) {
+                if (!tlScrub.usable()) {
                     try { el.setPointerCapture(e.pointerId); } catch { }
                     send(e, false);
                     const move = (ev) => send(ev, false);
@@ -2330,12 +2351,24 @@
                     }
                 });
                 try { el.setPointerCapture(e.pointerId); } catch { }
+                // The socket fails: the rest of this drag is a plain one.
+                let plain = false;
+                tlScrub.onFail = () => {
+                    plain = true;
+                    tlScrub.dragging = false;
+                    document.querySelectorAll('.tl-tile.tl-scrub-active, .tl-tile.tl-scrub-mse-active')
+                        .forEach(t => tlScrub.clearTileHandoff(t));
+                    dotnetRef.invokeMethodAsync('OnTimelineScrubState', false).catch(() => { });
+                    send(e, false);
+                };
                 updateAt(e, true);
-                const move = (ev) => updateAt(ev, false);
+                const move = (ev) => { e = ev; if (plain) send(ev, false); else updateAt(ev, false); };
                 const up = (ev) => {
                     el.removeEventListener('pointermove', move);
                     el.removeEventListener('pointerup', up);
                     el.removeEventListener('pointercancel', up);
+                    tlScrub.onFail = null;
+                    if (plain) { send(ev.type === 'pointercancel' ? e : ev, true); return; }
                     const f = updateAt(ev, true);
                     tlScrub.dragging = false;
                     if (f != null) {

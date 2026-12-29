@@ -658,7 +658,6 @@ public sealed class ScrubTrackStore
         if (!DateTime.TryParseExact(date, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out _))
             return new ScrubIndexUpdate(camera, date, 100, true);
 
-        string? activePath = _writers.TryGetValue(camera, out var w) ? w.ActivePath : null;
         string cacheKey = $"{camera}|{date}";
         var now = Environment.TickCount64;
 
@@ -675,7 +674,7 @@ public sealed class ScrubTrackStore
             }
         }
 
-        var (files, sig) = ListAndSignature(camera, date, activePath);
+        var (files, sig) = ListAndSignature(camera, date);
         if (files.Count == 0)
             return new ScrubIndexUpdate(camera, date, 100, true);
 
@@ -711,11 +710,9 @@ public sealed class ScrubTrackStore
         uint targetMs = (uint)Math.Clamp((long)Math.Round(timeSeconds * 1000.0), 0, 86_399_999);
         uint maxDistMs = (uint)Math.Clamp((long)Math.Round(maxDistanceSeconds * 1000.0), 0, 86_400_000);
 
-        string? activePath = null;
         ScrubFrameResult? liveHit = null;
         if (_writers.TryGetValue(camera, out var writer))
         {
-            activePath = writer.ActivePath;
             if (writer.TryFindLiveFrame(date, targetMs, maxDistMs, out var live) && live != null)
             {
                 liveHit = live;
@@ -724,7 +721,7 @@ public sealed class ScrubTrackStore
             }
         }
 
-        var closed = TryReadFromScrubFiles(camera, date, activePath, targetMs, maxDistMs, allowAsyncBuild);
+        var closed = TryReadFromScrubFiles(camera, date, targetMs, maxDistMs, allowAsyncBuild);
         if (closed.Indexing)
         {
             // Serve nearby live frame while closed files index in the background.
@@ -744,10 +741,12 @@ public sealed class ScrubTrackStore
     }
 
     private (List<(string Path, long Length, long MtimeTicks)> Files, string Signature) ListAndSignature(
-        string camera, string date, string? excludePath)
+        string camera, string date)
     {
-        var raw = _events.ListScrubFiles(camera, date)
-            .Where(p => excludePath == null || !string.Equals(p, excludePath, StringComparison.OrdinalIgnoreCase));
+        var listed = _events.ListScrubFiles(camera, date);
+        // The open file is read after the listing: one created in between is then still left out.
+        string? excludePath = _writers.TryGetValue(camera, out var w) ? w.ActivePath : null;
+        var raw = listed.Where(p => excludePath == null || !string.Equals(p, excludePath, StringComparison.OrdinalIgnoreCase));
         var files = new List<(string Path, long Length, long MtimeTicks)>();
         var sigBuilder = new StringBuilder();
         foreach (var f in raw)
@@ -766,7 +765,7 @@ public sealed class ScrubTrackStore
         return (files, sigBuilder.ToString());
     }
 
-    private ScrubLookupResult TryReadFromScrubFiles(string camera, string date, string? excludePath,
+    private ScrubLookupResult TryReadFromScrubFiles(string camera, string date,
         uint targetMs, uint maxDistMs, bool allowAsyncBuild)
     {
         var cacheKey = $"{camera}|{date}";
@@ -792,7 +791,7 @@ public sealed class ScrubTrackStore
 
         if (day == null)
         {
-            var (files, sig) = ListAndSignature(camera, date, excludePath);
+            var (files, sig) = ListAndSignature(camera, date);
             if (files.Count == 0)
                 return new ScrubLookupResult(null, false, 100);
 

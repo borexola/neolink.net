@@ -5410,9 +5410,10 @@ public static class WebApi
                 ctx.Response.StatusCode = 404;
                 return;
             }
-            if (Interlocked.Increment(ref _openScrubSockets) > MaxScrubSockets)
+            // Per account; without accounts only the overall cap (behind ingress every browser has one address).
+            var slotKey = ctx.Items["authUser"] is UserRecord su ? su.Name : null;
+            if (!TakeScrubSlot(slotKey))
             {
-                Interlocked.Decrement(ref _openScrubSockets);
                 ctx.Response.StatusCode = 429;
                 await ctx.Response.WriteAsync("Too many scrub connections");
                 return;
@@ -5440,7 +5441,7 @@ public static class WebApi
             }
             finally
             {
-                Interlocked.Decrement(ref _openScrubSockets);
+                ReleaseScrubSlot(slotKey);
             }
         });
 
@@ -6004,7 +6005,34 @@ public static class WebApi
     /// <summary>Upper bound on concurrent /api/timeline/scrub WebSocket connections.
     /// Mutable for the selftest only.</summary>
     internal static int MaxScrubSockets = 16;
+    /// <summary>Per account; mutable for the selftest only.</summary>
+    internal static int MaxScrubSocketsPerAccount = 4;
     private static int _openScrubSockets;
+    private static readonly Dictionary<string, int> _scrubSocketsByKey = new(StringComparer.OrdinalIgnoreCase);
+
+    private static bool TakeScrubSlot(string? key)
+    {
+        lock (_scrubSocketsByKey)
+        {
+            int n = 0;
+            if (_openScrubSockets >= MaxScrubSockets
+                || (key != null && _scrubSocketsByKey.TryGetValue(key, out n) && n >= MaxScrubSocketsPerAccount)) return false;
+            if (key != null) _scrubSocketsByKey[key] = n + 1;
+            _openScrubSockets++;
+            return true;
+        }
+    }
+
+    private static void ReleaseScrubSlot(string? key)
+    {
+        lock (_scrubSocketsByKey)
+        {
+            _openScrubSockets--;
+            if (key == null) return;
+            if (_scrubSocketsByKey.TryGetValue(key, out var n) && n > 1) _scrubSocketsByKey[key] = n - 1;
+            else _scrubSocketsByKey.Remove(key);
+        }
+    }
 
     private sealed record ScrubWsRequest(string Camera, string Date, double T, string Mode);
 

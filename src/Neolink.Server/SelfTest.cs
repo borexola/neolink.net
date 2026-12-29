@@ -16626,6 +16626,84 @@ public static class SelfTest
             }
         });
 
+        Test("web API: /api/timeline/scrub caps sockets per account, a full account leaves room for others", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var cts = new CancellationTokenSource();
+            int prevPer = Web.WebApi.MaxScrubSocketsPerAccount;
+            Task? server = null;
+            var open = new List<System.Net.WebSockets.ClientWebSocket>();
+            try
+            {
+                Web.WebApi.MaxScrubSocketsPerAccount = 2;
+                int port = FreeTcpPort();
+                var store = new Recording.EventStore(dir);
+                var cam = new Web.WebCameraInfo("apicam",
+                    new List<Web.WebStreamInfo> { new("mainStream", "/apicam/mainStream", new Streaming.StreamHub("apicam")) },
+                    new StubCameraControl("apicam"), PermittedUsers: null);
+                var users = new Web.UserStore(dir);
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1",
+                    Port = port,
+                    WebUi = false,
+                    Cameras = new[] { cam },
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    Events = store,
+                    ScrubStore = new Recording.ScrubTrackStore(store),
+                    RecordingSettings = new Recording.RecordingSettings(dir),
+                    UserStore = users,
+                    Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                    Viewers = new Streaming.ViewerRegistry(),
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+                var kdl = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < kdl) { Thread.Sleep(100); }
+                }
+                Uri Url(string? tok) => new($"ws://127.0.0.1:{port}/api/timeline/scrub" + (tok == null ? "" : $"?token={Uri.EscapeDataString(tok)}"));
+                bool TryOpen(string? tok)
+                {
+                    var ws = new System.Net.WebSockets.ClientWebSocket();
+                    try { ws.ConnectAsync(Url(tok), cts.Token).GetAwaiter().GetResult(); open.Add(ws); return true; }
+                    catch (System.Net.WebSockets.WebSocketException) { ws.Dispose(); return false; }
+                }
+                // Without accounts only the overall cap applies: behind ingress every browser shares one address.
+                Assert(TryOpen(null) && TryOpen(null) && TryOpen(null), "a server without accounts is not held to the per-account cap");
+                foreach (var ws in open) ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "done", cts.Token).GetAwaiter().GetResult();
+                foreach (var ws in open) ws.Dispose();
+                open.Clear();
+                var admin = users.Add("boss", "secret123", admin: true);
+                var lim = users.Add("lim", "secret123", admin: false);
+                users.SetCameras("lim", new List<string> { "apicam" });
+                string limTok = users.IssueToken(lim), adminTok = users.IssueToken(admin);
+                Assert(TryOpen(limTok) && TryOpen(limTok), "an account opens up to its cap");
+                Assert(!TryOpen(limTok), "one more socket of the full account is refused");
+                Assert(TryOpen(adminTok), "another account still gets in while one is full");
+                open[0].CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "done", cts.Token).GetAwaiter().GetResult();
+                var fdl = DateTime.UtcNow.AddSeconds(5);
+                bool again;
+                while (!(again = TryOpen(limTok)) && DateTime.UtcNow < fdl) Thread.Sleep(50);
+                Assert(again, "a closed socket frees its slot");
+                Assert(!TryOpen(limTok), "the account is full again");
+            }
+            finally
+            {
+                Web.WebApi.MaxScrubSocketsPerAccount = prevPer;
+                foreach (var ws in open) ws.Dispose();
+                cts.Cancel();
+                if (server != null) try { server.GetAwaiter().GetResult(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
         Test("SIGTERM: the whole server stops cleanly, with and without the web UI", () =>
         {
             // The ASP.NET host takes SIGTERM for itself and stops only the web host, so

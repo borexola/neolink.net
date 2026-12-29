@@ -1698,8 +1698,8 @@
  "The recordings volume is {0}% used. After the restart, about {1} of the oldest footage will be deleted to bring it under {2}% (today's and yesterday's footage is kept).": "O volume de gravações está {0}% usado. Após o reinício, cerca de {1} das gravações mais antigas serão eliminadas para ficar abaixo de {2}% (as gravações de hoje e de ontem são mantidas).",
  "I understand, free it": "Compreendo, libertar espaço",
  "Confirm the footage deletion under Disk limit first": "Confirme antes a eliminação de gravações em Limite de disco",
- "Instant timeline scrubbing": "Deslocamento instantâneo na linha temporal",
- "A lightweight keyframe index is saved for instant preview while dragging the timeline (click to turn off)": "É guardado um índice leve de fotogramas-chave para pré-visualização instantânea ao arrastar a linha temporal (clique para desativar)",
- "Save a lightweight keyframe index for instant preview while dragging the timeline": "Guardar um índice leve de fotogramas-chave para pré-visualização instantânea ao arrastar a linha temporal",
- "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses a small amount of extra disk space and follows continuous retention.": "Guarda um fotograma-chave do fluxo secundário a cada poucos segundos num índice compacto para pré-visualização instantânea ao arrastar a linha temporal. Usa um pouco de espaço adicional em disco e segue a retenção contínua."
+ "Instant timeline scrubbing": "Navegação instantânea na linha do tempo",
+ "A lightweight keyframe index is saved for instant preview while dragging the timeline (click to turn off)": "Um índice leve de quadros-chave é salvo para pré-visualização instantânea ao arrastar a linha do tempo (clique para desativar)",
+ "Save a lightweight keyframe index for instant preview while dragging the timeline": "Salvar um índice leve de quadros-chave para pré-visualização instantânea ao arrastar a linha do tempo",
+ "Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention.": "Salva um quadro-chave do fluxo secundário a cada poucos segundos em um índice compacto para pré-visualização instantânea ao arrastar a linha do tempo. Usa espaço extra em disco, cerca de 0,4 a 0,7 GB por câmera por dia com um fluxo secundário de 720p, e segue a retenção contínua."
 }
