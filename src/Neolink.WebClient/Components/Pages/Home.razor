@@ -5377,6 +5377,21 @@
     private string TokenQuery(char sep) =>
         string.IsNullOrEmpty(_authToken) ? "" : $"{sep}token={Uri.EscapeDataString(_authToken)}";
 
+    /// <summary>What the page's own sockets add: the token, and on a server without accounts its page key.
+    /// Both when there are both: a token can be left from when the server still had accounts.</summary>
+    private string SocketQuery() => TokenQuery('&') + (_pageKey == null ? "" : $"&pageKey={_pageKey}");
+    private string? _pageKey;
+
+    private async Task RefreshPageKeyAsync()
+    {
+        try
+        {
+            using var res = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/auth/status"));
+            _pageKey = (await res.Content.ReadFromJsonAsync<ApiAuthStatus>())?.PageKey;
+        }
+        catch { /* unreachable server: the camera fetch reports it */ }
+    }
+
     private async Task RefreshAuthAsync()
     {
         if (string.IsNullOrWhiteSpace(_server)) return;
@@ -5388,6 +5403,7 @@
             _authEnabled = st.Enabled;
             _setupRequired = st.SetupRequired;
             _resetAvailable = st.ResetAvailable;
+            _pageKey = st.PageKey;
             _authUser = st.User;
             _authAdmin = st.Admin;
             _authViewer = st.Viewer;
@@ -7523,6 +7539,7 @@
                 && await TryFetchCamerasAsync(origin))
             {
                 _server = origin;
+                await RefreshPageKeyAsync();
                 await SaveAsync();
             }
         }
@@ -7605,6 +7622,7 @@
 
     private async Task OnServerChangedAsync()
     {
+        await RefreshPageKeyAsync();
         await RefreshCamerasAsync();
         await RefreshEventsAsync();
         await SaveAsync();
@@ -9384,7 +9402,7 @@
         baseUrl = baseUrl.StartsWith("https", StringComparison.OrdinalIgnoreCase)
             ? "wss" + baseUrl["https".Length..]
             : "ws" + baseUrl["http".Length..];
-        return $"{baseUrl}/api/talk?camera={Uri.EscapeDataString(cam)}{TokenQuery('&')}";
+        return $"{baseUrl}/api/talk?camera={Uri.EscapeDataString(cam)}{SocketQuery()}";
     }
 
     /// <summary>The video element showing the talk camera (its surface), if any.</summary>
@@ -9514,7 +9532,7 @@
         baseUrl = baseUrl.StartsWith("https", StringComparison.OrdinalIgnoreCase)
             ? "wss" + baseUrl["https".Length..]
             : "ws" + baseUrl["http".Length..];
-        return $"{baseUrl}/api/stream?path={Uri.EscapeDataString(slot.Path)}{TokenQuery('&')}";
+        return $"{baseUrl}/api/stream?path={Uri.EscapeDataString(slot.Path)}{SocketQuery()}";
     }
 
     /// <summary>

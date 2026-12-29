@@ -128,6 +128,8 @@ public sealed class WebApiOptions
     public bool ResetAdminPassword { get; init; }
     /// <summary>ui.remote_setup: let a public address create the first (admin) account.</summary>
     public bool AllowRemoteSetup { get; init; }
+    /// <summary>ui.cors_origins: other web pages that may use this server while it has no accounts.</summary>
+    public IReadOnlyList<string> CorsOrigins { get; init; } = Array.Empty<string>();
     public double TrickleSpeed { get; init; } = 4;
     /// <summary>Beta: two-way talk (browser mic → camera speaker). Off unless ui.talk enables it.</summary>
     public bool TalkEnabled { get; init; }
@@ -287,7 +289,7 @@ public static class WebApi
     private sealed record SuspendRequest(bool? Suspended);
     private sealed record RecordOnDemandRequest(bool Active);
     /// <summary>Timeline bookmark: a named [From, To] range (seconds of day) on one date.</summary>
-    private sealed record BookmarkRequest(string? Date, double? From, double? To, string? Name);
+    private sealed record BookmarkRequest(string? Date, double? From, double? To, string? Name, List<string>? Cameras = null);
     private sealed record StreamSettingsRequest(string? Stream, uint? Width, uint? Height,
         uint? Framerate, uint? Bitrate);
     private sealed record ReviewRequest(bool? Reviewed);
@@ -498,6 +500,7 @@ public static class WebApi
         var users = o.Users;
         var rtspPort = o.RtspPort;
         var events = o.Events;
+        var bookmarks = events == null ? null : new BookmarkStore(events.Root);
         var recordingSettings = o.RecordingSettings;
         var userStore = o.UserStore;
         // Sign-in protection (opt-in): reads its live settings from the store, so
@@ -550,27 +553,58 @@ public static class WebApi
         }
         var app = builder.Build();
 
-        // Permissive CORS: this is a LAN streaming API, the web client may be served from anywhere.
-        // Referrer same-origin: media URLs carry ?token=, which must never reach another site.
-        app.Use(async (ctx, next) =>
-        {
-            ctx.Response.Headers["Access-Control-Allow-Origin"] = "*";
-            ctx.Response.Headers["Access-Control-Allow-Headers"] = "*";
-            ctx.Response.Headers["Referrer-Policy"] = "same-origin";
-            ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
-            if (ctx.Request.Method == "OPTIONS")
-            {
-                ctx.Response.StatusCode = 204;
-                return;
-            }
-            await next();
-        });
-
         // A viewer that vanished (no pong) is dropped, so it stops holding a battery camera awake.
         app.UseWebSockets(new WebSocketOptions
         {
             KeepAliveInterval = TimeSpan.FromSeconds(20),
             KeepAliveTimeout = TimeSpan.FromSeconds(20),
+        });
+
+        // Without accounts, only this keeps a website someone on the LAN has open away from the cameras.
+        // The UI's own sockets carry the page key, as a proxy may hide the address the page came from.
+        var pageKey = Convert.ToHexString(o.Secrets?.DeriveSubKey("neolink-page-key-v1")
+                                          ?? System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        bool OwnPage(HttpContext ctx, string origin) =>
+            (Uri.TryCreate(origin, UriKind.Absolute, out var page)
+                && string.Equals(page.Authority, ctx.Request.Host.Value, StringComparison.OrdinalIgnoreCase))
+            || o.CorsOrigins.Any(a => a == "*" || string.Equals(a.TrimEnd('/'), origin, StringComparison.OrdinalIgnoreCase))
+            || System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(ctx.Request.Query["pageKey"].ToString()), Encoding.UTF8.GetBytes(pageKey));
+        var refusedOrigins = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>();
+
+        // With accounts CORS is open: the token guards the API, and the web client may be served from anywhere.
+        // Referrer same-origin: media URLs carry ?token=, which must never reach another site.
+        app.Use(async (ctx, next) =>
+        {
+            var origin = ctx.Request.Headers.Origin.ToString(); // none: no web page's script, or the page's own GET
+            bool open = userStore.Enabled || ctx.Request.Path.StartsWithSegments("/detect/asset"); // public model files
+            bool foreign = !open && origin.Length > 0 && !OwnPage(ctx, origin);
+            if (!open) ctx.Response.Headers.Append("Vary", "Origin");
+            if (open || (origin.Length > 0 && !foreign))
+            {
+                ctx.Response.Headers["Access-Control-Allow-Origin"] = open ? "*" : origin;
+                ctx.Response.Headers["Access-Control-Allow-Headers"] = "*";
+            }
+            ctx.Response.Headers["Referrer-Policy"] = "same-origin";
+            ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            bool refused = foreign && ctx.Request.Path.StartsWithSegments("/api");
+            if (refused && refusedOrigins.Count < 20 && refusedOrigins.TryAdd(origin, true))
+                Log.Warn($"Kept out a web page at {LoginGuard.TrackKey(origin)}, as this server has no accounts. If that is where you open " +
+                         "Neolink, reload the page. Only another page you trust belongs in ui.cors_origins");
+            if (ctx.Request.Method == "OPTIONS")
+            {
+                ctx.Response.StatusCode = 204;
+                return;
+            }
+            // A socket and a plain POST need no CORS permission, so those are refused here.
+            if (refused && (ctx.WebSockets.IsWebSocketRequest
+                    || !(HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method))))
+            {
+                ctx.Response.StatusCode = 403;
+                await ctx.Response.WriteAsJsonAsync(new { error = "this web page may not use this server (ui.cors_origins)" });
+                return;
+            }
+            await next();
         });
 
         // ------------------------------------------------------------ web-UI accounts
@@ -681,6 +715,7 @@ public static class WebApi
                 enabled = userStore.Enabled,
                 setupRequired = !userStore.Enabled && !o.Demo,
                 resetAvailable = resetAdminPassword && userStore.Enabled,
+                pageKey = userStore.Enabled ? null : pageKey, // with accounts any site may read this answer
                 user = user?.Name,
                 admin = user?.Admin ?? false,
                 viewer = user?.ReadOnly ?? false, // read-only: the pages hide what it may not do
@@ -716,7 +751,7 @@ public static class WebApi
                          "or set ui.remote_setup = true");
                 return Results.Json(new { error = "set up the admin account from the local network" }, statusCode: 403);
             }
-            // CORS is open, so a page on another site must not claim the server through a LAN visitor's browser.
+            // A page on another site, listed or not, must not claim the server through a LAN visitor's browser.
             var origin = ctx.Request.Headers.Origin.ToString();
             if (origin.Length > 0 && !(Uri.TryCreate(origin, UriKind.Absolute, out var originUri)
                     && string.Equals(originUri.Authority, ctx.Request.Host.Value, StringComparison.OrdinalIgnoreCase)))
@@ -1656,6 +1691,7 @@ public static class WebApi
                 if (req.OriginalName is { Length: > 0 } was)
                 {
                     userStore.RenameCamera(was, name);
+                    bookmarks?.RenameCamera(was, name);
                     o.CameraState?.Rename(was, name);
                 }
                 Log.Warn($"config.json cameras updated via the web UI by '{SessionName(ctx)}' " +
@@ -1811,6 +1847,7 @@ public static class WebApi
                 });
                 // Account camera lists first (they gate access), then stored zones and wake-hint trust.
                 userStore.RenameCamera(name, null);
+                bookmarks?.RenameCamera(name, null);
                 o.CameraState?.Forget(name);
                 Log.Warn($"config.json camera \"{name}\" deleted via the web UI by '{SessionName(ctx)}': restart to apply");
                 return Results.Json(new { ok = true, requiresRestart = true });
@@ -4808,14 +4845,12 @@ public static class WebApi
             //
             // Named stretches of a day's footage ("my son's first walk",
             // 10:00–10:08), stored in bookmarks.json IN the recordings root so
-            // they travel with the footage. Shared by every user of the server,
-            // like the recordings themselves. Web-UI sessions are validated by
+            // they travel with the footage. Shared by every user of the server who
+            // may see all the cameras it was made for. Web-UI sessions are validated by
             // the middleware; RTSP-user setups need Basic auth to write (reading
             // is as open as the events list).
-            var bookmarks = new Neolink.Recording.BookmarkStore(events.Root);
-
             object ShapeBookmark(Neolink.Recording.Bookmark b) =>
-                new { id = b.Id, date = b.Date, from = b.From, to = b.To, name = b.Name };
+                new { id = b.Id, date = b.Date, from = b.From, to = b.To, name = b.Name, cameras = b.Cameras };
 
             IResult? CheckBookmarkWriteAuth(HttpContext ctx)
             {
@@ -4829,15 +4864,26 @@ public static class WebApi
                 return Results.Json(new { error = "authentication required" }, statusCode: 401);
             }
 
-            app.MapGet("/api/bookmarks", () =>
-                Results.Json(bookmarks.List().Select(ShapeBookmark)));
+            app.MapGet("/api/bookmarks", (HttpContext ctx) =>
+            {
+                var limit = CameraLimit(ctx);
+                return Results.Json(bookmarks!.List().Where(b => b.VisibleTo(limit)).Select(ShapeBookmark));
+            });
 
             app.MapPost("/api/bookmarks", (BookmarkRequest req, HttpContext ctx) =>
             {
                 if (CheckBookmarkWriteAuth(ctx) is { } denied) return denied;
+                // Sent without cameras: from a limited account it is for all of its own, else for all there are.
+                var limit = CameraLimit(ctx);
+                var made = req.Cameras is { Count: > 0 } sent ? sent
+                    : limit == null ? null : cameras.Select(c => c.Name).Where(limit.Contains).ToList();
+                if (limit != null && (made!.Count == 0 || !made.All(limit.Contains)))
+                    return Results.Json(new { error = "unknown camera" }, statusCode: 404);
+                if (made?.All(m => cameras.Any(c => string.Equals(c.Name, m, StringComparison.OrdinalIgnoreCase))) == false)
+                    made = null; // a name no camera has now must not come to mean a later one
                 try
                 {
-                    var b = bookmarks.Add(req.Date, req.From ?? double.NaN, req.To ?? double.NaN, req.Name);
+                    var b = bookmarks!.Add(req.Date, req.From ?? double.NaN, req.To ?? double.NaN, req.Name, made);
                     Log.Info($"Bookmark saved: \"{b.Name}\" ({b.Date})");
                     return Results.Json(ShapeBookmark(b));
                 }
@@ -4850,7 +4896,8 @@ public static class WebApi
             app.MapDelete("/api/bookmarks/{id}", (string id, HttpContext ctx) =>
             {
                 if (CheckBookmarkWriteAuth(ctx) is { } denied) return denied;
-                return bookmarks.Remove(id)
+                var limit = CameraLimit(ctx);
+                return bookmarks!.List().Any(b => b.Id == id && b.VisibleTo(limit)) && bookmarks.Remove(id)
                     ? Results.Json(new { ok = true })
                     : Results.Json(new { error = "unknown bookmark" }, statusCode: 404);
             });
@@ -5369,7 +5416,8 @@ public static class WebApi
                 token == null ? null : () => userStore.ValidateToken(token) != null);
             try
             {
-                await StreamToWebSocketAsync(ws, hub, session.Token, o.Viewers, from, user).ConfigureAwait(false);
+                await StreamToWebSocketAsync(ws, hub, session.Token, o.Viewers, from, user,
+                    reinit: ctx.Request.Query["reinit"] == "1").ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
@@ -5783,12 +5831,18 @@ public static class WebApi
 
     // ------------------------------------------------------------------ fMP4 over WebSocket
 
+    /// <summary>A client younger than this may have reconnected for a video change just now: another
+    /// one has to last 10 s instead of 2, or a camera that keeps switching would drive it in circles.</summary>
+    internal static TimeSpan YoungClient = TimeSpan.FromMinutes(1); // tests shorten it
+
     /// <summary>
     /// Protocol: one JSON text message (mime/codec/size), then binary messages:
     /// first the init segment, then one moof+mdat fragment per video frame.
+    /// When the camera's video changes (resolution, codec), a client that asked for it
+    /// (?reinit=1) gets a new JSON message and init segment; any other is closed and reconnects.
     /// </summary>
     private static async Task StreamToWebSocketAsync(WebSocket ws, IStreamHub hub, CancellationToken appCt,
-        ViewerRegistry viewers, string? from, string? user)
+        ViewerRegistry viewers, string? from, string? user, bool reinit)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(appCt);
         var ct = cts.Token;
@@ -5815,10 +5869,7 @@ public static class WebApi
             return;
         }
 
-        var codec = hub.Codec ?? VideoCodec.H264;
-        var sps = hub.Sps;
-        var pps = hub.Pps;
-        if (sps == null || pps == null)
+        if (hub.Params is not { } video)
         {
             await TryCloseAsync(ws, WebSocketCloseStatus.EndpointUnavailable, "no codec parameters");
             return;
@@ -5828,24 +5879,28 @@ public static class WebApi
         // the browser (MSE can't play raw PCM): their audio is RTSP-only.
         var audio = hub.Audio is { IsAac: true, AudioSpecificConfig: not null } a ? a : null;
 
-        string codecString = FMp4.CodecString(codec, sps);
-        string mimeCodecs = audio != null
-            ? $"{codecString}, {FMp4.AacCodecString(audio.AudioSpecificConfig!)}"
-            : codecString;
-        var meta = JsonSerializer.Serialize(new
+        async Task SendInitAsync(VideoParams p)
         {
-            type = "init",
-            codec = codecString,
-            mime = $"video/mp4; codecs=\"{mimeCodecs}\"",
-            width = hub.Width,
-            height = hub.Height,
-            audio = audio != null,
-        });
-        await ws.SendAsync(Encoding.UTF8.GetBytes(meta), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+            string codecString = FMp4.CodecString(p.Codec, p.Sps);
+            string mimeCodecs = audio != null
+                ? $"{codecString}, {FMp4.AacCodecString(audio.AudioSpecificConfig!)}"
+                : codecString;
+            var meta = JsonSerializer.Serialize(new
+            {
+                type = "init",
+                codec = codecString,
+                mime = $"video/mp4; codecs=\"{mimeCodecs}\"",
+                width = p.Width,
+                height = p.Height,
+                audio = audio != null,
+            });
+            await ws.SendAsync(Encoding.UTF8.GetBytes(meta), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
 
-        var init = FMp4.BuildInit(codec, sps, pps, hub.Vps, hub.Width, hub.Height,
-            audio?.AudioSpecificConfig, audio?.SampleRate ?? 0, audio?.Channels ?? 0);
-        await ws.SendAsync(init, WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
+            var init = FMp4.BuildInit(p.Codec, p.Sps, p.Pps, p.Vps, p.Width, p.Height,
+                audio?.AudioSpecificConfig, audio?.SampleRate ?? 0, audio?.Channels ?? 0);
+            await ws.SendAsync(init, WebSocketMessageType.Binary, true, ct).ConfigureAwait(false);
+        }
+        await SendInitAsync(video);
 
         var watch = viewers.Add(hub, "Web", from, user);
         var reader = watch.Reader;
@@ -5876,6 +5931,9 @@ public static class WebApi
             ulong audioDt = 0;
             uint prevAudioTs = 0;
             bool haveAudioTs = false;
+
+            var run = new ParamsRun();
+            var opened = System.Diagnostics.Stopwatch.StartNew();
 
             // One growable batch buffer per connection, and the fragments are
             // written into it straight from the hub's Annex-B bytes: no
@@ -5958,7 +6016,30 @@ public static class WebApi
                 prevTs = v.RtpTs;
                 haveTs = true;
 
-                var aus = FMp4.SplitAccessUnitsRaw(codec, v.AnnexB);
+                double lasted = v.Keyframe ? run.Seconds(v) : 0;
+                if (v.Params is { } now && !now.SameAs(video))
+                {
+                    if (reinit)
+                    {
+                        await SendInitAsync(video = now).ConfigureAwait(false);
+                        // A camera restarting its stream leaves its pause in the video clock only:
+                        // the new video starts right after the old, and the audio with it.
+                        if (delta > FMp4.Timescale / 2) delta = (uint)(NominalFrame * prevCount);
+                        ulong at = decodeTime * (ulong)(audio?.SampleRate ?? 0) / FMp4.Timescale;
+                        if (at > audioDt + (ulong)(audio?.SampleRate ?? 0) / 2)
+                        {
+                            audioDt = at;
+                            haveAudioTs = false;
+                        }
+                    }
+                    else if (lasted >= (opened.Elapsed < YoungClient ? 10 : 2))
+                    {
+                        await TryCloseAsync(ws, WebSocketCloseStatus.NormalClosure, "video settings changed");
+                        break;
+                    }
+                }
+
+                var aus = FMp4.SplitAccessUnitsRaw(video.Codec, v.AnnexB);
                 if (aus.Count == 0) continue;
                 pending = aus;
                 if (aus.Count == 1)

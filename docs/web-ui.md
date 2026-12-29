@@ -186,6 +186,11 @@ server refuses them too. It combines with a per-camera limit. The server
 applies a change at once; open pages show it within about ten seconds, the
 Timeline within a minute.
 
+A Timeline **bookmark** belongs to the cameras shown when it was saved, or to
+the focused one. An account limited to some cameras sees only bookmarks whose
+cameras it may all see; not the ones saved before 1.2.10, with no camera shown,
+or with a camera deleted since.
+
 RTSP logins are separate: the role and the camera limit do not cover the RTSP
 port, and without RTSP users anyone on the network can open the streams there.
 Versions before 1.2.10 do not know the role: going back makes viewers normal

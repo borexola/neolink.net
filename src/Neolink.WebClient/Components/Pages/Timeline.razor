@@ -2442,6 +2442,8 @@
                 from = f.TotalSeconds,
                 to = t.TotalSeconds,
                 name = _bmName.Trim(),
+                // What it is about: an account that may not see one of these does not see the bookmark.
+                cameras = FocusActive ? new[] { _focusCam! } : Included.Select(c => c.Name).ToArray(),
             }), System.Text.Encoding.UTF8, "application/json");
             using var res = await Http.SendAsync(req);
             if (res.IsSuccessStatusCode)

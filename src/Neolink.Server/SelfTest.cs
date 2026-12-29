@@ -7148,6 +7148,59 @@ public static class SelfTest
             Assert(sink.Frames.Count == 1 && sink.Frames[0].Keyframe, "the parameter sets wait for the picture");
             AssertEq(string.Join(",", Types(sink.Frames[0])), "7,8,5");
 
+            // The camera's own sets came first: older ones from the SDP must not follow them.
+            var next = seq;
+            var sprop = new FrameSink();
+            var described = new Protocol.RtspPuller("t", "rtsp://h/x", sprop) { SpropNalsForTest = [0, 0, 0, 1, .. sps, 0, 0, 0, 1, .. pps] };
+            described.FeedRtpForTest(Rtp(1000, false, sps));
+            described.FeedRtpForTest(Rtp(1000, false, pps));
+            described.FeedRtpForTest(Rtp(1000, true, idr));
+            described.FeedRtpForTest(Rtp(4000, true, idr));
+            AssertEq(string.Join(" ", sprop.Frames.Select(f => string.Join(",", Types(f)))), "7,8,5 5");
+            // Sets ahead of a picture that is no keyframe: the hub reads them on keyframes, so the first one still gets the SDP's.
+            sprop.Frames.Clear();
+            described = new Protocol.RtspPuller("t", "rtsp://h/x", sprop) { SpropNalsForTest = [0, 0, 0, 1, .. sps, 0, 0, 0, 1, .. pps] };
+            seq = next;
+            described.FeedRtpForTest(Rtp(1000, false, sps));
+            described.FeedRtpForTest(Rtp(1000, false, pps));
+            described.FeedRtpForTest(Rtp(1000, true, new byte[] { 0x41, 0x9A, 0x00, 0x10 }));
+            described.FeedRtpForTest(Rtp(4000, true, idr));
+            AssertEq(string.Join(" ", sprop.Frames.Select(f => string.Join(",", Types(f)))), "7,8,1 7,8,5");
+            // Only a full set of its own keeps the SDP out, however it is spread. Each letter is a packet: VPS, SPS, PPS, keyframe.
+            var h265Nals = new Dictionary<char, byte[]>
+            {
+                ['v'] = Convert.FromHexString("40010c01ffff01600000030090000003000003005d959809"),
+                ['s'] = Convert.FromHexString("42010101600000030090000003000003005da00280802d165ba924caf0168080000003008000000784"),
+                ['p'] = Convert.FromHexString("4401c172b46240"), ['k'] = Convert.FromHexString("2601A0A1A1A1"),
+            };
+            var h264Nals = new Dictionary<char, byte[]> { ['s'] = sps, ['p'] = pps, ['k'] = idr };
+            foreach (var (h265, sent, expected) in new[]
+            {
+                (false, "sk k k", "7,5 7,8,5 5"), (false, "pk k", "7,8,8,5 5"), (false, "s k k", "7,5 7,8,5"),
+                (false, "s pk k", "7,8,5 5"), (false, "sk pk k", "7,5 8,5 5"),
+                (true, "spk k k", "33,34,19 32,33,34,19 19"), (true, "vsk k k", "32,33,19 32,33,34,19 19"),
+                (true, "vspk k", "32,33,34,19 19"), (true, "v s pk k", "32,33,34,19 19"), (true, "sk vpk k", "33,19 32,34,19 19"),
+            })
+            {
+                var nals = h265 ? h265Nals : h264Nals;
+                var got = new FrameSink();
+                described = new Protocol.RtspPuller("t", "rtsp://h/x", got)
+                {
+                    CodecForTest = h265 ? VideoCodec.H265 : VideoCodec.H264,
+                    SpropNalsForTest = "vsp".Where(nals.ContainsKey).SelectMany(c => new byte[] { 0, 0, 0, 1 }.Concat(nals[c])).ToArray(),
+                };
+                uint ts = 1000;
+                foreach (var frame in sent.Split(' '))
+                {
+                    for (int i = 0; i < frame.Length; i++)
+                        described.FeedRtpForTest(Rtp(ts, i == frame.Length - 1, nals[frame[i]]));
+                    ts += 3000;
+                }
+                AssertEq($"{sent}: " + string.Join(" ", got.Frames.Select(f => string.Join(",", Media.H26x.SplitNals(f.Data)
+                    .Select(n => h265 ? Media.H26x.H265NalType(n.Span) : Media.H26x.H264NalType(n.Span))))), $"{sent}: {expected}");
+            }
+            seq = next;
+
             // SPS+PPS+IDR packed into one payload behind start codes: the IDR is still found.
             sink.Frames.Clear();
             byte[] sc = { 0, 0, 0, 1 };
@@ -12580,6 +12633,230 @@ public static class SelfTest
             }
         });
 
+        Test("a camera changing its video mid-stream: live view goes on with the new one", () =>
+        {
+            // x264/x265 parameter sets: 1280x720, the same with other VUI (colour, timing), and 640x360.
+            static byte[] Hex(string s) => Convert.FromHexString(s);
+            var big = Hex("674d401fda014016ec04400000030040000007a3c60ca8");
+            var bigVui = Hex("674d401fda014016ec05a80808120000030002000003003d1e306540");
+            var small = Hex("674d4016da0280bfe5c0440000030004000003007a3c58ba80");
+            var pps = Hex("68ef3c80");
+            var big5 = Hex("42010101600000030090000003000003005da00280802d165ba924caf0168080000003008000000784");
+            var big5Vui = Hex("42010101600000030090000003000003005da00280802d165ba924caf016a020204080000003008000000784");
+            var small5 = Hex("42010101600000030090000003000003003fa00502016965ba924caf0168080000030008000003007840");
+            Assert(H26x.SameSps(VideoCodec.H264, big, bigVui) && H26x.SameSps(VideoCodec.H265, big5, big5Vui),
+                "only the VUI differs: the same pictures");
+            Assert(!H26x.SameSps(VideoCodec.H264, big, small) && !H26x.SameSps(VideoCodec.H265, big5, small5),
+                "another size is another set");
+            var level = (byte[])big.Clone();
+            level[3] = 51;
+            Assert(H26x.SameSps(VideoCodec.H264, big, level), "an overstated level changes nothing");
+            Assert(!H26x.SameSps(VideoCodec.H264, big[..4], small[..4]), "one that cannot be read counts as different");
+
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            var realYoung = Web.WebApi.YoungClient;
+            Web.WebApi.YoungClient = TimeSpan.FromSeconds(1);
+            using var cts = new CancellationTokenSource();
+            using var feedStop = new CancellationTokenSource();
+            Task? server = null, feed = null;
+            try
+            {
+                byte[] Au(byte type, int fill, params byte[][] sets)
+                {
+                    var slice = new byte[40];
+                    Array.Fill(slice, (byte)fill);
+                    (slice[0], slice[1]) = (type, 0x80);
+                    return sets.Append(slice).SelectMany(n => new byte[] { 0, 0, 0, 1 }.Concat(n)).ToArray();
+                }
+                var hub = new Streaming.StreamHub("changecam");
+                hub.PublishInfo(new MediaInfo(1280, 720, 25));
+                hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null, Au(0x65, 0xA1, big, pps)));
+                var adts = new byte[39];
+                new byte[] { 0xFF, 0xF1, 0x60, 0x40, 0x04, 0xE0 }.CopyTo(adts, 0);
+                hub.PublishAac(new AacFrame(adts));
+                var current = big;
+                int muted = 0, pause = 0, groups = 0;
+                // One keyframe a group, sent with its parameter sets like most cameras do.
+                feed = Task.Run(() =>
+                {
+                    var sps = big;
+                    uint skipped = 0;
+                    for (uint n = 1; !feedStop.IsCancellationRequested; n++, Thread.Sleep(20))
+                    {
+                        if (n % 5 == 0)
+                        {
+                            sps = Volatile.Read(ref current);
+                            skipped += (uint)Interlocked.Exchange(ref pause, 0) * 1_000_000;
+                            Interlocked.Increment(ref groups);
+                        }
+                        int fill = sps == small ? 0xB2 : 0xA1;
+                        hub.PublishVideo(new VideoFrame(VideoCodec.H264, n % 5 == 0, n * 64_000 + skipped, null,
+                            n % 5 == 0 ? Au(0x65, fill, sps, pps) : Au(0x41, fill)));
+                        if (Volatile.Read(ref muted) == 0) hub.PublishAac(new AacFrame(adts)); // 64 ms each
+                    }
+                });
+                static bool Poll(Func<bool> done, int ms = 8000)
+                {
+                    var until = DateTime.UtcNow.AddMilliseconds(ms);
+                    while (!done())
+                    {
+                        if (DateTime.UtcNow > until) return false;
+                        Thread.Sleep(25);
+                    }
+                    return true;
+                }
+                // ---- live view
+                int port = FreeTcpPort();
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = new[] { new Web.WebCameraInfo("changecam",
+                        new List<Web.WebStreamInfo> { new("mainStream", "/changecam/mainStream", hub) },
+                        new StubCameraControl("changecam"), PermittedUsers: null) },
+                    Users = new Dictionary<string, string>(), RtspPort = 8654,
+                    UserStore = new Web.UserStore(dir), Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"), RestartRequested = () => { },
+                }, cts.Token);
+                using (var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") })
+                    Assert(Poll(() => { try { GetJson(http, "/api/auth/status"); return true; } catch (HttpRequestException) { return false; } }, 15000),
+                        "the web API starts");
+                (List<int> Widths, List<(int Track, double At)> Parts, Task<string?> Ended) Watch(string query)
+                {
+                    var ws = new System.Net.WebSockets.ClientWebSocket();
+                    ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/api/stream?path=/changecam/mainStream{query}"), CancellationToken.None)
+                        .Wait(TimeSpan.FromSeconds(10));
+                    var widths = new List<int>();
+                    var played = new List<(int Track, double At)>();
+                    var ended = Task.Run(async () =>
+                    {
+                        var buf = new byte[1 << 16];
+                        while (true)
+                        {
+                            var got = await ws.ReceiveAsync(buf, cts.Token);
+                            if (got.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) return ws.CloseStatusDescription;
+                            if (got.MessageType != System.Net.WebSockets.WebSocketMessageType.Text)
+                            {
+                                // Each fragment: its track, and where on that track's clock it goes.
+                                foreach (var (type, at, len) in Recording.ClipWriter.Boxes(buf, 0, got.Count))
+                                {
+                                    if (type != "moof") continue;
+                                    int tfhd = buf.AsSpan(at, len).IndexOf("tfhd"u8), tfdt = buf.AsSpan(at, len).IndexOf("tfdt"u8);
+                                    int track = buf[at + tfhd + 11];
+                                    var ticks = System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(buf.AsSpan(at + tfdt + 8));
+                                    lock (played) played.Add((track, ticks / (track == 1 ? 90_000.0 : 16_000.0)));
+                                }
+                                continue;
+                            }
+                            using var doc = System.Text.Json.JsonDocument.Parse(buf.AsMemory(0, got.Count));
+                            lock (played) played.Add((0, 0));
+                            lock (widths) widths.Add(doc.RootElement.GetProperty("width").GetInt32());
+                        }
+                    });
+                    return (widths, played, ended);
+                }
+                string Seen(List<int> widths) { lock (widths) return string.Join(",", widths); }
+
+                var aware = Watch("&reinit=1");
+                var plain = Watch("");
+                Assert(Poll(() => Seen(aware.Widths) == "1280" && Seen(plain.Widths) == "1280"), "both players start at 1280");
+                Volatile.Write(ref current, bigVui);
+                Thread.Sleep(500);
+                Volatile.Write(ref current, big);
+                Thread.Sleep(300);
+                Assert(Seen(aware.Widths) == "1280" && !plain.Ended.IsCompleted, "sets that decode the same change nothing");
+
+                // One odd group, as some cameras slip in: only a player that can follow gets told.
+                void Groups(int n) { int until = Volatile.Read(ref groups) + n; Assert(Poll(() => Volatile.Read(ref groups) >= until), "the camera films"); }
+                Volatile.Write(ref current, small);
+                Groups(1);
+                Volatile.Write(ref current, big);
+                Assert(Poll(() => Seen(aware.Widths) == "1280,640,1280"), $"the player follows ({Seen(aware.Widths)})");
+                Groups(12);
+                Assert(!plain.Ended.IsCompleted, "one that cannot is left alone");
+
+                // The camera restarts with another size: the sound had stopped 3 s before, and its clock jumps by 3 (the hub evens out more than 5).
+                Volatile.Write(ref muted, 1);
+                Groups(9);
+                Interlocked.Exchange(ref pause, 3);
+                Volatile.Write(ref current, small);
+                Groups(1);
+                Volatile.Write(ref muted, 0);
+                Assert(Poll(() => Seen(aware.Widths) == "1280,640,1280,640"), $"the new size on the open socket ({Seen(aware.Widths)})");
+                Groups(4);
+                Assert(!aware.Ended.IsCompleted, "which stays open");
+                lock (aware.Parts)
+                {
+                    int change = aware.Parts.FindLastIndex(x => x.Track == 0);
+                    double pauseLeft = aware.Parts.Skip(change).Where(x => x.Track == 1).ElementAt(1).At
+                        - aware.Parts.Take(change).Last(x => x.Track == 1).At;
+                    Assert(pauseLeft < 0.3, $"the picture goes on without the pause, or the sound would lag behind it ({pauseLeft:0.00} s)");
+                    int heard = aware.Parts.FindIndex(change, x => x.Track == 2);
+                    double apart = aware.Parts[heard].At - aware.Parts.Take(heard).Last(x => x.Track == 1).At;
+                    Assert(Math.Abs(apart) < 0.6, $"and the sound with it ({apart:0.00} s apart)");
+                }
+                Assert(plain.Ended.Wait(TimeSpan.FromSeconds(8)), "a player that cannot take a new size is told to reconnect");
+                AssertEq(plain.Ended.Result, "video settings changed");
+                Assert(hub.Params is { Width: 640, Height: 360 }, $"the size follows ({hub.Params})");
+                AssertEq((hub.Width, hub.Height), (1280u, 720u)); // what a recording's header is made from stays the camera's word
+
+                // One that just did is not sent round again by the next change until that has lasted 10 s.
+                Web.WebApi.YoungClient = TimeSpan.FromMinutes(1);
+                var again = Watch("");
+                Assert(Poll(() => Seen(again.Widths) == "640"), "it comes back at the new size");
+                Volatile.Write(ref current, big);
+                Groups(20); // 6.4 s of video
+                Assert(!again.Ended.IsCompleted, "a young connection waits");
+                Assert(again.Ended.Wait(TimeSpan.FromSeconds(8)), "but not for ever");
+            }
+            finally
+            {
+                Web.WebApi.YoungClient = realYoung;
+                feedStop.Cancel();
+                cts.Cancel();
+                foreach (var t in new[] { feed, server })
+                    try { t?.Wait(TimeSpan.FromSeconds(10)); } catch { }
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
+        Test("a camera's own word on its size counts until its video changes size, whatever the codec", () =>
+        {
+            static byte[] Au(params string[] nals) => nals.SelectMany(n => new byte[] { 0, 0, 0, 1 }.Concat(Convert.FromHexString(n))).ToArray();
+            var hub = new Streaming.StreamHub("sizecam");
+            hub.PublishInfo(new MediaInfo(1280, 720, 25));
+            hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null,
+                Au("674d401fda014016ec04400000030040000007a3c60ca8", "68ef3c80", "658880A1A1A1")));
+            AssertEq((hub.Params!.Width, hub.Params.Height), (1280u, 720u));
+            var small = new VideoFrame(VideoCodec.H265, true, 40_000, null, Au("40010c01ffff01600000030090000003000003005d959809",
+                "42010101600000030090000003000003003fa00502016965ba924caf0168080000030008000003007840", "4401c172b46240", "2601A0A1A1A1"));
+            hub.PublishVideo(small);
+            AssertEq((hub.Params!.Codec, hub.Params.Width, hub.Params.Height), (VideoCodec.H265, 640u, 360u));
+            AssertEq((hub.Width, hub.Height), (1280u, 720u)); // the plain values keep the camera's word
+            hub.PublishInfo(new MediaInfo(640, 352, 25)); // told again: that counts from now on
+            hub.PublishVideo(small);
+            AssertEq((hub.Params!.Width, hub.Params.Height), (640u, 352u));
+        });
+
+        Test("a camera sending several PPS: the header gets the one the picture was made with", () =>
+        {
+            static byte[] Au(params byte[][] nals) => nals.SelectMany(n => new byte[] { 0, 0, 0, 1 }.Concat(n)).ToArray();
+            byte[] sps = Convert.FromHexString("674d401fda014016ec04400000030040000007a3c60ca8"), pps0 = { 0x68, 0xEF, 0x3C, 0x80 },
+                pps1 = { 0x68, 0x5B, 0xCF, 0x20 }, by0 = { 0x65, 0x88, 0x80, 0x10 }, by1 = { 0x65, 0x89, 0x40, 0x10 }; // slice: ue 0, ue 7, PPS id
+            var hub = new Streaming.StreamHub("ppscam");
+            foreach (var (nals, used) in new[] { (new[] { sps, pps0, pps1, by0 }, pps0), (new[] { sps, pps0, pps1, by1 }, pps1),
+                         (new[] { sps, pps0, by0 }, pps0), (new[] { sps, pps1, pps0, by1 }, pps1) })
+            {
+                hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null, Au(nals)));
+                AssertEq(Convert.ToHexString(hub.Params!.Pps), Convert.ToHexString(used));
+                AssertEq(Convert.ToHexString(hub.Pps!), Convert.ToHexString(nals[^2])); // recordings keep the last
+            }
+            byte[] a5 = { 0x44, 0x01, 0xC1, 0x72 }, b5 = { 0x44, 0x01, 0x50, 0x72 }; // ids 0 and 1
+            hub.PublishVideo(new VideoFrame(VideoCodec.H265, true, 0, null, Au(new byte[] { 0x40, 1, 12 },
+                Convert.FromHexString("42010101600000030090000003000003005da00280802d165ba924caf0168080000003008000000784"), a5, b5, new byte[] { 0x26, 1, 0xA0, 0x10 })));
+            AssertEq(Convert.ToHexString(hub.Params!.Pps), Convert.ToHexString(a5));
+        });
+
         Test("day listing overlays the live segment (stale-mtime lanes)", () =>
         {
             var listed = new List<(string File, long Size, double Seconds)>
@@ -13334,6 +13611,117 @@ public static class SelfTest
             AssertEq(Streaming.CameraControl.ZoomMax(null), 0L);
         });
 
+        Test("web api without accounts: another website can neither read, watch nor send; the own page can", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            try
+            {
+                File.WriteAllText(Path.Combine(dir, "config.json"), """{ "ui": { "cors_origins": [ "https://ha.example:8123/" ] }, "cameras": [] }""");
+                var listed = Config.NeolinkConfig.Load(Path.Combine(dir, "config.json"), strict: false).Ui.CorsOrigins;
+                AssertEq(string.Join(",", listed), "https://ha.example:8123/");
+                AssertEq(new Config.UiConfig().CorsOrigins.Count, 0);
+
+                int port = FreeTcpPort();
+                var users = new Web.UserStore(dir);
+                var hub = new Streaming.StreamHub("corscam");
+                var sps = Convert.FromHexString("674d401fda014016ec04400000030040000007a3c60ca8");
+                byte[] sc = { 0, 0, 0, 1 };
+                hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null,
+                    [.. sc, .. sps, .. sc, 0x68, 0xEF, 0x3C, 0x80, .. sc, 0x65, 0x88, 0x80]));
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false, TalkEnabled = true, CorsOrigins = listed,
+                    Cameras = new[] { new Web.WebCameraInfo("corscam",
+                        new List<Web.WebStreamInfo> { new("mainStream", "/corscam/mainStream", hub) },
+                        new SnapStub("corscam"), PermittedUsers: null) },
+                    // RTSP users are no web accounts: they change nothing here.
+                    Users = new Dictionary<string, string> { ["rtspuser"] = "rtsp pass" }, RtspPort = 8654,
+                    UserStore = users, Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"), RestartRequested = () => { },
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(10) };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/auth/status"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+                // "status, who may read it"; host: what a proxy in between makes of the Host header.
+                string Ask(HttpMethod method, string path, string? origin, string? json = null, string? host = null)
+                {
+                    using var req = new HttpRequestMessage(method, path);
+                    if (origin != null) req.Headers.Add("Origin", origin);
+                    if (host != null) req.Headers.Host = host;
+                    if (json != null) req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                    using var res = http.Send(req);
+                    return $"{(int)res.StatusCode} {(res.Headers.TryGetValues("Access-Control-Allow-Origin", out var a) ? string.Join(",", a) : "nobody")}";
+                }
+                string Socket(string path, string? origin)
+                {
+                    using var ws = new System.Net.WebSockets.ClientWebSocket();
+                    if (origin != null) ws.Options.SetRequestHeader("Origin", origin);
+                    ws.Options.CollectHttpResponseDetails = true;
+                    try { ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}{path}"), CancellationToken.None).Wait(TimeSpan.FromSeconds(10)); }
+                    catch (AggregateException) { }
+                    return ((int)ws.HttpStatusCode).ToString();
+                }
+                const string live = "/api/stream?path=/corscam/mainStream", talk = "/api/talk?camera=corscam", snap = "/api/cameras/corscam/snapshot.jpg";
+                const string reboot = "/api/cameras/corscam/reboot";
+                string own = $"http://127.0.0.1:{port}";
+
+                // Another host name, another port of the same host, and a page without an address.
+                foreach (var foreign in new[] { "http://evil.example", "http://127.0.0.1:1", "null" })
+                {
+                    AssertEq(Ask(HttpMethod.Get, "/api/cameras", foreign), "200 nobody");
+                    AssertEq(Ask(HttpMethod.Get, "/api/auth/status", foreign), "200 nobody");
+                    AssertEq(Ask(HttpMethod.Get, snap, foreign), "200 nobody");
+                    AssertEq(Ask(HttpMethod.Post, reboot, foreign), "403 nobody"); // needs no preflight
+                    AssertEq(Ask(HttpMethod.Options, "/api/bookmarks", foreign), "204 nobody");
+                    AssertEq(Ask(HttpMethod.Post, "/api/auth/setup", foreign, """{"username":"evil","password":"evil password"}"""), "403 nobody");
+                    AssertEq(Socket(live, foreign), "403");
+                    AssertEq(Socket(talk, foreign), "403");
+                    AssertEq(Socket(live + "&pageKey=guess", foreign), "403");
+                }
+                Assert(!users.Enabled, "nobody claimed the server");
+
+                // Everything that is no foreign web page goes on as before: apps and scripts, <img>, the own page.
+                AssertEq(Ask(HttpMethod.Get, snap, null), "200 nobody"); // so a cached picture stays unreadable too
+                Assert(!Ask(HttpMethod.Post, reboot, null).StartsWith("403"), "a script may still send");
+                Assert(!Ask(HttpMethod.Post, reboot, own).StartsWith("403"), "and so may the own page");
+                Assert(!Ask(HttpMethod.Post, reboot, "https://cams.example", host: "cams.example").StartsWith("403"), "also behind HTTPS");
+                AssertEq(Socket(live, null), "101");
+                AssertEq(Socket(live, own), "101");
+                AssertEq(Socket(talk, own), "101");
+                // Behind a proxy that rewrites Host, the page's sockets are known by their key.
+                var key = GetJson(http, "/api/auth/status").GetProperty("pageKey").GetString();
+                AssertEq(Socket($"{live}&pageKey={key}", "https://cams.example"), "101");
+                AssertEq(Socket($"{talk}&pageKey={key}", "https://cams.example"), "101");
+                AssertEq(Ask(HttpMethod.Get, "/detect/asset/none.js", "http://evil.example").Split(' ')[1], "*"); // public files
+
+                // ui.cors_origins lets a page in, but not claim the server.
+                AssertEq(Ask(HttpMethod.Get, "/api/cameras", "https://ha.example:8123"), "200 https://ha.example:8123");
+                AssertEq(Socket(live, "https://ha.example:8123"), "101");
+                Assert(Ask(HttpMethod.Post, "/api/auth/setup", "https://ha.example:8123",
+                    """{"username":"evil","password":"evil password"}""").StartsWith("403"), "a listed page cannot run the setup");
+
+                // With accounts the token guards the API, as before, and the key is no longer told.
+                users.Add("admin", "correct horse battery", admin: true);
+                AssertEq(Ask(HttpMethod.Get, "/api/cameras", "http://evil.example"), "401 *");
+                AssertEq(Socket(live, "http://evil.example"), "401");
+                AssertEq(GetJson(http, "/api/auth/status").GetProperty("pageKey").ValueKind, System.Text.Json.JsonValueKind.Null);
+            }
+            finally
+            {
+                cts.Cancel();
+                try { server?.Wait(TimeSpan.FromSeconds(10)); } catch { }
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
         Test("web api: auth gate, token transports, endpoint contracts", () =>
         {
             // Boots the real HTTP API on an ephemeral loopback port (UI disabled)
@@ -13444,11 +13832,11 @@ public static class SelfTest
                 AssertEq(stream.GetProperty("path").GetString()!, "/apicam/mainStream");
                 AssertEq(stream.GetProperty("rtspPort").GetInt32(), 8654);
 
-                // CORS preflight short-circuits (the web client may be served from anywhere).
+                // A preflight short-circuits; without accounts it lets only the own page in (see the CORS test).
                 using (var preflight = http.Send(new HttpRequestMessage(HttpMethod.Options, "/api/cameras")))
                 {
                     AssertEq((int)preflight.StatusCode, 204);
-                    AssertEq(preflight.Headers.GetValues("Access-Control-Allow-Origin").First(), "*");
+                    Assert(!preflight.Headers.Contains("Access-Control-Allow-Origin"), "nobody is let in");
                 }
 
                 // Snapshot endpoint: a JPEG from the camera, served through a short
@@ -16901,6 +17289,128 @@ public static class SelfTest
                 Assert(new Web.UserStore(dir).List().Single(u => u.Name == "bob").Viewer, "a retry creates it");
             }
             finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        });
+
+        Test("web api: a bookmark shows only to accounts that may see every camera it was made for", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            var rec = Path.Combine(dir, "recordings");
+            Directory.CreateDirectory(rec);
+            var file = Path.Combine(rec, "bookmarks.json");
+            // Saved by an older version: no cameras.
+            File.WriteAllText(file, """[{"id":"old1","date":"2026-01-05","from":10,"to":20,"name":"old note","createdUtc":"2026-01-05T10:00:00Z"}]""");
+            string[] names = { "front", "back", "yard" };
+            File.WriteAllText(Path.Combine(dir, "config.json"), "{ \"cameras\": [" + string.Join(",", names.Select(n =>
+                $$"""{ "name": "{{n}}", "username": "admin", "password": "p", "address": "127.0.0.1:9" }""")) + "] }");
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            try
+            {
+                int port = FreeTcpPort();
+                var store = new Recording.EventStore(rec);
+                store.Load();
+                var users = new Web.UserStore(dir);
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = names.Select(n => new Web.WebCameraInfo(n,
+                        new List<Web.WebStreamInfo> { new("mainStream", $"/{n}/mainStream", new Streaming.StreamHub(n)) },
+                        new StubCameraControl(n), PermittedUsers: null)).ToArray(),
+                    Users = new Dictionary<string, string>(), RtspPort = 8654, Events = store,
+                    RecordingSettings = new Recording.RecordingSettings(dir), UserStore = users,
+                    Version = "0.0.0-selftest", ConfigPath = Path.Combine(dir, "config.json"), RestartRequested = () => { },
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(20) };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+                (int Status, string Body) Send(string method, string path, string? token, string? json = null)
+                {
+                    using var req = new HttpRequestMessage(new HttpMethod(method), path);
+                    if (token != null) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    if (json != null) req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                    using var res = http.Send(req);
+                    return ((int)res.StatusCode, res.Content.ReadAsStringAsync().Result);
+                }
+                (int Status, string Id) Save(string? token, string name, string? cams)
+                {
+                    var (status, body) = Send("POST", "/api/bookmarks", token, "{\"date\":\"2026-01-05\",\"from\":30,\"to\":40,\"name\":\""
+                        + name + "\"" + (cams == null ? "" : $",\"cameras\":{cams}") + "}");
+                    return (status, status == 200 ? System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("id").GetString()! : body);
+                }
+                string Sees(string? token) => string.Join(" ", System.Text.Json.JsonDocument.Parse(Send("GET", "/api/bookmarks", token).Body)
+                    .RootElement.EnumerateArray().Select(b => b.GetProperty("name").GetString()).Order(StringComparer.Ordinal)).Replace("old note", "old");
+
+                // Without accounts: everything, with or without cameras, as before.
+                AssertEq(Save(null, "both", """["front","back"]""").Status, 200);
+                var plain = Save(null, "plain", null);
+                AssertEq(plain.Status, 200);
+                AssertEq(Sees(null), "both old plain");
+
+                const string pw = "selftest-password";
+                string Account(string name, string[]? only, bool viewer = false)
+                {
+                    var u = users.Add(name, pw, admin: name == "admin", viewer: viewer);
+                    if (only != null) users.SetCameras(name, only.ToList());
+                    return users.IssueToken(u);
+                }
+                string admin = Account("admin", null), all = Account("all", null), front = Account("front", new[] { "front" }),
+                    two = Account("two", new[] { "front", "back" }), watch = Account("watch", new[] { "front" }, viewer: true);
+                var one = Save(all, "front", """["Front"]""");
+                foreach (var t in new[] { admin, all }) AssertEq(Sees(t), "both front old plain");
+                AssertEq(Sees(two), "both front");   // the old one has no cameras to go by
+                AssertEq(Sees(front), "front");      // "both" also shows a camera it may not see
+                AssertEq(Sees(watch), "front");
+                Assert(!Send("GET", "/api/bookmarks", front).Body.Contains("back"), "nor is that camera named");
+
+                // Deleting what it cannot see answers as if there were no such bookmark.
+                AssertEq(Send("DELETE", $"/api/bookmarks/{plain.Id}", front).Status, 404);
+                AssertEq(Send("DELETE", $"/api/bookmarks/{plain.Id}", front).Body, Send("DELETE", "/api/bookmarks/nosuch", front).Body);
+                AssertEq(Send("DELETE", $"/api/bookmarks/{one.Id}", watch).Status, 403);
+                AssertEq(Send("DELETE", $"/api/bookmarks/{one.Id}", front).Status, 200);
+                AssertEq(Sees(admin), "both old plain");
+
+                // Saving: not for a camera out of sight, and without cameras it is for all of its own.
+                AssertEq(Save(front, "peek", """["front","back"]""").Status, 404);
+                AssertEq(Save(front, "peek", """["nosuch"]""").Status, 404);
+                AssertEq(Save(watch, "peek", """["front"]""").Status, 403);
+                AssertEq(Save(Account("none", Array.Empty<string>()), "peek", null).Status, 404); // it has none to save for
+                AssertEq(Save(two, "script", null).Status, 200);
+                AssertEq(Sees(two), "both script");
+                AssertEq(Sees(front), "");
+                AssertEq(Save(all, "gone", """["nosuch"]""").Status, 200); // a name no camera has opens nothing later
+                AssertEq(Save(all, "mine", """["front"]""").Status, 200);
+
+                // A rename follows; the pages still save under the old name until the restart.
+                string Edit(string from, string to) => $$"""{"originalName":"{{from}}","name":"{{to}}","type":"reolink","address":"127.0.0.1:9","username":"admin"}""";
+                var renamed = Send("POST", "/api/admin/cameras", admin, Edit("front", "porch"));
+                AssertEq(renamed.Status, 200);
+                AssertEq(Save(all, "late", """["front"]""").Status, 200);
+                AssertEq(Sees(front), "late mine");
+                AssertEq(Sees(two), "both late mine script");
+                // A deletion shows nobody more, and a new camera under an old name opens nothing.
+                AssertEq(Send("DELETE", "/api/admin/cameras/back", admin).Status, 200);
+                AssertEq(Save(all, "last", """["back"]""").Status, 200);
+                AssertEq(Sees(two), "late mine");
+                users.SetCameras("two", new List<string> { "front", "back", "yard", "nosuch" });
+                AssertEq(Sees(two), "");
+                AssertEq(Sees(admin), "both gone last late mine old plain script");
+
+                // The file has it all after a restart.
+                var again = new Recording.BookmarkStore(rec).List();
+                AssertEq(again.Count, 8);
+                AssertEq(string.Join(" ", again.Where(b => b.VisibleTo(new HashSet<string> { "porch" })).Select(b => b.Name).Order()), "late mine");
+            }
+            finally
+            {
+                cts.Cancel();
+                try { server?.Wait(TimeSpan.FromSeconds(10)); } catch { }
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
         });
 
         Test("web api: a viewer watches and plays back, and every write route refuses it", () =>

@@ -17,6 +17,12 @@ public sealed class Bookmark
     public required double To { get; init; }
     public required string Name { get; init; }
     public DateTime CreatedUtc { get; init; }
+    /// <summary>The cameras it was made for. Null (made before this was kept, or one of them has
+    /// been deleted): only accounts that see every camera see it.</summary>
+    public List<string>? Cameras { get; set; }
+
+    public bool VisibleTo(IReadOnlySet<string>? cameraLimit) =>
+        cameraLimit == null || (Cameras is { Count: > 0 } && Cameras.All(cameraLimit.Contains));
 }
 
 /// <summary>
@@ -46,6 +52,8 @@ public sealed class BookmarkStore
     private readonly string _path;
     private readonly object _gate = new();
     private readonly List<Bookmark> _bookmarks;
+    // A rename or deletion shows on the pages only after a restart; until then they save under the old name.
+    private readonly Dictionary<string, string?> _renamed = new(StringComparer.OrdinalIgnoreCase);
 
     public BookmarkStore(string recordingsRoot)
     {
@@ -90,7 +98,8 @@ public sealed class BookmarkStore
 
     /// <summary>Validates and saves a new bookmark. Throws FormatException with a
     /// user-facing message on bad input (the API surfaces it as a 400).</summary>
-    public Bookmark Add(string? date, double from, double to, string? name)
+    /// <param name="cameras">The cameras it is for; null = not known, see <see cref="Bookmark.Cameras"/>.</param>
+    public Bookmark Add(string? date, double from, double to, string? name, IEnumerable<string>? cameras = null)
     {
         if (date == null || !DateTime.TryParseExact(date, "yyyy-MM-dd", null,
                 System.Globalization.DateTimeStyles.None, out _))
@@ -117,6 +126,9 @@ public sealed class BookmarkStore
         {
             if (_bookmarks.Count >= MaxBookmarks)
                 throw new FormatException($"bookmark limit reached ({MaxBookmarks}): delete some first");
+            var now = cameras?.Select(c => _renamed.TryGetValue(c, out var to) ? to : c)
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (now is { Count: > 0 } && !now.Contains(null)) bookmark.Cameras = now!;
             _bookmarks.Add(bookmark);
             Save();
         }
@@ -130,6 +142,33 @@ public sealed class BookmarkStore
             int removed = _bookmarks.RemoveAll(b => b.Id == id);
             if (removed > 0) Save();
             return removed > 0;
+        }
+    }
+
+    /// <summary>Follows a camera rename (or a deletion, with null), so a later camera of the
+    /// old name opens no bookmark to an account limited to it.</summary>
+    public void RenameCamera(string from, string? to)
+    {
+        if (from == to) return;
+        lock (_gate)
+        {
+            var live = _renamed.FirstOrDefault(r => string.Equals(r.Value, from, StringComparison.OrdinalIgnoreCase)).Key;
+            if (live != null) _renamed[live] = to;
+            else _renamed.TryAdd(from, to);
+            bool changed = false;
+            foreach (var b in _bookmarks)
+            {
+                if (b.Cameras?.Contains(from, StringComparer.OrdinalIgnoreCase) != true) continue;
+                b.Cameras = to == null ? null
+                    : b.Cameras.Where(c => !string.Equals(c, from, StringComparison.OrdinalIgnoreCase)).Append(to).ToList();
+                changed = true;
+            }
+            if (!changed) return;
+            try { Save(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log.Warn($"bookmarks.json could not follow camera \"{from}\": {ex.Message}"); // the next save does
+            }
         }
     }
 

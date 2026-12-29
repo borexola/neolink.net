@@ -26,6 +26,25 @@ controls the camera actually supports.
 
 Signed in with a web account that is a viewer (read-only), control requests answer 403.
 
+The live WebSocket sends a JSON message (`mime`, `width`, `height`), the init segment, then one
+fragment per frame. When the camera's resolution or codec changes for more than a moment it closes, and
+a client reconnects; add `&reinit=1` to get a new JSON message and init segment on the open socket instead.
+
+## Web pages on another address
+
+A server **with** accounts answers any web page that has a session token. One **without**
+accounts has no such key, so a page from another address (another host name or port) can only
+show pictures from it: it cannot read the API, open the live or talk socket, or send commands.
+To let a page of your own do that, list its address:
+
+```json
+"ui": { "cors_origins": ["https://ha.example:8123"] }
+```
+
+Programs that are no web page (scripts, Home Assistant, go2rtc) and the web UI itself, also
+behind a reverse proxy or in a dashboard frame, need no setting. This does not stop a site that
+makes its own host name point at the server (DNS rebinding): only accounts protect fully.
+
 ## RTSP audio backchannel (two-way talk without the web UI)
 
 Cameras with a speaker also expose an **ONVIF Profile-T audio backchannel** on the

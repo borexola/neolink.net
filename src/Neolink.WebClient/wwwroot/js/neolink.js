@@ -119,7 +119,8 @@
         connect() {
             if (!this.alive || this.sleeping) return;
             try {
-                this.ws = new WebSocket(this.wsUrl);
+                // reinit: this player takes a new init when the camera's video changes, on the open socket.
+                this.ws = new WebSocket(this.wsUrl + '&reinit=1');
             } catch {
                 this.retry();
                 return;
@@ -128,8 +129,12 @@
             this.ws.onopen = () => { this.openedAt = performance.now(); };
             this.ws.onmessage = (e) => {
                 if (typeof e.data === 'string') {
-                    this.setup(JSON.parse(e.data));
+                    const meta = JSON.parse(e.data);
+                    if (this.continues(meta)) this.meta = meta;
+                    else this.setup(meta);
+                    this.initNext = true;
                 } else {
+                    if (this.initNext) { this.initNext = false; e.data.isInit = true; }
                     this.bytes += e.data.byteLength;
                     // Track delivery cadence: the jitter buffer must cover the largest
                     // gap between deliveries (GOP-batching cameras pause for seconds).
@@ -144,7 +149,10 @@
                     this.msgCount++;
 
                     this.queue.push(e.data);
-                    if (this.queue.length > 900) this.queue.splice(0, this.queue.length - 300);
+                    if (this.queue.length > 900) {
+                        const init = this.queue.splice(0, this.queue.length - 300).filter(b => b.isInit).pop();
+                        if (init) this.queue.unshift(init); // what follows needs it
+                    }
                     this.pump();
                 }
             };
@@ -163,6 +171,13 @@
         /// One playback-health event: counted for the 30 s console line AND for
         /// the session totals the stats panel shows.
         bump(kind) { this.diag[kind]++; this.totals[kind]++; }
+
+        /// True when the playing buffer can go straight on with a new init: the same kinds of tracks.
+        continues(meta) {
+            const kinds = m => m.mime.replace(/\.[^,"]*/g, '');
+            const MS = window.ManagedMediaSource || window.MediaSource;
+            return !!this.sb && !this.video.error && kinds(meta) === kinds(this.meta) && MS.isTypeSupported(meta.mime);
+        }
 
         setup(meta) {
             this.teardownMse();
@@ -3233,7 +3248,7 @@
             let sawDown = false;
 
             const ping = () =>
-                fetch(base + '/api/features', { cache: 'no-store' })
+                fetch(base + '/api/features', { cache: 'no-store', mode: 'no-cors' })
                     .then(() => true)   // ANY HTTP response (even 401) = server is up
                     .catch(() => false); // network failure = still down
 

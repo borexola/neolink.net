@@ -52,6 +52,8 @@ public interface IStreamHub
     uint Width { get; }
     uint Height { get; }
     AudioTrackInfo? Audio { get; }
+    /// <summary>The codec parameters of the newest keyframe, as one set; null until complete.</summary>
+    VideoParams? Params => null;
 
     /// <summary>An Opus-consuming session arrived/left. The hub transcodes the
     /// camera's audio to Opus (<see cref="HubAudioOpus"/> packets, alongside the

@@ -431,7 +431,8 @@ public sealed class ApiDetect
 /// Language is the signed-in account's own choice (null = follows the server's);
 /// DefaultLanguage is what everyone else gets, including the sign-in screen.</summary>
 public sealed record ApiAuthStatus(bool Enabled, bool SetupRequired, bool ResetAvailable,
-    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null, ApiSso? Sso = null, bool Viewer = false);
+    string? User, bool Admin, string? Language = null, string? DefaultLanguage = null, ApiSso? Sso = null, bool Viewer = false,
+    string? PageKey = null);
 
 /// <summary>Identity-provider sign-in as the login screen needs it. Home: the page address it works from.</summary>
 public sealed record ApiSso(string? Name, bool Auto, string Home);

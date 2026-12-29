@@ -83,6 +83,84 @@ public static class H26x
         }
     }
 
+    /// <summary>True when two SPS decode the same pictures: only the level (H.264) or the VUI
+    /// (timing, colour) may differ. One that cannot be followed must be identical.</summary>
+    public static bool SameSps(VideoCodec codec, byte[] a, byte[] b)
+    {
+        if (a.AsSpan().SequenceEqual(b)) return true;
+        if (codec == VideoCodec.H264) (a, b) = (WithRealisticH264Level(a), WithRealisticH264Level(b));
+        try
+        {
+            int skip = codec == VideoCodec.H264 ? 1 : 2;
+            int bits = BitsBeforeVui(codec, a);
+            if (bits != BitsBeforeVui(codec, b)) return false;
+            var ra = new BitReader(a, skip);
+            var rb = new BitReader(b, skip);
+            for (; bits > 0; bits -= 32)
+                if (ra.Bits(Math.Min(bits, 32)) != rb.Bits(Math.Min(bits, 32))) return false;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>The number of a PPS, or of the one a keyframe's slice was made with; null when it cannot be read.</summary>
+    public static uint? PpsId(VideoCodec codec, ReadOnlySpan<byte> nal)
+    {
+        try
+        {
+            bool avc = codec == VideoCodec.H264;
+            var r = new BitReader(nal, avc ? 1 : 2);
+            if (avc && H264NalType(nal) != H264Pps) { r.Ue(); r.Ue(); } // first macroblock, slice type
+            if (!avc && H265NalType(nal) != H265Pps) r.Bits(2);         // first slice, no earlier output
+            return r.Ue();
+        }
+        catch { return null; }
+    }
+
+    private static int BitsBeforeVui(VideoCodec codec, ReadOnlySpan<byte> sps)
+    {
+        var r = new BitReader(sps, codec == VideoCodec.H264 ? 1 : 2);
+        if (codec == VideoCodec.H264)
+        {
+            ParseH264Sps(ref r, out _, out _, out _, out _);
+            return r.Read;
+        }
+        ParseH265Sps(ref r, out _, out _, out uint maxSubLayers);
+        r.Ue(); r.Ue();                          // bit depths
+        int pocBits = (int)r.Ue() + 4;
+        for (uint i = r.Bits(1) == 1 ? 0 : maxSubLayers; i <= maxSubLayers; i++) { r.Ue(); r.Ue(); r.Ue(); }
+        for (int i = 0; i < 6; i++) r.Ue();      // block sizes and depths
+        if (r.Bits(1) == 1 && r.Bits(1) == 1)    // scaling lists
+            for (int size = 0; size < 4; size++)
+                for (int m = 0; m < (size == 3 ? 2 : 6); m++)
+                {
+                    if (r.Bits(1) == 0) { r.Ue(); continue; }
+                    if (size > 1) r.Se();
+                    for (int i = 0; i < (size == 0 ? 16 : 64); i++) r.Se();
+                }
+        r.Bits(2);                               // amp, sao
+        if (r.Bits(1) == 1) { r.Bits(8); r.Ue(); r.Ue(); r.Bits(1); } // pcm
+        uint sets = r.Ue(), deltas = 0;          // short-term reference picture sets
+        for (uint s = 0; s < sets; s++)
+        {
+            if (s > 0 && r.Bits(1) == 1)
+            {
+                r.Bits(1); r.Ue();
+                uint kept = 0;
+                for (uint j = 0; j <= deltas; j++)
+                    if (r.Bits(1) == 1 || r.Bits(1) == 1) kept++;
+                deltas = kept;
+                continue;
+            }
+            deltas = r.Ue() + r.Ue();
+            for (uint j = 0; j < deltas; j++) { r.Ue(); r.Bits(1); }
+        }
+        if (r.Bits(1) == 1)
+            for (uint n = r.Ue(); n > 0; n--) r.Bits(pocBits + 1); // long-term reference pictures
+        r.Bits(2);                               // temporal mvp, strong intra smoothing
+        return r.Read;
+    }
+
     /// <summary>level_idc with its MaxMBPS, MaxFS and MaxDpbMbs (H.264 table A-1).</summary>
     private static readonly (byte Level, uint MaxMbps, uint MaxFs, uint MaxDpbMbs)[] H264Levels =
     {
@@ -128,8 +206,14 @@ public static class H26x
     private static bool ParseH264Sps(ReadOnlySpan<byte> sps, out uint width, out uint height,
         out uint maxRefFrames, out uint frameMbs)
     {
-        width = height = maxRefFrames = frameMbs = 0;
         var r = new BitReader(sps, skipBytes: 1); // NAL header
+        return ParseH264Sps(ref r, out width, out height, out maxRefFrames, out frameMbs);
+    }
+
+    private static bool ParseH264Sps(ref BitReader r, out uint width, out uint height,
+        out uint maxRefFrames, out uint frameMbs)
+    {
+        width = height = maxRefFrames = frameMbs = 0;
         uint profile = r.Bits(8);
         r.Bits(8);  // constraint flags + reserved
         r.Bits(8);  // level_idc
@@ -200,10 +284,15 @@ public static class H26x
 
     private static bool ParseH265Sps(ReadOnlySpan<byte> sps, out uint width, out uint height)
     {
-        width = height = 0;
         var r = new BitReader(sps, skipBytes: 2); // 2-byte NAL header
+        return ParseH265Sps(ref r, out width, out height, out _);
+    }
+
+    private static bool ParseH265Sps(ref BitReader r, out uint width, out uint height, out uint maxSubLayers)
+    {
+        width = height = 0;
         r.Bits(4); // sps_video_parameter_set_id
-        uint maxSubLayers = r.Bits(3);
+        maxSubLayers = r.Bits(3);
         r.Bits(1); // sps_temporal_id_nesting_flag
 
         // profile_tier_level: 12 bytes of general PTL...
@@ -248,6 +337,9 @@ public static class H26x
         private int _bit;
         private int _zeros; // consecutive 0x00 bytes seen (for emulation prevention)
 
+        /// <summary>Bits read so far, escape bytes not counted.</summary>
+        public int Read { get; private set; }
+
         public BitReader(ReadOnlySpan<byte> data, int skipBytes)
         {
             _data = data;
@@ -270,6 +362,7 @@ public static class H26x
             {
                 if (_byte >= _data.Length) throw new IndexOutOfRangeException();
                 value = (value << 1) | (uint)((Current >> (7 - _bit)) & 1);
+                Read++;
                 if (++_bit == 8)
                 {
                     _zeros = Current == 0 ? _zeros + 1 : 0;

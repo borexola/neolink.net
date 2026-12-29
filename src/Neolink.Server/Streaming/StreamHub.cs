@@ -11,9 +11,38 @@ namespace Neolink.Streaming;
 public abstract record HubPacket(long Index);
 /// <summary>HasSps is only meaningful on keyframes (the hub's parameter-set scan
 /// always covers those); it saves every consumer a second full NAL scan of the
-/// same buffer.</summary>
-public sealed record HubVideo(long Index, byte[] AnnexB, bool Keyframe, uint RtpTs, bool HasSps = false)
-    : HubPacket(Index);
+/// same buffer. Params: on keyframes, the codec parameters they decode with.</summary>
+public sealed record HubVideo(long Index, byte[] AnnexB, bool Keyframe, uint RtpTs, bool HasSps = false,
+    VideoParams? Params = null) : HubPacket(Index);
+
+/// <summary>One complete set of codec parameters.</summary>
+public sealed record VideoParams(VideoCodec Codec, byte[] Sps, byte[] Pps, byte[]? Vps, uint Width, uint Height)
+{
+    /// <summary>Frames made with either set decode with both. A VPS says nothing a decoder needs here.</summary>
+    public bool SameAs(VideoParams other) => ReferenceEquals(this, other)
+        || (Codec == other.Codec && Pps.AsSpan().SequenceEqual(other.Pps) && H26x.SameSps(Codec, Sps, other.Sps));
+}
+
+/// <summary>How long the camera has stayed with the set it is sending. Shown every keyframe: some cameras
+/// slip in a stray group with another set, or keep switching.</summary>
+internal sealed class ParamsRun
+{
+    private VideoParams? _set;
+    private uint _last;
+    private double _seconds;
+
+    /// <summary>Seconds of video from the set's first keyframe to this one; 0 = it is the first.</summary>
+    public double Seconds(HubVideo keyframe)
+    {
+        if (keyframe.Params is not { } now) return 0;
+        if (_set != null && now.SameAs(_set))
+            _seconds += unchecked(keyframe.RtpTs - _last) / (double)FMp4.Timescale;
+        else
+            _seconds = 0;
+        (_set, _last) = (now, keyframe.RtpTs);
+        return _seconds;
+    }
+}
 /// <summary>One raw AAC access unit (no ADTS header). RTP clock = sample rate.</summary>
 public sealed record HubAudioAac(long Index, byte[] Au, uint RtpTs) : HubPacket(Index);
 /// <summary>16-bit little-endian mono PCM decoded from ADPCM. RTP clock = sample rate.</summary>
@@ -72,6 +101,11 @@ public sealed class StreamHub : IStreamHub, IMediaSink
     public uint Height { get; private set; }
     /// <summary>The size was read off the SPS (no side channel), so it follows each new one.</summary>
     private bool _sizeFromSps;
+    /// <inheritdoc/>
+    public VideoParams? Params { get; private set; }
+    // Only Params has these; recordings are written with the plain values above.
+    private byte[]? _picturePps;            // of several, the one the newest keyframe was made with
+    private (uint Width, uint Height)? _newSize; // the SPS changed size after the camera had told its own
 
     // --- Audio track info ---
     public AudioTrackInfo? Audio { get; private set; }
@@ -142,6 +176,7 @@ public sealed class StreamHub : IStreamHub, IMediaSink
             Width = info.Width;
             Height = info.Height;
             _sizeFromSps = false;
+            _newSize = null;
         }
     }
 
@@ -171,6 +206,9 @@ public sealed class StreamHub : IStreamHub, IMediaSink
         // the hub's per-frame hot path across every stream.
         bool paramsUpdated = false;
         bool frameHasSps = false;
+        var (oldCodec, oldSps) = (Codec, Sps);
+        List<byte[]>? framePps = null;
+        ReadOnlyMemory<byte> picture = default;
         bool needParams = frame.Keyframe || Sps == null || Pps == null
             || (frame.Codec == VideoCodec.H265 && Vps == null);
         if (needParams)
@@ -183,7 +221,8 @@ public sealed class StreamHub : IStreamHub, IMediaSink
                 switch (H26x.H264NalType(span))
                 {
                     case H26x.H264Sps: Sps = nal.ToArray(); paramsUpdated = true; frameHasSps = true; break;
-                    case H26x.H264Pps: Pps = nal.ToArray(); paramsUpdated = true; break;
+                    case H26x.H264Pps: (framePps ??= new()).Add(Pps = nal.ToArray()); paramsUpdated = true; break;
+                    case H26x.H264Idr: picture = nal; break;
                 }
             }
             else
@@ -192,10 +231,14 @@ public sealed class StreamHub : IStreamHub, IMediaSink
                 {
                     case H26x.H265Vps: Vps = nal.ToArray(); paramsUpdated = true; break;
                     case H26x.H265Sps: Sps = nal.ToArray(); paramsUpdated = true; frameHasSps = true; break;
-                    case H26x.H265Pps: Pps = nal.ToArray(); paramsUpdated = true; break;
+                    case H26x.H265Pps: (framePps ??= new()).Add(Pps = nal.ToArray()); paramsUpdated = true; break;
+                    case >= 16 and <= 21: picture = nal; break;
                 }
             }
         }
+        if (framePps != null)
+            _picturePps = framePps.Count > 1 && H26x.PpsId(frame.Codec, picture.Span) is { } id
+                ? framePps.FindLast(p => H26x.PpsId(frame.Codec, p) == id) ?? Pps : Pps;
 
         lock (_gate)
         {
@@ -213,6 +256,15 @@ public sealed class StreamHub : IStreamHub, IMediaSink
                 Height = h;
                 _sizeFromSps = true;
             }
+            // A camera that did tell its size is overruled once its SPS changes size.
+            if (!_sizeFromSps && frameHasSps && !Sps.AsSpan().SequenceEqual(oldSps)
+                && H26x.TryGetDimensions(frame.Codec, Sps, out var nw, out var nh)
+                && (_newSize != null || (oldSps != null && H26x.TryGetDimensions(oldCodec ?? frame.Codec, oldSps, out var ow, out var oh) && (ow != nw || oh != nh)))
+                && _newSize != (nw, nh))
+            {
+                _newSize = (nw, nh);
+                Log.Info($"{Name}: video size now {nw}x{nh}");
+            }
         }
 
         // H.265 needs the VPS too: an hvcC built without it is not a decodable
@@ -220,10 +272,24 @@ public sealed class StreamHub : IStreamHub, IMediaSink
         bool ready = Sps != null && Pps != null
                      && (frame.Codec == VideoCodec.H264 || Vps != null);
         if (ready)
+        {
+            if (paramsUpdated) UpdateParams(frame.Codec);
             _videoReady.TrySetResult();
+        }
 
-        Emit(new HubVideo(Interlocked.Increment(ref _index), frame.Data, frame.Keyframe, _videoRtpTs, frameHasSps),
+        Emit(new HubVideo(Interlocked.Increment(ref _index), frame.Data, frame.Keyframe, _videoRtpTs, frameHasSps,
+                 frame.Keyframe ? Params : null),
              frame.Keyframe, frame.Data.Length);
+    }
+
+    private void UpdateParams(VideoCodec codec)
+    {
+        var vps = codec == VideoCodec.H265 ? Vps : null;
+        var (width, height) = _newSize ?? (Width, Height);
+        if (Params is { } p && p.Codec == codec && p.Width == width && p.Height == height
+            && p.Sps.AsSpan().SequenceEqual(Sps) && p.Pps.AsSpan().SequenceEqual(_picturePps) && p.Vps.AsSpan().SequenceEqual(vps))
+            return; // cameras repeat them on every keyframe
+        Params = new VideoParams(codec, Sps!, _picturePps!, vps, width, height);
     }
 
     public void PublishAac(AacFrame frame)

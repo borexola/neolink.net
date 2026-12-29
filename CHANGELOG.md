@@ -33,7 +33,13 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **Reolink camera logins never go through a system proxy.**
 - **An account that could not be saved can be created again** once the disk is writable, instead of "already exists".
 - **Settings files with tokens and keys are private from the first byte written,** and still save on storage that refuses file permissions.
+- **Live view keeps playing when a camera changes its resolution or restarts its stream,** instead of going blank for a few seconds.
 - **Smaller fixes:** cameras can't be named `.` or `..`, folder fields holding only spaces count as empty, a camera's own event clips accept the RTSP login like other clips, odd numbers from a camera no longer fail a request, and the ingress path check is stricter.
+
+### Security
+
+- **Other websites are kept from watching or controlling a server without accounts** through the browser of someone on your network. One that fakes the server's address (DNS rebinding) still gets in: only accounts protect fully. If a web page of your own on another address uses the API, list it in `ui.cors_origins`.
+- **Accounts limited to some cameras no longer see bookmarks made for others.** Bookmarks saved before this version show only to accounts that see every camera.
 
 ## 1.2.9
 

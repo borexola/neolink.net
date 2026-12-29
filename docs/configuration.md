@@ -32,6 +32,7 @@ Cameras that are not Reolink take stream URLs instead of an address and login: s
 | `state_dir` | config dir | Where the UI's server-side state persists: `users.json` (sign-in accounts) and `settings.json` (per-user layouts/filters/recording switches) |
 | `reset_admin_password` | `false` | Recovery: while `true`, the login screen allows setting a new admin password from the LAN; the flag turns itself off after one reset |
 | `remote_setup` | `false` | The first-run admin setup and the admin-password reset only accept LAN addresses; `true` lets a public address do them (set up over a VPN that looks public) |
+| `cors_origins` | `[]` | Only for a server without accounts: other web pages that may use its API from the browser, e.g. `["https://ha.example:8123"]` ([details](streams.md#web-pages-on-another-address)). Showing the web UI in a frame needs nothing here |
 | `trickle_speed` | `4` | Playback speed of the review strip's ambient clip previews |
 | `language` | *(none)* | Seeds the default UI language (`en`, `fr`, `de`, `es`, `nl`, `pl`, `pt`) on a server whose state has none yet. Only a seed: the first-run dialog and ⚙ → Language own the setting afterwards (stored in `users.json`, applied live) |
 

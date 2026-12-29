@@ -1207,6 +1207,7 @@ if (config.WebPort > 0)
         UserStore = userStore,
         ResetAdminPassword = config.EffectiveResetAdminPassword,
         AllowRemoteSetup = config.Ui.RemoteSetup,
+        CorsOrigins = config.Ui.CorsOrigins,
         TrickleSpeed = config.Ui.TrickleSpeed,
         TalkEnabled = config.Ui.Talk,
         ShowBackgroundTasks = config.Ui.ShowBackgroundTasks,

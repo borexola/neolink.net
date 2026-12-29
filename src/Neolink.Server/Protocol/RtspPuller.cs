@@ -65,9 +65,12 @@ public sealed class RtspPuller
     private bool _lastMarker;           // the previous packet ended an access unit
     private bool _auBroken;             // a packet of this access unit was lost: it is dropped, not published
     private readonly MemoryStream _paramsAhead = new(); // parameter sets sent as a "frame" of their own
-    private bool _paramsAheadHasSps;
+    private ParamSets _setsAhead;       // which ones those are
     private byte[]? _spropNals;         // SPS/PPS(/VPS) from the SDP, injected before the first keyframe
-    private bool _spropInjected;
+    private ParamSets _setsSent;        // what the keyframes so far brought, the SDP's included
+
+    [Flags]
+    private enum ParamSets { None = 0, Sps = 1, Pps = 2, Vps = 4 }
 
     /// <summary>When video first reached the hub on this connection; null until then.</summary>
     public DateTime? StreamingSince { get; private set; }
@@ -727,12 +730,15 @@ public sealed class RtspPuller
         }
         if (_auNals.Count == 0) return;
         bool h264 = _codec == VideoCodec.H264;
-        bool keyframe = false, hasSps = false, hasPicture = false;
+        bool keyframe = false, hasPicture = false;
+        var sets = ParamSets.None;
         foreach (var nal in _auNals)
         {
             int t = h264 ? H26x.H264NalType(nal) : H26x.H265NalType(nal);
             keyframe |= h264 ? t == H26x.H264Idr : t is >= 16 and <= 21; // H.265: BLA/IDR/CRA (IRAP)
-            hasSps |= t == (h264 ? H26x.H264Sps : H26x.H265Sps);
+            if (t == (h264 ? H26x.H264Sps : H26x.H265Sps)) sets |= ParamSets.Sps;
+            else if (t == (h264 ? H26x.H264Pps : H26x.H265Pps)) sets |= ParamSets.Pps;
+            else if (!h264 && t == H26x.H265Vps) sets |= ParamSets.Vps;
             hasPicture |= h264 ? t is >= 1 and <= 5 : t is >= 0 and <= 31;
         }
         if (!hasPicture)
@@ -744,30 +750,36 @@ public sealed class RtspPuller
                 _paramsAhead.Write(StartCode);
                 _paramsAhead.Write(nal);
             }
-            _paramsAheadHasSps |= hasSps;
+            _setsAhead |= sets;
             _auNals.Clear();
             if (_paramsAhead.Length > MaxMessage)
             {
                 _paramsAhead.SetLength(0);
-                _paramsAheadHasSps = false;
+                _setsAhead = ParamSets.None;
             }
             return;
         }
-        hasSps |= _paramsAheadHasSps;
+        sets |= _setsAhead;
 
         _au.SetLength(0);
         // Some cameras never repeat SPS/PPS in-band: seed them from the SDP so the
-        // hub can answer DESCRIBE/init. Once injected, in-band sets take over.
-        if (keyframe && !hasSps && _spropNals != null && !_spropInjected)
+        // hub can answer DESCRIBE/init. Not once the camera has sent a full set of its own,
+        // which may be newer; part of one (an SPS without its PPS) still needs the SDP.
+        var fullSet = ParamSets.Sps | ParamSets.Pps | (h264 ? ParamSets.None : ParamSets.Vps);
+        if (keyframe)
         {
-            _au.Write(_spropNals);
-            _spropInjected = true;
+            _setsSent |= sets;
+            if (!sets.HasFlag(ParamSets.Sps) && _spropNals != null && _setsSent != fullSet)
+            {
+                _au.Write(_spropNals);
+                _setsSent = fullSet;
+            }
         }
         if (_paramsAhead.Length > 0)
         {
             _au.Write(_paramsAhead.GetBuffer(), 0, (int)_paramsAhead.Length);
             _paramsAhead.SetLength(0);
-            _paramsAheadHasSps = false;
+            _setsAhead = ParamSets.None;
         }
         foreach (var nal in _auNals)
         {
@@ -784,4 +796,6 @@ public sealed class RtspPuller
 
     /// <summary>Test seam: one RTP packet from the video channel.</summary>
     internal void FeedRtpForTest(byte[] pkt) => OnRtp(pkt);
+    internal byte[]? SpropNalsForTest { set => _spropNals = value; }
+    internal VideoCodec CodecForTest { set => _codec = value; }
 }
