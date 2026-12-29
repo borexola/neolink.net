@@ -6036,6 +6036,9 @@ public static class WebApi
 
     private sealed record ScrubWsRequest(string Camera, string Date, double T, string Mode);
 
+    private static bool IsScrubDate(string? s) => s is { Length: 10 }
+        && DateTime.TryParseExact(s, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out _);
+
     private static async Task ScrubTimelineWebSocketAsync(WebSocket ws, ScrubTrackStore store,
         IReadOnlyList<WebCameraInfo> cameras, Func<string, bool> canSeeNow, Func<bool>? signedIn,
         Func<string, bool> scrubEnabled, CancellationToken appCt)
@@ -6058,6 +6061,11 @@ public static class WebApi
             Volatile.Write(ref stopRequested, true);
             signal.Release();
         }
+
+        // Nothing is kept under a name the client made up: every list here is per configured camera, one entry
+        // each, so a client cannot make this socket hold more than that, whether it reads the replies or not.
+        string? Known(string? name) => string.IsNullOrWhiteSpace(name) ? null
+            : cameras.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))?.Name;
 
         // Watch for sign-out or revoked camera access (mirrors WhileVisibleAsync on /api/stream).
         var accessWatch = Task.Run(async () =>
@@ -6087,8 +6095,8 @@ public static class WebApi
 
         Action<ScrubIndexUpdate> onIdx = upd =>
         {
-            if (!canSeeNow(upd.Camera) || !scrubEnabled(upd.Camera)) return;
-            pendingIdx[$"{upd.Camera}|{upd.Date}"] = upd;
+            if (!requestedCams.ContainsKey(upd.Camera) || !canSeeNow(upd.Camera) || !scrubEnabled(upd.Camera)) return;
+            pendingIdx[upd.Camera] = upd; // the newest per camera
             if (upd.Ready && lastReqs.TryGetValue(upd.Camera, out var lr) && string.Equals(lr.Date, upd.Date, StringComparison.Ordinal))
                 pending[upd.Camera] = lr;
             signal.Release();
@@ -6129,15 +6137,20 @@ public static class WebApi
                             string.Equals(typeProp.GetString(), "prefetch", StringComparison.OrdinalIgnoreCase))
                         {
                             var pDate = root.TryGetProperty("date", out var pd) ? pd.GetString() : null;
-                            if (!string.IsNullOrWhiteSpace(pDate) && root.TryGetProperty("cameras", out var pc) && pc.ValueKind == JsonValueKind.Array)
+                            if (IsScrubDate(pDate) && root.TryGetProperty("cameras", out var pc) && pc.ValueKind == JsonValueKind.Array)
                             {
+                                // An honest page names each of its cameras once.
+                                if (pc.GetArrayLength() > cameras.Count + 16)
+                                {
+                                    EndForAuth("too many cameras");
+                                    return;
+                                }
                                 foreach (var item in pc.EnumerateArray())
                                 {
-                                    var cn = item.GetString();
-                                    if (string.IsNullOrWhiteSpace(cn) || !canSeeNow(cn) || !scrubEnabled(cn)) continue;
+                                    var cn = Known(item.GetString());
+                                    if (cn == null || !canSeeNow(cn) || !scrubEnabled(cn)) continue;
                                     requestedCams.TryAdd(cn, 0);
-                                    var upd = store.EnsureDayIndexStarted(cn, pDate);
-                                    pendingIdx[$"{upd.Camera}|{upd.Date}"] = upd;
+                                    pendingIdx[cn] = store.EnsureDayIndexStarted(cn, pDate!);
                                 }
                                 signal.Release();
                             }
@@ -6148,18 +6161,20 @@ public static class WebApi
                         var date = root.TryGetProperty("date", out var dp) ? dp.GetString() : null;
                         if (!root.TryGetProperty("t", out var tp) || tp.ValueKind != JsonValueKind.Number) continue;
                         double t = tp.GetDouble();
-                        var mode = root.TryGetProperty("mode", out var mp) ? (mp.GetString() ?? "webcodecs") : "webcodecs";
-                        if (string.IsNullOrWhiteSpace(camera) || string.IsNullOrWhiteSpace(date) || !double.IsFinite(t))
+                        var mode = root.TryGetProperty("mode", out var mp)
+                            && string.Equals(mp.GetString(), "mse", StringComparison.OrdinalIgnoreCase) ? "mse" : "webcodecs";
+                        if (string.IsNullOrWhiteSpace(camera) || !IsScrubDate(date) || !double.IsFinite(t))
                             continue;
                         if (!canSeeNow(camera))
                         {
                             EndForAuth("access revoked");
                             return;
                         }
-                        requestedCams.TryAdd(camera, 0);
-                        var req = new ScrubWsRequest(camera, date, t, mode);
-                        lastReqs[camera] = req;
-                        pending[camera] = req;
+                        if (Known(camera) is not { } known) continue; // no such camera: nothing to keep
+                        var req = new ScrubWsRequest(known, date!, t, mode);
+                        requestedCams.TryAdd(known, 0);
+                        lastReqs[known] = req;
+                        pending[known] = req;
                         signal.Release();
                     }
                     catch { /* malformed request ignored */ }

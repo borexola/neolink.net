@@ -16516,6 +16516,118 @@ public static class SelfTest
             }
         });
 
+        Test("web API: /api/timeline/scrub keeps nothing a client makes up, read or not", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            try
+            {
+                int port = FreeTcpPort();
+                var store = new Recording.EventStore(dir);
+                var recSettings = new Recording.RecordingSettings(dir);
+                var cams = new List<Web.WebCameraInfo>();
+                for (int i = 0; i < 40; i++)
+                {
+                    var n = $"cam{i:00}";
+                    cams.Add(new Web.WebCameraInfo(n,
+                        new List<Web.WebStreamInfo> { new("mainStream", $"/{n}/mainStream", new Streaming.StreamHub(n)) },
+                        new StubCameraControl(n), PermittedUsers: null));
+                    recSettings.Update(n, events: true, continuous: true, eventTypes: null, setEventTypes: false, scrub: true);
+                }
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1",
+                    Port = port,
+                    WebUi = false,
+                    Cameras = cams,
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    Events = store,
+                    ScrubStore = new Recording.ScrubTrackStore(store),
+                    RecordingSettings = recSettings,
+                    UserStore = new Web.UserStore(dir),
+                    Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                    Viewers = new Streaming.ViewerRegistry(),
+                }, cts.Token);
+
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+                var kdl = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < kdl) { Thread.Sleep(100); }
+                }
+
+                var url = new Uri($"ws://127.0.0.1:{port}/api/timeline/scrub");
+                using var rcv = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                rcv.CancelAfter(TimeSpan.FromSeconds(60));
+                void Send(System.Net.WebSockets.ClientWebSocket to, string json) =>
+                    to.SendAsync(Encoding.UTF8.GetBytes(json), System.Net.WebSockets.WebSocketMessageType.Text, true, rcv.Token).GetAwaiter().GetResult();
+                var buf = new byte[8192];
+                // Reads up to the next "gap" answer and returns the second it was asked for; counts what came before it.
+                double NextGap(System.Net.WebSockets.ClientWebSocket from, ref int skipped)
+                {
+                    while (true)
+                    {
+                        var r = from.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
+                        AssertEq(r.MessageType, System.Net.WebSockets.WebSocketMessageType.Text);
+                        using var doc = System.Text.Json.JsonDocument.Parse(buf.AsMemory(0, r.Count));
+                        if (doc.RootElement.GetProperty("type").GetString() == "gap") return doc.RootElement.GetProperty("t").GetDouble();
+                        skipped++;
+                    }
+                }
+                string all = string.Join(",", cams.Select(c => $"\"{c.Name}\""));
+
+                // Honest use on a server with many cameras: all of them in one go, an answer for each.
+                using var ws = new System.Net.WebSockets.ClientWebSocket();
+                ws.ConnectAsync(url, cts.Token).GetAwaiter().GetResult();
+                Send(ws, $"{{\"type\":\"prefetch\",\"date\":\"2026-12-05\",\"cameras\":[{all}]}}");
+                for (int i = 0; i < cams.Count; i++)
+                    Send(ws, $"{{\"camera\":\"{cams[i].Name}\",\"date\":\"2026-12-05\",\"t\":{100 + i}}}");
+                int unread = 0;
+                var answered = new HashSet<double>();
+                while (answered.Count < cams.Count) answered.Add(NextGap(ws, ref unread));
+
+                // 64 MB of made-up camera names and days, the replies left unread: none of it is kept.
+                long before = GC.GetTotalMemory(true);
+                var pad = new string('x', 15800);
+                for (int i = 0; i < 4000; i++)
+                {
+                    Send(ws, $"{{\"camera\":\"{i}-{pad}\",\"date\":\"2026-12-05\",\"t\":36000}}");
+                    if (i % 8 == 0)
+                        Send(ws, $"{{\"type\":\"prefetch\",\"date\":\"{2000 + i / 8:0000}-01-01\",\"cameras\":[{all}]}}");
+                    if (i % 8 == 4)
+                        Send(ws, $"{{\"type\":\"prefetch\",\"date\":\"{i}-{pad[..8000]}\",\"cameras\":[\"{i}-{pad[..7000]}\",\"cam00\"]}}");
+                }
+                Send(ws, "{\"camera\":\"cam00\",\"date\":\"2026-12-06\",\"t\":7}");
+                unread = 0;
+                AssertEq(NextGap(ws, ref unread), 7.0);
+                long grown = GC.GetTotalMemory(true) - before;
+                Assert(grown < 24L * 1024 * 1024, $"made-up names and days are not kept (the server grew {grown / 1024 / 1024} MB)");
+                Assert(unread <= 500 * cams.Count, $"replies do not pile up for a client that does not read ({unread})");
+                AssertEq(ws.State, System.Net.WebSockets.WebSocketState.Open);
+
+                // More cameras in one request than the server has: the socket is closed.
+                using var many = new System.Net.WebSockets.ClientWebSocket();
+                many.ConnectAsync(url, cts.Token).GetAwaiter().GetResult();
+                Send(many, $"{{\"type\":\"prefetch\",\"date\":\"2026-12-05\",\"cameras\":[{string.Join(",", Enumerable.Range(0, cams.Count + 17).Select(i => $"\"no{i}\""))}]}}");
+                var end = many.ReceiveAsync(buf, rcv.Token).GetAwaiter().GetResult();
+                AssertEq(end.MessageType, System.Net.WebSockets.WebSocketMessageType.Close);
+                AssertEq(many.CloseStatus, System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+            }
+            finally
+            {
+                cts.Cancel();
+                if (server != null) try { server.GetAwaiter().GetResult(); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
         Test("web API: /api/timeline/scrub enforces socket cap, sign-out and lost camera access", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
