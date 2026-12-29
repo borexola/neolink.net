@@ -20,6 +20,9 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ### Fixed
 
+- **Opening one camera and going back to the wall is faster.** Stream switches avoid duplicate connections. On a computer, a recent picture stays visible with "connecting…" while the new video starts.
+- **Live video retries immediately when the browser decoder fails.** This cuts the delay opening an H.265 camera in Brave with a full wall and event strip. On cameras that stay awake, the tile uses the sub stream between HD retries and keeps trying HD even if the sub stream goes down.
+- **Walls of more than twelve tiles load faster in Chrome, Edge and Brave.** The browser held the last tiles back for up to 5 seconds.
 - **An RTSP user listed twice in the config no longer stops the server from starting.** The first entry is used and the log names the other.
 - **A damaged audio frame can no longer leave a camera without sound until a restart.**
 - **Home Assistant add-on: automatic MQTT turns TLS off again for a plain broker.** A TLS setting left over from another broker stopped the connection.

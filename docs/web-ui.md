@@ -9,12 +9,23 @@ on `web_port` (default 8655) or turn it off with `"webui": false`.
   ~0.35 s cushion for cameras that deliver per-frame (it grows only if the
   link stutters), more for cameras that batch whole GOPs (an adaptive jitter
   buffer measures each stream's cadence).
+- **Only what you watch is streamed**: with one camera open, the other tiles
+  hold no stream. On a computer, a tile shows its last picture (at most two
+  minutes old) with "connecting…" until its video plays, grey and dark after
+  10 s; signing out removes these pictures. Touch devices skip them.
+- **When the browser finds no free video decoder** the tile tries again at once,
+  then uses the camera's sub stream if available. The tile keeps probing HD even
+  if the sub stream is down, and returns to the sub stream if an HD probe
+  disconnects or shows no frame within 10 seconds. Sleep-friendly cameras retry
+  decoder failures on the selected stream at the normal three-second interval.
+  On Linux, Chromium-based browsers can run out of hardware decoders when
+  several videos are open and may have no software fallback for H.265.
 - **Audio** for AAC cameras: streams start muted (browser autoplay rules), the
   speaker button unmutes; event clips and 24/7 recordings carry audio too.
   ADPCM-only cameras play audio via RTSP only.
-- **H.265 main streams** need hardware decode (Safari, Edge, Chrome with HW
-  support; not Firefox): the UI detects this and suggests the H.264 sub
-  stream. The RTSP side serves H.265 regardless.
+- **H.265 main streams** depend on the browser's HEVC support. If the browser
+  reports that the codec is unsupported, the UI falls back to the H.264 sub
+  stream if available. The RTSP side serves H.265 regardless.
 - **Two-way talk (opt-in)** for cameras with a speaker: a mic button on the
   maximized tile / quick view streams your microphone to the camera
   (resampled and ADPCM-encoded server-side). Enable in *Server settings →

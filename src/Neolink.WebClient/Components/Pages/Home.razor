@@ -714,6 +714,7 @@
                         <video id="vid-@index" muted playsinline></video>
                         <img class="tile-poster" src="@SnapshotPoster(slot.Camera)" alt=""
                              onerror="this.style.display='none'" />
+                        <canvas class="tile-hold"></canvas>
                         <div class="tile-status">@T["connecting…"]</div>
                         @if (Batt(index) is { } batt)
                         {
@@ -3734,6 +3735,7 @@
     private bool _showLayouts;
 
     private readonly Dictionary<int, string> _attached = new();
+    private bool _heldDropped; // the tiles' last pictures are gone since sign-out
     private PeriodicTimer? _pollTimer;
 
     // ---- battery cameras: a viewing budget, because watching costs charge ----
@@ -9525,14 +9527,26 @@
 
     // ------------------------------------------------------------ player reconciliation
 
-    private string? WsUrl(ViewSlot slot)
+    private string? WsUrl(ViewSlot slot) => WsUrl(slot.Path);
+
+    /// <summary>The camera's sub stream, for the player to fall back on while the main one finds no
+    /// decoder; null when the tile plays it already.</summary>
+    private string? SubUrl(ViewSlot slot)
     {
-        if (slot.Path == null || string.IsNullOrWhiteSpace(_server)) return null;
+        var cam = _cameras.FirstOrDefault(c => string.Equals(c.Name, slot.Camera, StringComparison.OrdinalIgnoreCase));
+        if (cam?.Sleeps == true) return null;
+        var sub = cam?.Streams.FirstOrDefault(s => s.Kind == "subStream")?.Path;
+        return sub == slot.Path ? null : WsUrl(sub);
+    }
+
+    private string? WsUrl(string? path)
+    {
+        if (path == null || string.IsNullOrWhiteSpace(_server)) return null;
         var baseUrl = _server.TrimEnd('/');
         baseUrl = baseUrl.StartsWith("https", StringComparison.OrdinalIgnoreCase)
             ? "wss" + baseUrl["https".Length..]
             : "ws" + baseUrl["http".Length..];
-        return $"{baseUrl}/api/stream?path={Uri.EscapeDataString(slot.Path)}{SocketQuery()}";
+        return $"{baseUrl}/api/stream?path={Uri.EscapeDataString(path)}{SocketQuery()}";
     }
 
     /// <summary>
@@ -9550,7 +9564,8 @@
         int upper = Math.Max(_slots.Count, _attached.Count == 0 ? 0 : _attached.Keys.Max() + 1);
         // Every attach/detach of this pass goes to JS as ONE call: a round trip per
         // tile is what made a twenty-tile wall come up one tile at a time. The
-        // bookkeeping is applied only once that call has succeeded.
+        // bookkeeping comes first: the next render is often here before the call
+        // returns, and would open every stream a second time.
         var ops = new List<object>();
         var detaching = new List<int>();
         var attaching = new List<(int Index, string Url)>();
@@ -9581,7 +9596,8 @@
 
             if (desired != null)
             {
-                ops.Add(new { id = $"vid-{i}", url = desired }); // attach replaces any current player
+                var slot = _slots[i];
+                ops.Add(new { id = $"vid-{i}", url = desired, sub = SubUrl(slot), sleepFriendly = IsSleepFriendly(slot.Camera) });
                 attaching.Add((i, desired));
             }
             else
@@ -9593,22 +9609,44 @@
 
         // The quick-view pop-up has its own player, independent of the grid slots.
         string? quick = (!Locked && _quickView != null) ? WsUrl(_quickView) : null;
-        if (quick != _quickAttached)
-            ops.Add(new { id = QuickVideoId, url = quick });
+        bool quickChanged = quick != _quickAttached;
+        if (quickChanged)
+            ops.Add(new { id = QuickVideoId, url = quick, sub = _quickView is { } qv ? SubUrl(qv) : null,
+                sleepFriendly = IsSleepFriendly(_quickView?.Camera) });
 
-        if (ops.Count > 0)
+        // Signing out also drops the last pictures the tiles hold.
+        bool drop = Locked && !_heldDropped;
+        _heldDropped = Locked;
+
+        if (ops.Count > 0 || drop)
         {
-            await JS.InvokeVoidAsync("neolink.attachMany", ops);
             foreach (var i in detaching) _attached.Remove(i);
             foreach (var (i, url) in attaching)
             {
+                bool again = _attached.TryGetValue(i, out var was) && was == "";
                 _attached[i] = url;
                 // The budget runs from ATTACH, not from the first frame: the camera
                 // is held awake from the moment the server connects, so that is the
                 // honest start of the cost.
-                if (_batt.TryGetValue(i, out var b)) b.AttachedUtc = DateTime.UtcNow;
+                if (!again && _batt.TryGetValue(i, out var b)) b.AttachedUtc = DateTime.UtcNow;
             }
-            if (quick != _quickAttached) _quickAttached = quick;
+            _quickAttached = quick;
+            // A call lost with the page's connection never answers, and Blazor would wait 60 s for it.
+            try { await JS.InvokeVoidAsync("neolink.attachMany", TimeSpan.FromSeconds(10), ops, Locked); }
+            catch (Exception ex)
+            {
+                // Unknown what the page did ("" is neither a stream nor an empty tile): the next pass
+                // tells it again. That pass waits for the page to be back, so this cannot spin.
+                foreach (var i in detaching) _attached.TryAdd(i, "");
+                foreach (var (i, url) in attaching)
+                    if (_attached.TryGetValue(i, out var now) && now == url) _attached[i] = "";
+                if (quickChanged && _quickAttached == quick) _quickAttached = "";
+                if (drop) _heldDropped = false;
+                if (ex is JSDisconnectedException) return; // the page is gone for good
+                if (ex is not TaskCanceledException) throw;
+                if (!_bgStop) StateHasChanged();
+                return;
+            }
         }
 
         // This runs from OnAfterRender, so a tile that only just became known as a
@@ -9651,7 +9689,7 @@
         return changed;
     }
 
-    private bool IsSleepFriendly(string camera) =>
+    private bool IsSleepFriendly(string? camera) =>
         _cameras.FirstOrDefault(c => string.Equals(c.Name, camera, StringComparison.OrdinalIgnoreCase))?.Sleeps == true;
 
     /// <summary>

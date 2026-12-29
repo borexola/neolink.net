@@ -44,9 +44,115 @@
     };
     document.addEventListener('visibilitychange', () => syncLiveSleep());
 
+    // ---- the last picture stays up while a tile's next stream starts ----
+    // Not on touch devices: their few decoders and slower canvases stay out of it.
+    const HOLD_CLEAR = 10_000;     // shown for longer than this it turns grey and dark (ms)
+    const HOLD_MAX_AGE = 120_000;  // same limit as the snapshot stills' maxStale (ms)
+    const hold = {
+        off: matchMedia('(pointer: coarse)').matches,
+        canvas: (video) => video.parentElement?.querySelector(':scope > .tile-hold'),
+        take(video, cam, at) {
+            const c = !this.off && video.readyState >= 2 && video.videoWidth ? this.canvas(video) : null;
+            if (!c) return;
+            c._cam = null;
+            const scale = Math.min(1, 960 / video.videoWidth);
+            c.width = Math.round(video.videoWidth * scale);
+            c.height = Math.round(video.videoHeight * scale);
+            try { c.getContext('2d').drawImage(video, 0, 0, c.width, c.height); } catch { return; }
+            c._cam = cam;
+            c._at = at;                    // wall clock: a night asleep counts too
+            c._took = performance.now();
+        },
+        /// `lost`: a stream just broke off. Only the picture taken this moment counts then, so a
+        /// camera that stays away does not get an old one back on every retry.
+        show(video, cam, lost) {
+            const c = this.off ? null : this.canvas(video);
+            if (!c) return;
+            const age = c._cam === cam ? Date.now() - c._at : Infinity;
+            const fresh = age >= 0 && age < HOLD_MAX_AGE;
+            if (lost && !(performance.now() - c._took <= 500)) {
+                if (!fresh) this.hide(video);
+                return;
+            }
+            this.hide(video);
+            if (fresh) {
+                c.classList.add('on');
+                c._dim = setTimeout(() => c.classList.add('old'), HOLD_CLEAR);
+                c._timer = setTimeout(() => this.hide(video), HOLD_MAX_AGE - age);
+            }
+            else if (video.dataset.everLive) this.still(video);
+        },
+        hide(video) {
+            const c = this.canvas(video);
+            if (!c) return;
+            clearTimeout(c._timer);
+            clearTimeout(c._dim);
+            c.classList.remove('on', 'old');
+        },
+        shown(video) { return !!this.canvas(video)?.classList.contains('on'); },
+        /// Signed out: nobody else may see what these tiles showed.
+        drop() {
+            for (const c of document.querySelectorAll('.tile-hold')) {
+                clearTimeout(c._timer);
+                clearTimeout(c._dim);
+                c.classList.remove('on', 'old');
+                c._cam = null;
+                c.width = c.height = 0;
+            }
+        },
+        /// Another camera, or a picture too old to show: back to the snapshot, once a fresh one is here.
+        still(video) {
+            const img = video.parentElement?.querySelector(':scope > .tile-poster');
+            if (!img) return;
+            const src = img.src.replace(/&_=\d+$/, '') + '&_=' + Date.now();
+            const pre = new Image();
+            pre.onload = () => {
+                if (!video.isConnected || video.dataset.live || img.src.replace(/&_=\d+$/, '') !== src.replace(/&_=\d+$/, '')) return;
+                img.style.display = '';
+                img.src = src;
+                delete video.dataset.everLive;
+            };
+            pre.src = src;
+        },
+    };
+    // Chromium holds sockets back for up to 5 s when more than a dozen are opening at
+    // once (a 16-tile wall: 2 s instead of 0.2), so there they open ten at a time.
+    const dial = {
+        max: window.chrome ? 10 : Infinity,
+        opening: new Set(),
+        waiting: new Set(),
+        start(p) {
+            if (this.opening.size >= this.max) { this.waiting.add(p); return; }
+            this.opening.add(p);
+            p.dialTimer = setTimeout(() => this.done(p), 3000); // one that hangs must not hold up the rest
+            p.open();
+        },
+        done(p) {
+            clearTimeout(p.dialTimer);
+            this.waiting.delete(p);
+            if (!this.opening.delete(p)) return;
+            for (const next of this.waiting) { this.waiting.delete(next); this.start(next); break; }
+        },
+    };
+    // Whose picture it is: the stream's address without main/sub, so camera, server and sign-in.
+    const camOf = (wsUrl) => wsUrl.replace(/%2F[^%&]*(?=&|$)/i, '');
+
+    // A browser may need a moment to free a decoder. Retry quickly, then back off.
+    const DECODER_RETRY = [0, 250, 1000, 3000];
+    const HD_AGAIN = 3000;         // on the sub stream meanwhile: main again after this, then doubled (ms)
+    const HD_AGAIN_MAX = 120_000;
+    const HD_FIRST_FRAME = 10_000; // allow for a slow keyframe, including time to connect
+
     class Player {
-        constructor(video, wsUrl) {
+        /// `subUrl`: the same camera's sub stream, shown while the main one finds no decoder.
+        constructor(video, wsUrl, subUrl, sleepFriendly) {
+            this.sleepFriendly = sleepFriendly;
+            this.url = wsUrl;
+            this.subUrl = subUrl || null;
+            this.fails = 0;        // decoder failures in a row
+            this.hdAgain = HD_AGAIN;
             this.video = video;
+            this.cam = camOf(wsUrl);
             // Blazor renders the `muted` attribute, but on dynamically created
             // elements that only sets defaultMuted: the live property stays false,
             // and unmuted autoplay is blocked until a user gesture (symptom: frozen
@@ -78,8 +184,21 @@
             // a flaky camera flashes an old frame back over a frozen-but-newer last
             // frame on each 3 s retry.
             this.onPlaying = () => {
-                this.video.dataset.live = '1';
-                this.video.dataset.everLive = '1';
+                const source = this.ms;
+                if (!source || this.video.error) return;
+                const live = () => {
+                    if (this.ms !== source || this.video.error) return;
+                    this.video.dataset.everLive = this.video.dataset.live = '1';
+                    this.liveAt ||= performance.now();
+                    hold.hide(this.video);
+                    clearTimeout(this.hdDeadline);
+                    this.hdDeadline = null;
+                };
+                // 'playing' comes before the first frame, and sometimes without one: a held
+                // picture keeps its "connecting…" until there is a new one on screen.
+                if ((hold.shown(this.video) || this.hdDeadline) && this.video.requestVideoFrameCallback)
+                    this.video.requestVideoFrameCallback(live);
+                else live();
             };
             // Footage waiting past a hole is a gap to hop; nothing buffered ahead
             // is a real underrun, so the cushion was too thin.
@@ -90,6 +209,8 @@
             };
             video.addEventListener('playing', this.onPlaying);
             video.addEventListener('waiting', this.onWaiting);
+            this.onError = () => { if (this.ms && video.error) this.decoderFailed(video.error.message); };
+            video.addEventListener('error', this.onError);
             // Session totals for the stats panel: the same events as `diag`, but
             // never reset, so the readout shows the whole session rather than
             // whatever landed inside the current 30 s console window.
@@ -107,26 +228,30 @@
             this.diagTimer = setInterval(() => {
                 const d = this.diag;
                 if (d.resync || d.hop || d.stall) {
-                    const path = decodeURIComponent((this.wsUrl.split('path=')[1] || this.wsUrl).split('&')[0]);
-                    console.info(`[neolink] live ${path}: last 30s, ${d.hop} skip(s) over footage that never arrived `
+                    console.info(`[neolink] live ${this.path()}: last 30s, ${d.hop} skip(s) over footage that never arrived `
                         + `(server/network drops), ${d.resync} live-edge resync(s) (player fell behind), ${d.stall} stall(s)`);
                 }
                 this.diag = { resync: 0, hop: 0, stall: 0 };
             }, 30_000);
+            hold.show(video, this.cam);
             this.connect();
         }
 
         connect() {
-            if (!this.alive || this.sleeping) return;
+            if (this.alive && !this.sleeping) dial.start(this);
+        }
+
+        open() {
+            this.lastMsgAt = this.heardAt = 0; // nor is the pause before a reconnect
             try {
                 // reinit: this player takes a new init when the camera's video changes, on the open socket.
                 this.ws = new WebSocket(this.wsUrl + '&reinit=1');
             } catch {
-                this.retry();
+                this.linkFailed();
                 return;
             }
             this.ws.binaryType = 'arraybuffer';
-            this.ws.onopen = () => { this.openedAt = performance.now(); };
+            this.ws.onopen = () => { this.openedAt = performance.now(); dial.done(this); };
             this.ws.onmessage = (e) => {
                 if (typeof e.data === 'string') {
                     const meta = JSON.parse(e.data);
@@ -134,13 +259,16 @@
                     else this.setup(meta);
                     this.initNext = true;
                 } else {
+                    const first = this.afterInit; // the wait for a camera to start is no delivery gap
+                    this.afterInit = this.initNext;
                     if (this.initNext) { this.initNext = false; e.data.isInit = true; }
+                    else this.gotVideo(Date.now());
                     this.bytes += e.data.byteLength;
                     // Track delivery cadence: the jitter buffer must cover the largest
                     // gap between deliveries (GOP-batching cameras pause for seconds).
                     const now = performance.now() / 1000;
                     if (this.lastMsgAt > 0) {
-                        this.msgGaps.push(now - this.lastMsgAt);
+                        this.msgGaps.push(first ? 0 : now - this.lastMsgAt);
                         if (this.msgGaps.length > 10) this.msgGaps.shift();
                         const maxGap = Math.max(...this.msgGaps);
                         this.latencyTarget = Math.min(MAX_LATENCY, Math.max(this.latencyFloor, maxGap * 1.25 + 0.3));
@@ -156,16 +284,72 @@
                     this.pump();
                 }
             };
-            this.ws.onclose = () => { this.teardownMse(); this.retry(); };
-            this.ws.onerror = () => { try { this.ws.close(); } catch { } };
+            this.ws.onclose = () => this.linkFailed();
+            this.ws.onerror = () => this.linkFailed();
         }
 
-        retry() {
+        /// When the footage on screen came in. After a long pause (the computer slept) the first
+        /// messages can be old ones still queued, so they do not count.
+        gotVideo(now) {
+            if (this.heardAt && now - this.heardAt > 30_000) this.resumedAt = now;
+            this.heardAt = now;
+            if (!(now - this.resumedAt < 2000)) this.videoAt = now;
+        }
+
+        linkFailed() {
+            if (this.hdDeadline) this.showSub();
+            else this.restart(3000);
+        }
+
+        decoderFailed(text) {
+            if (this.liveAt && performance.now() - this.liveAt > 10_000) {
+                this.fails = 0;
+                if (this.wsUrl === this.url) this.hdAgain = HD_AGAIN;
+            }
+            console.warn(`[neolink] live ${this.path()}: the video decoder failed (${text}), trying again`);
+            if (this.wsUrl === this.url) window.neolink.trickleYield();
+            if (this.hdDeadline) this.showSub();
+            else if (this.sleepFriendly || this.wsUrl !== this.url) this.restart(3000);
+            else {
+                const wait = DECODER_RETRY[Math.min(this.fails++, DECODER_RETRY.length - 1)];
+                if (this.subUrl && this.fails >= 3) this.showSub();
+                else this.restart(wait);
+            }
+        }
+
+        /// The sub stream until the main one works: never saved, and the main one is tried again.
+        showSub() {
+            this.wsUrl = this.subUrl;
+            this.fails = 0;
+            this.restart(0);
+            this.scheduleHd();
+        }
+
+        scheduleHd() {
+            const again = () => {
+                if (document.hidden) { this.hdTimer = setTimeout(again, 5000); return; }
+                this.wsUrl = this.url;
+                this.hdAgain = Math.min(HD_AGAIN_MAX, this.hdAgain * 2);
+                this.restart(0);
+                this.hdDeadline = setTimeout(() => this.showSub(), HD_FIRST_FRAME);
+            };
+            this.hdTimer = setTimeout(again, this.hdAgain);
+        }
+
+        restart(wait) {
+            this.stopStream(this.wsUrl !== this.url);
+            hold.show(this.video, this.cam, true);
+            this.retry(wait);
+        }
+
+        path() { return decodeURIComponent((this.wsUrl.split('path=')[1] || this.wsUrl).split('&')[0]); }
+
+        retry(wait = 3000) {
             if (!this.alive || this.sleeping) return;
             this.reconnects++;
             delete this.video.dataset.live;
             clearTimeout(this.timer);
-            this.timer = setTimeout(() => this.connect(), 3000);
+            this.timer = setTimeout(() => this.connect(), wait);
         }
 
         /// One playback-health event: counted for the 30 s console line AND for
@@ -181,6 +365,7 @@
 
         setup(meta) {
             this.teardownMse();
+            hold.show(this.video, this.cam, true);
             this.meta = meta;
             // iPhone Safari has NO classic MediaSource: since iOS 17.1 Apple
             // ships ManagedMediaSource instead, near drop-in, but it must be
@@ -194,6 +379,13 @@
                 return;
             }
             if (!MS.isTypeSupported(meta.mime)) {
+                if (this.hdDeadline) { this.showSub(); return; }
+                if (this.wsUrl !== this.url) {
+                    this.subUrl = null;
+                    this.wsUrl = this.url;
+                    this.restart(3000);
+                    return;
+                }
                 // Typically H.265 where the browser has no hardware decoder.
                 this.setStatus('⚠ ' + meta.codec + ' not supported by this browser');
                 this.alive = false;
@@ -211,7 +403,7 @@
             if (meta.audio) this.video.dataset.audio = '1';
             else delete this.video.dataset.audio;
             window.neolink.audioSync();
-            this.ms = new MS();
+            const source = this.ms = new MS();
             this.mms = false;
             this.msStreaming = true;
             if (window.ManagedMediaSource && this.ms instanceof window.ManagedMediaSource) {
@@ -222,13 +414,20 @@
                 // deliveries queue up while it says stop.
                 this.mms = true;
                 this.video.disableRemotePlayback = true;
-                this.ms.addEventListener('startstreaming', () => { this.msStreaming = true; this.pump(); });
-                this.ms.addEventListener('endstreaming', () => { this.msStreaming = false; });
+                source.addEventListener('startstreaming', () => {
+                    if (this.ms !== source) return;
+                    this.msStreaming = true;
+                    this.pump();
+                });
+                source.addEventListener('endstreaming', () => {
+                    if (this.ms === source) this.msStreaming = false;
+                });
             }
             this.video.src = URL.createObjectURL(this.ms);
-            this.ms.addEventListener('sourceopen', () => {
-                if (!this.ms) return;
-                this.sb = this.ms.addSourceBuffer(meta.mime);
+            source.addEventListener('sourceopen', () => {
+                if (this.ms !== source) return;
+                try { this.sb = source.addSourceBuffer(meta.mime); }
+                catch (e) { this.decoderFailed(e.name); return; }
                 this.sb.mode = 'segments';
                 this.sb.addEventListener('updateend', () => this.pump());
                 this.pump();
@@ -270,9 +469,9 @@
                 }
                 try {
                     this.sb.appendBuffer(buf);
-                } catch {
+                } catch (e) {
                     // QuotaExceeded or detached buffer: force a clean reconnect
-                    try { this.ws.close(); } catch { }
+                    this.decoderFailed(this.video.error?.message || e.name);
                     return;
                 }
             }
@@ -302,10 +501,17 @@
                         // below closes the gap at speed instead.
                         this.catchingUp = span > this.latencyTarget + 0.5;
                         this.startedAt = performance.now();
-                        this.seek(b.start(last), 2000);
+                        // Already there: a seek would only start the decoder over.
+                        if (!this.mms && t >= b.start(last) && t < b.start(last) + 0.05)
+                            this.quietUntil = performance.now() + 2000;
+                        else
+                            this.seek(b.start(last), 2000);
                         // If playback is refused (autoplay policy), clear `started` so the
                         // next delivery retries instead of freezing on the first frame.
-                        this.video.play().catch(() => { this.started = false; this.catchingUp = false; });
+                        const source = this.ms;
+                        this.video.play().catch(() => {
+                            if (this.ms === source) this.started = this.catchingUp = false;
+                        });
                     }
                     return;
                 }
@@ -407,7 +613,7 @@
             } catch { }
             return {
                 at: performance.now(),
-                path: decodeURIComponent((this.wsUrl.split('path=')[1] || '').split('&')[0]),
+                path: this.path(),
                 codec: this.meta && this.meta.codec, mime: this.meta && this.meta.mime,
                 srcW: this.meta && this.meta.width, srcH: this.meta && this.meta.height,
                 hasAudio: !!(this.meta && this.meta.audio), muted: v.muted,
@@ -442,6 +648,8 @@
             this.queue = [];
             this.started = false;
             this.catchingUp = false;
+            if (this.liveAt) hold.take(this.video, this.cam, this.videoAt);
+            this.liveAt = 0;
             try { this.video.playbackRate = 1.0; } catch { }
             delete this.video.dataset.live;
             if (this.video.src) {
@@ -454,12 +662,35 @@
 
         destroy() {
             this.alive = false;
-            clearTimeout(this.timer);
             clearInterval(this.diagTimer);
+            this.video.removeEventListener('error', this.onError);
             this.video.removeEventListener('playing', this.onPlaying);
             this.video.removeEventListener('waiting', this.onWaiting);
-            try { this.ws && this.ws.close(); } catch { }
+            this.stopStream();
+            hold.hide(this.video);
+        }
+
+        stopStream(keepHdProbe = false) {
+            clearTimeout(this.timer);
+            if (!keepHdProbe) {
+                clearTimeout(this.hdTimer);
+                this.hdTimer = null;
+            }
+            clearTimeout(this.hdDeadline);
+            this.hdDeadline = null;
+            this.closeSocket();
             this.teardownMse();
+        }
+
+        /// Closed by choice. Its close event can come seconds later, when the video element
+        /// already belongs to the next player, so nothing may listen to it any more.
+        closeSocket() {
+            const ws = this.ws;
+            this.ws = null;
+            dial.done(this);
+            if (!ws) return;
+            ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+            try { ws.close(); } catch { }
         }
 
         /// The shell's nap: the window is hidden, so stop the STREAM, not just
@@ -467,20 +698,17 @@
         sleep() {
             if (this.sleeping || !this.alive) return;
             this.sleeping = true;
-            clearTimeout(this.timer);
-            if (this.ws) {
-                this.ws.onclose = null;   // closed by choice, not a failure: no retry loop
-                this.ws.onerror = null;
-                try { this.ws.close(); } catch { }
-                this.ws = null;
-            }
-            this.teardownMse();
+            this.stopStream();
         }
 
         wake() {
             if (!this.sleeping) return;
             this.sleeping = false;
-            if (this.alive) this.connect();   // straight away, no 3 s retry wait
+            if (!this.alive) return;
+            this.wsUrl = this.url;
+            this.fails = 0;
+            hold.show(this.video, this.cam);
+            this.connect();   // straight away, no 3 s retry wait
         }
     }
 
@@ -1409,11 +1637,12 @@
         // `suspend` RELEASES their decoders (a phone has very few, and the event
         // player needs one); the src is stashed so the next call restores it.
         trickle(speed, suspend) {
+            clearTimeout(this._trickleLater);
+            this._trickleSpeed = speed;
             // Live tiles get the decoders first: while one is still connecting in
             // the seconds after an attach, the strip's clips wait their turn.
             if (!suspend && performance.now() - (this._attachedAt || -1e9) < 6000
                 && document.querySelector('video[id^="vid-"]:not([data-live])')) {
-                clearTimeout(this._trickleLater);
                 this._trickleLater = setTimeout(() => this.trickle(speed, suspend), 500);
                 return;
             }
@@ -1437,6 +1666,15 @@
                 v.defaultPlaybackRate = v.playbackRate = speed || 4;
                 if (v.paused) v.play().catch(() => { });
             });
+        },
+
+        /// A live tile found no decoder: the strip's clips give theirs up until it plays.
+        trickleYield() {
+            if (!document.querySelector('video[data-trickle][src]')) return;
+            const speed = this._trickleSpeed;
+            this.trickle(speed, true);
+            this._attachedAt = performance.now();
+            this._trickleLater = setTimeout(() => this.trickle(speed, false), 500);
         },
 
         // Drives the event player: points the <video> at `url` (the user picks
@@ -1823,6 +2061,7 @@
                 const st = stOf(box);
                 const v = box.querySelector('video');
                 if (!v) return;
+                const held = box.querySelector(':scope > .tile-hold'); // stands in for the video
                 const wasZoomed = box.classList.contains('zoomed');
                 st.z = Math.min(MAXZ, Math.max(1, st.z));
                 st.tx = Math.min(0, Math.max(box.clientWidth * (1 - st.z), st.tx));
@@ -1833,6 +2072,10 @@
                 } else {
                     v.style.transformOrigin = '0 0';
                     v.style.transform = `translate(${st.tx}px, ${st.ty}px) scale(${st.z})`;
+                }
+                if (held) {
+                    held.style.transformOrigin = '0 0';
+                    held.style.transform = v.style.transform;
                 }
                 // A video can go black on the first zoom: the transform promotes
                 // it to its own composited layer, and the frame already on screen
@@ -2682,17 +2925,21 @@
 
         playerHostInit(ref) { playerHost = ref; },
 
-        attach(videoId, wsUrl) {
+        attach(videoId, wsUrl, subUrl, sleepFriendly) {
+            const video = document.getElementById(videoId), p = players[videoId];
+            // Told twice (the server never heard back): the stream goes on.
+            if (p && p.alive && p.video === video && p.url === wsUrl) return;
             this.detach(videoId);
-            const video = document.getElementById(videoId);
-            if (video) players[videoId] = new Player(video, wsUrl);
+            if (video) players[videoId] = new Player(video, wsUrl, subUrl, sleepFriendly);
         },
         // A whole wall in one interop round trip; a null url detaches.
-        attachMany(items) {
+        attachMany(items, signedOut) {
             this._attachedAt = performance.now();
-            for (const it of items) {
-                if (it.url) this.attach(it.id, it.url); else this.detach(it.id);
+            // First let go of decoders, then ask for new ones.
+            for (const it of [...items].sort((a, b) => !b.url - !a.url)) {
+                if (it.url) this.attach(it.id, it.url, it.sub, it.sleepFriendly); else this.detach(it.id);
             }
+            if (signedOut) hold.drop();
         },
         detach(videoId) {
             const p = players[videoId];

@@ -858,6 +858,24 @@ video[data-live="1"] ~ .tile-status { display: none; }
     transition: opacity 0.28s ease;
 }
 
+/* The tile's own last picture, up while its next stream starts (hold in neolink.js). */
+.tile-hold {
+    display: none;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+    z-index: 0;
+    pointer-events: none;
+}
+
+.tile-hold.on { display: block; }
+
+/* Still no video after ten seconds: nobody may take it for live. */
+.tile-hold.old { filter: grayscale(1) brightness(0.45); }
+
 /* One-way: keyed on everLive, not live, so a reconnect never brings it back. */
 video[data-ever-live="1"] ~ .tile-poster {
     opacity: 0;
