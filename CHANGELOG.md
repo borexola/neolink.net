@@ -6,6 +6,10 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 
 ## 1.2.10
 
+### Added
+
+- **Opt-in instant timeline scrubbing.** A new per-camera *Instant timeline scrubbing* toggle under *Recording → Continuous (24/7)* (off by default, sub-stream cameras only) saves one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline.
+
 ### Changed
 
 - **Clearer footage cards on the Monitor page.** Each camera shows its days of 24/7 footage and events as bars, with archived days in a lighter shade, so cameras are easy to compare.

@@ -33,6 +33,8 @@ public sealed class ContinuousRecorder
     private readonly Func<bool>? _hasRoom;
     private readonly Action<string>? _onWriteError;
     private readonly Func<bool>? _blocked;
+    private readonly IStreamHub? _scrubHub;
+    private readonly ScrubTrackStore? _scrubStore;
     private volatile bool _writing;
     private bool _fullLogged;
 
@@ -64,7 +66,8 @@ public sealed class ContinuousRecorder
         RecordingSettings settings, RecordingConfig cfg,
         IReadOnlyDictionary<string, IStreamHub>? hubsByKind = null,
         Func<bool>? hasRoom = null, Action<string>? onWriteError = null,
-        Func<bool>? blocked = null)
+        Func<bool>? blocked = null,
+        IStreamHub? scrubHub = null, ScrubTrackStore? scrubStore = null)
     {
         _camera = camera;
         _hub = hub;
@@ -76,6 +79,8 @@ public sealed class ContinuousRecorder
         _hasRoom = hasRoom;
         _onWriteError = onWriteError;
         _blocked = blocked;
+        _scrubHub = scrubHub;
+        _scrubStore = scrubStore;
     }
 
     /// <summary>Whether 24/7 taping is EFFECTIVELY on right now: the camera's switch
@@ -103,15 +108,86 @@ public sealed class ContinuousRecorder
     {
         try
         {
-            // Outer loop: one pass per stream selection; a runtime change of the
-            // record stream ends the current segment and resubscribes.
-            while (!ct.IsCancellationRequested)
-                await PumpAsync(ct).ConfigureAwait(false);
+            if (_scrubStore != null && _scrubHub != null)
+                await Task.WhenAll(RunMainAsync(ct), RunScrubLoopAsync(ct)).ConfigureAwait(false);
+            else
+                await RunMainAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
         finally
         {
             _writing = false;
+        }
+    }
+
+    private async Task RunMainAsync(CancellationToken ct)
+    {
+        // Outer loop: one pass per stream selection; a runtime change of the
+        // record stream ends the current segment and resubscribes.
+        while (!ct.IsCancellationRequested)
+            await PumpAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task RunScrubLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+            await PumpScrubAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task PumpScrubAsync(CancellationToken ct)
+    {
+        // Sub-stream only (no main-stream fallback).
+        var hub = _scrubHub!;
+        var (id, reader) = hub.Subscribe();
+        ScrubTrackWriter? writer = null;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                if (!reader.TryRead(out var packet))
+                {
+                    if (writer == null)
+                    {
+                        if (!await reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                            return;
+                        continue;
+                    }
+                    using var silence = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    silence.CancelAfter(SilenceRoll);
+                    try
+                    {
+                        if (!await reader.WaitToReadAsync(silence.Token).ConfigureAwait(false))
+                            return;
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        writer.Dispose();
+                        writer = null;
+                    }
+                    continue;
+                }
+
+                if (packet is not HubVideo { Keyframe: true } v) continue;
+                bool on = (ContinuousEnabled || WakeTapActive)
+                          && _settings.Get(_camera).Scrub
+                          && _hasRoom?.Invoke() != false;
+                if (!on)
+                {
+                    if (writer != null)
+                    {
+                        writer.Dispose();
+                        writer = null;
+                    }
+                    continue;
+                }
+                writer ??= new ScrubTrackWriter(_camera, _store, _scrubStore);
+                writer.Enqueue(v, hub, LocalNow());
+            }
+        }
+        finally
+        {
+            writer?.Dispose();
+            hub.Unsubscribe(id);
         }
     }
 

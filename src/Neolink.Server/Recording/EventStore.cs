@@ -576,6 +576,44 @@ public sealed class EventStore
         ContinuousRoots.Any(root => File.Exists(Path.Combine(root, SafeName(camera),
             $"{local:yyyy-MM-dd}", "continuous", $"{local:HH-mm-ss}.mp4")));
 
+    /// <summary>Path for a new keyframe scrub-track file starting now (creates the day dir).</summary>
+    public string NewScrubPath(string camera, DateTime local)
+    {
+        for (int bump = 0; bump < 3600; bump++)
+        {
+            var at = local.AddSeconds(bump);
+            if (ScrubFileExists(camera, at)) continue;
+            var dir = Path.Combine(_root, SafeName(camera), $"{at:yyyy-MM-dd}", "continuous");
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, $"scrub-{at:HH-mm-ss}.nkf");
+        }
+        throw new IOException($"no free scrub-track name for {camera} within an hour of {local:HH:mm:ss}");
+    }
+
+    private bool ScrubFileExists(string camera, DateTime local) =>
+        ContinuousRoots.Any(root => File.Exists(Path.Combine(root, SafeName(camera),
+            $"{local:yyyy-MM-dd}", "continuous", $"scrub-{local:HH-mm-ss}.nkf")));
+
+    /// <summary>All scrub-track files (<c>scrub-*.nkf</c>) for one camera-day across
+    /// live and archive storage, sorted chronologically by filename.</summary>
+    public List<string> ListScrubFiles(string camera, string date)
+    {
+        if (!IsDayName(date)) return new List<string>();
+        var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in ContinuousRoots)
+        {
+            var dir = Path.Combine(root, SafeName(camera), date, "continuous");
+            if (!Directory.Exists(dir)) continue;
+            foreach (var f in Directory.EnumerateFiles(dir, "scrub-*.nkf"))
+            {
+                var name = Path.GetFileName(f);
+                seen.TryAdd(name, f);
+            }
+        }
+        return seen.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => kv.Value).ToList();
+    }
+
     /// <summary>The live root plus the archive (when configured): everywhere
     /// continuous footage can live. The timeline reads both transparently.</summary>
     private IEnumerable<string> ContinuousRoots

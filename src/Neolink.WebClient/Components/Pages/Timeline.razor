@@ -106,7 +106,7 @@
             }
             else
             {
-                <span class="tl-clock tl-clock-btn" role="button" title="@T["Click (or press T) to type an exact time"]"
+                <span id="tl-clock" class="tl-clock tl-clock-btn" role="button" title="@T["Click (or press T) to type an exact time"]"
                       @onclick="OpenClockEdit">@TimeText(_t)</span>
             }
             <button class="chip tl-zoom-chip @(Zoomed ? "chip-active" : "chip-off")"
@@ -468,7 +468,7 @@
                         {
                             <div class="tl-ov-bm" style="left:@DayPct(b.From); width:@DayPct(b.To - b.From)"></div>
                         }
-                        <div class="tl-ov-cursor" style="left:@DayPct(_t)"></div>
+                        <div id="tl-ov-cursor" class="tl-ov-cursor" style="left:@DayPct(_t)"></div>
                         @if (Zoomed)
                         {
                             <div class="tl-ov-win" style="left:@DayPct(_viewStart); width:@DayPct(_viewSpan)"></div>
@@ -554,8 +554,8 @@
                     }
                     @if (InView(_t, _t))
                     {
-                        <div class="tl-cursor" style="left:@Pct(_t)">
-                            <span class="tl-cursor-time">@TimeText(_t)</span>
+                        <div id="tl-cursor" class="tl-cursor" style="left:@Pct(_t)">
+                            <span id="tl-cursor-time" class="tl-cursor-time">@TimeText(_t)</span>
                         </div>
                     }
                 </div>
@@ -600,6 +600,11 @@
                      title="@(_studio ? (focused ? T["Click to show all monitors again"] : T["Click to focus this monitor"]) : null)"
                      @onclick="() => ToggleFocus(cam.Name)" @key="cam.Name">
                     <video id="@VideoId(cam.Name)" muted playsinline preload="auto"></video>
+                    @if (_scrubCams.Contains(cam.Name))
+                    {
+                        <canvas class="tl-scrub-canvas" id="@CanvasId(cam.Name)"></canvas>
+                        <video class="tl-scrub-video" id="@ScrubVideoId(cam.Name)" muted playsinline></video>
+                    }
                     @if (LaneLoading(cam.Name))
                     {
                         <div class="tl-nofootage tl-tile-wait" role="status"><span class="btn-spinner"></span> @T["Loading…"]</div>
@@ -663,11 +668,13 @@
     private DateTime _date = DateTime.Today;
     private double _t;
     private bool _playing;
+    private bool _scrubbing;
     private bool _supported = true;
     private bool _continuous = true;
     private string? _error;
 
     private readonly List<ApiCamera> _cameras = new();
+    private readonly HashSet<string> _scrubCams = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _included = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<Seg>> _cov = new(StringComparer.OrdinalIgnoreCase);
     // Event clips as playable segments: the fallback when there is no continuous
@@ -688,6 +695,7 @@
     private DateTime _marksRefreshed = DateTime.UtcNow; // the same for the day's events
     private DateTime _lastTick;
     private bool _scrubInit;
+    private string? _scrubCtxSig;
     private bool _railInit; // rail-divider drag hooked (focused studio only)
     private bool _booted;
     private bool _prefsReady; // saved layout known: the toolbar may paint
@@ -1008,9 +1016,35 @@
         else if (!board && _scrubInit)
         {
             _scrubInit = false;
+            _scrubCtxSig = null;
             await JS.InvokeVoidAsync("neolink.tlScrubDispose", "tl-scrub");
             await JS.InvokeVoidAsync("neolink.tlZoomDispose", "tl-scrub");
             await JS.InvokeVoidAsync("neolink.tlResizeDispose", "tl-resizer");
+        }
+
+        if (board)
+        {
+            var camList = _continuous
+                ? Included.Select(c => c.Name).Where(n => _scrubCams.Contains(n)).ToArray()
+                : Array.Empty<string>();
+            var dateStr = _date.ToString("yyyy-MM-dd");
+            var sig = $"{_server}|{_token}|{dateStr}|{string.Join(",", camList)}";
+            if (!string.Equals(_scrubCtxSig, sig, StringComparison.Ordinal))
+            {
+                _scrubCtxSig = sig;
+                await JS.InvokeVoidAsync("neolink.tlScrubSetContext", new
+                {
+                    server = _server,
+                    token = _token,
+                    date = dateStr,
+                    cameras = camList.Select(name => new
+                    {
+                        name,
+                        canvasId = CanvasId(name),
+                        scrubVideoId = ScrubVideoId(name),
+                    }).ToArray(),
+                });
+            }
         }
 
         // The rail divider only exists while a monitor is focused (studio):
@@ -1146,10 +1180,22 @@
         {
             var cams = await GetJsonAsync<List<ApiCamera>>("/api/cameras");
             _cameras.Clear();
+            _scrubCams.Clear();
             if (cams != null)
             {
                 _cameras.AddRange(cams);
                 _error = null;
+                var flags = await Task.WhenAll(cams.Select(async c =>
+                {
+                    try
+                    {
+                        var rs = await GetJsonAsync<ApiRecordingSettings>($"/api/cameras/{Uri.EscapeDataString(c.Name)}/recording");
+                        return (c.Name, On: rs is { ScrubAvailable: true, Scrub: true });
+                    }
+                    catch { return (c.Name, On: false); }
+                }));
+                foreach (var (name, on) in flags)
+                    if (on) _scrubCams.Add(name);
             }
         }
         catch (Exception ex)
@@ -1458,10 +1504,18 @@
     // ------------------------------------------------------------ playback
 
     [JSInvokable]
+    public Task OnTimelineScrubState(bool dragging)
+    {
+        _scrubbing = dragging;
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
     public async Task OnTimelineScrub(double fraction, bool final)
     {
         await InvokeAsync(async () =>
         {
+            if (final) _scrubbing = false;
             // The lane strip shows the view window, so a drag fraction maps
             // through it: zoomed in, the same pixel distance seeks far finer.
             _t = _viewStart + Math.Clamp(fraction, 0, 1) * _viewSpan;
@@ -1889,7 +1943,7 @@
                     _lastTick = after;
                 }
 
-                if (!_playing) continue;
+                if (!_playing || _scrubbing) continue;
                 double advance = elapsed * _speed;
                 if (_maxLag > LagSoft)
                 {
@@ -1913,6 +1967,7 @@
                     _viewStart = Math.Clamp(_t - _viewSpan * 0.15, 0, DaySeconds - _viewSpan);
                 await InvokeAsync(async () =>
                 {
+                    if (_scrubbing) return;
                     await SyncVideosAsync();
                     StateHasChanged();
                 });
@@ -2059,6 +2114,8 @@
     // ------------------------------------------------------------ helpers
 
     private static string VideoId(string camera) => "tlv-" + Uri.EscapeDataString(camera);
+    private static string CanvasId(string camera) => "tlc-" + Uri.EscapeDataString(camera);
+    private static string ScrubVideoId(string camera) => "tlsv-" + Uri.EscapeDataString(camera);
 
     /// <summary>Square-ish grid: 1 cam fills the stage, 2 side by side, 3-4 in a 2x2, ...</summary>
     private int TileColumns()

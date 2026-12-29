@@ -491,7 +491,9 @@ public sealed record ApiRecordingSettings(bool Events, bool Continuous,
     bool WebhookEvents = false, bool WebhookAvailable = false,
     bool SdFillAvailable = false, bool SdFill = false,
     // The detection types that notify; null = every type that records.
-    List<string>? NotifyTypes = null)
+    List<string>? NotifyTypes = null,
+    // Instant timeline scrubbing: per-camera opt-in (default off, sub-stream only).
+    bool ScrubAvailable = false, bool Scrub = false)
 {
     /// <summary>null EventTypes = every detection type is recorded.</summary>
     public bool TypeEnabled(string label) => EventTypes == null || EventTypes.Contains(label);

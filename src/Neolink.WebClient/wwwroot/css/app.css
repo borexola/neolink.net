@@ -4804,10 +4804,41 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
     background: #000;
 }
 
+/* Keyframe scrub preview canvas & MSE fallback video: sit over <video> while
+   dragging the timeline and stay visible until the full-res stream settles. */
+.tl-scrub-canvas,
+.tl-scrub-video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+    opacity: 0;
+    background: #000;
+    z-index: 1;
+}
+
+.tl-tile.tl-scrub-active .tl-scrub-canvas {
+    opacity: 1;
+}
+
+.tl-tile.tl-scrub-mse-active .tl-scrub-video {
+    opacity: 1;
+}
+
+.tl-tile.tl-scrub-active::after,
+.tl-tile.tl-scrub-active .tl-nofootage,
+.tl-tile.tl-scrub-mse-active::after,
+.tl-tile.tl-scrub-mse-active .tl-nofootage {
+    display: none;
+}
+
 .tl-tile-name {
     position: absolute;
     left: 8px;
     bottom: 6px;
+    z-index: 2;
     font-size: 12px;
     background: rgba(0, 0, 0, 0.55);
     padding: 2px 8px;

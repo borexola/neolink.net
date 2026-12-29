@@ -1647,6 +1647,25 @@
                                    value="@(_recording.ContinuousRetentionDays?.ToString() ?? "")"
                                    @onchange="e => SetRetentionAsync(forEvents: false, (string?)e.Value)" />
                         </div>
+                        @if (_recording.ScrubAvailable)
+                        {
+                            <div class="control-row">
+                                <span>@T["Instant timeline scrubbing"]</span>
+                                <button class="chip @(_recording.Scrub ? "" : "chip-off")"
+                                        title="@(_recording.Scrub
+                                            ? T["A lightweight keyframe index is saved for instant preview while dragging the timeline (click to turn off)"]
+                                            : T["Save a lightweight keyframe index for instant preview while dragging the timeline"])"
+                                        @onclick="() => SetRecordingAsync(scrub: !_recording.Scrub)">
+                                    @(_recording.Scrub ? T["on"] : T["off"])
+                                </button>
+                            </div>
+                            @if (_recording.Scrub)
+                            {
+                                <div class="event-sub">
+                                    @T["Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses a small amount of extra disk space and follows continuous retention."]
+                                </div>
+                            }
+                        }
                     }
                 }
                 @if (_recording.ArchiveAvailable)
@@ -3538,14 +3557,14 @@
         bool? archiveEvents = null, bool? archiveContinuous = null, int? archiveRetentionDays = null,
         bool? wakeTimeline = null, bool? aiDescribe = null, string? aiContext = null,
         bool? emailEvents = null, bool? webhookEvents = null, bool? sdFill = null,
-        List<string>? notifyTypes = null)
+        List<string>? notifyTypes = null, bool? scrub = null)
     {
         object body = new
         {
             events, continuous, eventTypes, eventRetentionDays, continuousRetentionDays, recordStream,
             scheduleDays, scheduleStart, scheduleEnd, scheduleEnabled,
             archiveEvents, archiveContinuous, archiveRetentionDays, wakeTimeline, aiDescribe, aiContext,
-            emailEvents, webhookEvents, sdFill, notifyTypes,
+            emailEvents, webhookEvents, sdFill, notifyTypes, scrub,
         };
         if (await PostAsync("recording", body))
             _recording = await GetAsync<ApiRecordingSettings>("recording");
