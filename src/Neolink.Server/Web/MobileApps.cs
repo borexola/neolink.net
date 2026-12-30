@@ -13,6 +13,8 @@ public sealed class MobileAppRecord
     public UserStore.SessionRef? Session { get; set; }
     public string Platform { get; set; } = "";
     public string Version { get; set; } = "";
+    /// <summary>The app's compatibility level; 0 when its header names none.</summary>
+    public int Level { get; set; }
     public DateTime FirstSeenUtc { get; set; }
     public DateTime LastSeenUtc { get; set; }
 }
@@ -22,6 +24,8 @@ public sealed class MobileAppRecord
 public sealed partial class MobileApps
 {
     public const string Header = "X-Neolink-App";
+    /// <summary>What this server offers the app, and the lowest app level it still works with: raise only as compat-contract.md says.</summary>
+    public const int Level = 1, Oldest = 0;
     public const int MaxPerAccount = 10;
     public const int MaxTotal = 500;
     private static readonly TimeSpan Refresh = TimeSpan.FromDays(1);
@@ -64,27 +68,50 @@ public sealed partial class MobileApps
         }
     }
 
-    [GeneratedRegex(@"^(android)/([A-Za-z0-9.+-]{1,32})$")]
+    [GeneratedRegex(@"^(android)/([A-Za-z0-9.+-]{1,32})(?:; level=([0-9]{1,4}))?$")]
     private static partial Regex HeaderPattern();
 
-    /// <summary>Platform and version from the header, or null when it is absent or not of the strict form.</summary>
-    public static (string Platform, string Version)? Parse(string? header)
+    /// <summary>Platform, version and level (none = 0) from the header, or null when it is absent or not of the strict form.</summary>
+    public static (string Platform, string Version, int Level)? Parse(string? header)
     {
-        if (header is null or { Length: 0 or > 48 }) return null;
+        if (header is null or { Length: 0 or > 64 }) return null;
         var m = HeaderPattern().Match(header);
-        return m.Success ? (m.Groups[1].Value, m.Groups[2].Value) : null;
+        if (!m.Success) return null;
+        return (m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0);
+    }
+
+    /// <summary>Whether an app version is older than a release tag. Milestones (m1.11) come before any normal
+    /// version, a pre-release before its release; null when either cannot be read.</summary>
+    public static bool? Older(string? version, string? tag)
+    {
+        static (int Kind, System.Version V, bool Pre)? Read(string? s)
+        {
+            if (string.IsNullOrEmpty(s)) return null;
+            s = s.TrimStart('v', 'V');
+            int kind = 1;
+            if (s.StartsWith('m') || s.StartsWith('M')) { kind = 0; s = s[1..]; }
+            int cut = s.IndexOfAny(new[] { '-', '+' });
+            bool pre = cut >= 0 && s[cut] == '-' && !s[(cut + 1)..].StartsWith("debug", StringComparison.OrdinalIgnoreCase);
+            var core = cut >= 0 ? s[..cut] : s;
+            if (!core.Contains('.')) core += ".0";
+            return System.Version.TryParse(core, out var v) ? (kind, v, pre) : null;
+        }
+        if (Read(version) is not { } a || Read(tag) is not { } b) return null;
+        if (a.Kind != b.Kind) return a.Kind < b.Kind;
+        int c = a.V.CompareTo(b.V);
+        return c != 0 ? c < 0 : a.Pre && !b.Pre;
     }
 
     /// <summary>Records a successful request by an app, in memory only; something new or a day later marks the file for saving.
     /// Per session with accounts; without, per version, as the requests cannot tell phones apart.</summary>
-    public void Seen(string user, UserStore.SessionRef? session, string platform, string version)
+    public void Seen(string user, UserStore.SessionRef? session, string platform, string version, int level = 0)
     {
         var now = Now();
         lock (_gate)
         {
             var rec = _apps.FirstOrDefault(a => Same(a.User, user) && a.Session?.Id == session?.Id && a.Platform == platform
                                                 && (session != null || a.Version == version));
-            if (rec != null && rec.Version == version && now - rec.LastSeenUtc < Refresh) return;
+            if (rec != null && rec.Version == version && rec.Level == level && now - rec.LastSeenUtc < Refresh) return;
             if (rec == null)
             {
                 rec = new MobileAppRecord { User = user, Session = session, Platform = platform, FirstSeenUtc = now, LastSeenUtc = now };
@@ -92,6 +119,7 @@ public sealed partial class MobileApps
                 PruneLocked(now);
             }
             rec.Version = version;
+            rec.Level = level;
             rec.LastSeenUtc = now;
             MarkLocked();
         }
@@ -156,7 +184,7 @@ public sealed partial class MobileApps
                 _lastSave = DateTime.UtcNow;
                 copy = _apps.Select(a => new MobileAppRecord
                 {
-                    User = a.User, Session = a.Session, Platform = a.Platform, Version = a.Version,
+                    User = a.User, Session = a.Session, Platform = a.Platform, Version = a.Version, Level = a.Level,
                     FirstSeenUtc = a.FirstSeenUtc, LastSeenUtc = a.LastSeenUtc,
                 }).ToList();
             }

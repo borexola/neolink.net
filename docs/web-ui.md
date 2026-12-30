@@ -181,6 +181,9 @@ account uses the app or a phone is in your list; the update banner goes first. P
 show as *Mobile app: 2 phones* above the account row: hover or tap for name,
 version and last seen. Each account sees its own phones, the admin sees all.
 Without accounts it lists the app versions seen, as phones cannot be told apart.
+Phones with an older app than the newest release are counted there, with a
+link to it. `/api/auth/status` tells the app which app levels this server
+fits (`app.level`, `app.oldest`).
 
 ## Browser alerts (per user)
 

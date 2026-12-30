@@ -335,6 +335,15 @@
                     📱 @(_apps!.VersionsOnly ? T.F("Mobile app in use: {0}", string.Join(", ", phones.Select(p => p.Version).Distinct()))
                         : phones.Count == 1 ? T["Mobile app: 1 phone"] : T.F("Mobile app: {0} phones", phones.Count))
                 </button>
+                @if (_mobileAppUrl != null && phones.Count(p => p.Older) is > 0 and var older)
+                {
+                    <a class="sidebar-apps" href="@_mobileAppUrl" target="_blank" rel="noopener">
+                        ⬆ @(_apps!.VersionsOnly ? T["An older app version is in use"] : older == 1 ? T["1 phone uses an older app"] : T.F("{0} phones use an older app", older))</a>
+                }
+                @if (phones.Where(p => p.TooOld).Select(p => p.Name ?? (_apps!.VersionsOnly ? p.Version : null) ?? T["Phone"]).ToList() is { Count: > 0 } tooOld)
+                {
+                    <div class="sidebar-apps-list">⚠ @T.F("Too old for this server: {0}", string.Join(", ", tooOld))</div>
+                }
                 @if (_showPhones)
                 {
                     <div class="sidebar-apps-list">
@@ -6292,6 +6301,7 @@
         if (_authAdmin && parts.Count > 0 && p.Account.Length > 0 && p.Account != _authUser) parts[0] += $" ({p.Account})";
         if (p.Version != null) parts.Add($"{p.Platform} {p.Version}");
         if (p.LastSeen is { } seen) parts.Add(T.F("last seen {0}", T.DateShort(seen.ToLocalTime())));
+        if (p.Older) parts.Add(T["older app"]);
         return string.Join(" · ", parts);
     }
 

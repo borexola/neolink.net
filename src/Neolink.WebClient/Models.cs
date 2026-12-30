@@ -248,6 +248,10 @@ public sealed class ApiAppPhone
     public string? Version { get; set; }
     public DateTime? LastSeen { get; set; }
     public bool Alerts { get; set; }
+    /// <summary>Older than the mobile app's newest public release.</summary>
+    public bool Older { get; set; }
+    /// <summary>Below the lowest app level this server works with.</summary>
+    public bool TooOld { get; set; }
 }
 
 /// <summary>The worst storage tier's state (in /api/features); null = all healthy.</summary>

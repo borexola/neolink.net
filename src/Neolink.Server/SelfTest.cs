@@ -18768,6 +18768,186 @@ public static class SelfTest
             }
         });
 
+        Test("mobile app: compatibility level in the sign-in state and the header, and phones with an older app", () =>
+        {
+            AssertEq(Web.MobileApps.Older("m1.11", "m1.12"), true);
+            AssertEq(Web.MobileApps.Older("m1.12", "m1.12"), false);
+            AssertEq(Web.MobileApps.Older("m1.12", "1.0.0"), true); // milestones come first
+            AssertEq(Web.MobileApps.Older("1.0.0", "m1.12"), false);
+            AssertEq(Web.MobileApps.Older("1.0.0-beta.2", "1.0.0"), true);
+            AssertEq(Web.MobileApps.Older("1.0.0", "v1.0.1"), true);
+            AssertEq(Web.MobileApps.Older("1.0.0+5", "1.0.0"), false);
+            AssertEq(Web.MobileApps.Older("m1.12-debug", "m1.12"), false); // a debug build is not older than its release
+            AssertEq(Web.MobileApps.Older("2", "1.9"), false);
+            AssertEq(Web.MobileApps.Older("1.10", "1.9"), false);
+            Assert(Web.MobileApps.Older("x.y", "1.0") == null && Web.MobileApps.Older("1.0", null) == null, "unreadable: unknown");
+
+            AssertEq(Web.MobileApps.Parse("android/m1.12")!.Value.Level, 0);
+            AssertEq(Web.MobileApps.Parse("android/1.0.0; level=1")!.Value.Level, 1);
+            AssertEq(Web.MobileApps.Parse("android/1.0.0; level=9999")!.Value.Level, 9999);
+            AssertEq(Web.MobileApps.Parse("android/1.0.0; level=1")!.Value.Version, "1.0.0");
+            foreach (var bad in new[] { "android/1.0; level=", "android/1.0;level=1", "android/1.0; level=12345", "android/1.0; level=-1",
+                         "android/1.0; level=1;", "android/1.0; Level=1", "android/1.0;  level=1", "android/1.0; level=1 ", "android/1.0; level=1x" })
+                Assert(Web.MobileApps.Parse(bad) == null, $"{bad} is ignored");
+
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "config.json"), """{ "cameras": [ { "name": "yard", "address": "127.0.0.1:9" } ] }""");
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            var gh = new System.Net.HttpListener();
+            int ghPort = FreeTcpPort();
+            gh.Prefixes.Add($"http://127.0.0.1:{ghPort}/");
+            gh.Start();
+            int mobileStatus = 404;
+            _ = Task.Run(async () =>
+            {
+                while (gh.IsListening)
+                {
+                    System.Net.HttpListenerContext c;
+                    try { c = await gh.GetContextAsync(); } catch { return; }
+                    bool mobile = c.Request.Url!.AbsolutePath == "/repos/borexola/neolink.net-mobile/releases/latest";
+                    c.Response.StatusCode = mobile ? mobileStatus : 404;
+                    c.Response.OutputStream.Write(mobile && mobileStatus == 200 ? """{"tag_name":"m1.12"}"""u8.ToArray() : "{}"u8.ToArray());
+                    c.Response.Close();
+                }
+            });
+            try
+            {
+                var updates = new Web.UpdateChecker("1.0.0", $"http://127.0.0.1:{ghPort}");
+                updates.CheckNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+                Assert(updates.CheckedUtc == null, "no answer about the server's own release: not checked");
+                int port = FreeTcpPort();
+                var users = new Web.UserStore(dir);
+                Web.WebCameraInfo Cam(Streaming.ICameraControl c) => new(c.CameraName,
+                    new List<Web.WebStreamInfo> { new("mainStream", $"/{c.CameraName}/mainStream", new Streaming.StreamHub(c.CameraName)) },
+                    c, PermittedUsers: null);
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = new[] { Cam(new SnapStub("yard")) },
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    UserStore = users,
+                    Updates = updates,
+                    Apps = new Web.MobileApps(dir),
+                    Version = "1.0.0",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(20) };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+                void CheckStatus()
+                {
+                    var app = GetJson(http, "/api/auth/status").GetProperty("app");
+                    AssertEq(app.GetProperty("level").GetInt32(), Web.MobileApps.Level);
+                    AssertEq(app.GetProperty("oldest").GetInt32(), Web.MobileApps.Oldest);
+                    AssertEq(app.EnumerateObject().Count(), 2); // no version
+                }
+                CheckStatus();
+                Assert(GetJson(http, "/api/features").GetProperty("updateCheckedUtc").ValueKind == System.Text.Json.JsonValueKind.Null, "never checked: null");
+                const string pw = "selftest-password";
+                users.Add("admin", pw, admin: true);
+                users.Add("normal", pw, admin: false);
+                CheckStatus(); // with accounts, before sign-in
+                string SignIn(string name) => PostJson(http, "/api/auth/login",
+                    $$"""{"username":"{{name}}","password":"{{pw}}"}""").GetProperty("token").GetString()!;
+                System.Text.Json.JsonElement Apps(string token, string? app = null)
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, "/api/apps");
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    if (app != null) req.Headers.TryAddWithoutValidation(Web.MobileApps.Header, app);
+                    using var res = http.Send(req);
+                    AssertEq((int)res.StatusCode, 200);
+                    return System.Text.Json.JsonDocument.Parse(res.Content.ReadAsStringAsync().Result).RootElement;
+                }
+                string admin = SignIn("admin"), oldPhone = SignIn("normal"), newPhone = SignIn("normal");
+                Apps(oldPhone, "android/m1.11");
+                Apps(newPhone, "android/m1.12; level=1");
+                Apps(admin, "android/m1.12; level=x"); // rubbish: not an app
+                // No public release: nothing is older.
+                var before = Apps(admin);
+                Assert(before.GetProperty("latest").ValueKind == System.Text.Json.JsonValueKind.Null
+                       && before.GetProperty("phones").EnumerateArray().All(p => !p.GetProperty("older").GetBoolean()), $"no release: {before}");
+                Assert(!before.GetProperty("known").GetBoolean(), "the rubbish header counted");
+                mobileStatus = 200;
+                updates.CheckNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+                var all = Apps(admin);
+                AssertEq(all.GetProperty("latest").GetString(), "m1.12");
+                var byVersion = all.GetProperty("phones").EnumerateArray().ToDictionary(p => p.GetProperty("version").GetString()!);
+                Assert(byVersion["m1.11"].GetProperty("older").GetBoolean() && !byVersion["m1.12"].GetProperty("older").GetBoolean(), $"older: {all}");
+                AssertEq(byVersion["m1.11"].GetProperty("level").GetInt32(), 0);
+                AssertEq(byVersion["m1.12"].GetProperty("level").GetInt32(), 1);
+                Assert(all.GetProperty("phones").EnumerateArray().All(p => !p.GetProperty("tooOld").GetBoolean()), "oldest 0: none too old");
+                // Each account sees it for its own phones only.
+                AssertEq(Apps(newPhone).GetProperty("phones").GetArrayLength(), 2);
+                users.Add("other", pw, admin: false);
+                AssertEq(Apps(SignIn("other")).GetProperty("phones").GetArrayLength(), 0);
+            }
+            finally
+            {
+                cts.Cancel();
+                try { server?.Wait(TimeSpan.FromSeconds(10)); } catch { }
+                gh.Close();
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
+        Test("update checker: updateCheckedUtc follows only a clear answer about the server's own release", () =>
+        {
+            var gh = new System.Net.HttpListener();
+            int ghPort = FreeTcpPort();
+            gh.Prefixes.Add($"http://127.0.0.1:{ghPort}/");
+            gh.Start();
+            (int Status, string Body) own = (500, "{}"), mobile = (200, """{"tag_name":"m1.12"}""");
+            _ = Task.Run(async () =>
+            {
+                while (gh.IsListening)
+                {
+                    System.Net.HttpListenerContext c;
+                    try { c = await gh.GetContextAsync(); } catch { return; }
+                    var (status, body) = c.Request.Url!.AbsolutePath switch
+                    {
+                        "/repos/borexola/neolink.net/releases/latest" => own,
+                        "/repos/borexola/neolink.net-mobile/releases/latest" => mobile,
+                        _ => (500, "{}"),
+                    };
+                    c.Response.StatusCode = status;
+                    c.Response.OutputStream.Write(Encoding.UTF8.GetBytes(body));
+                    c.Response.Close();
+                }
+            });
+            try
+            {
+                var chk = new Web.UpdateChecker("1.2.0", $"http://127.0.0.1:{ghPort}");
+                void Check() => chk.CheckNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+                Check();
+                Assert(chk.CheckedUtc == null && chk.MobileRelease != null, "the mobile repo's answer does not count");
+                own = (200, """{"tag_name":"nightly"}""");
+                Check();
+                Assert(chk.CheckedUtc == null, "an odd tag does not count");
+                own = (200, """{"tag_name":"v1.2.0"}""");
+                var before = DateTime.UtcNow;
+                Check();
+                Assert(chk.CheckedUtc is { } at && at >= before && at <= DateTime.UtcNow && at.Kind == DateTimeKind.Utc, "a clear answer stamps it");
+                Assert(chk.Latest == null, "latestVersion keeps its meaning: only when newer");
+                var stamped = chk.CheckedUtc;
+                own = (500, "{}");
+                Check();
+                AssertEq(chk.CheckedUtc, stamped); // a failure leaves it
+                own = (200, "not json");
+                try { Check(); } catch { }
+                AssertEq(chk.CheckedUtc, stamped);
+            }
+            finally { gh.Close(); }
+        });
+
         Test("SIGTERM: the whole server stops cleanly, with and without the web UI", () =>
         {
             // The ASP.NET host takes SIGTERM for itself and stops only the web host, so

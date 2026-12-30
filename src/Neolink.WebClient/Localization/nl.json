@@ -1725,5 +1725,10 @@
  "Mobile app: 1 phone": "Mobiele app: 1 telefoon",
  "Mobile app: {0} phones": "Mobiele app: {0} telefoons",
  "last seen {0}": "laatst gezien {0}",
- "Phone": "Telefoon"
+ "Phone": "Telefoon",
+ "1 phone uses an older app": "1 telefoon gebruikt een oudere app",
+ "{0} phones use an older app": "{0} telefoons gebruiken een oudere app",
+ "older app": "oudere app",
+ "An older app version is in use": "Er is een oudere appversie in gebruik",
+ "Too old for this server: {0}": "Te oud voor deze server: {0}"
 }

@@ -1725,5 +1725,10 @@
  "Mobile app: 1 phone": "App para celular: 1 celular",
  "Mobile app: {0} phones": "App para celular: {0} celulares",
  "last seen {0}": "visto por último em {0}",
- "Phone": "Celular"
+ "Phone": "Celular",
+ "1 phone uses an older app": "1 celular usa um app antigo",
+ "{0} phones use an older app": "{0} celulares usam um app antigo",
+ "older app": "app antigo",
+ "An older app version is in use": "Uma versão antiga do app está em uso",
+ "Too old for this server: {0}": "Antigo demais para este servidor: {0}"
 }

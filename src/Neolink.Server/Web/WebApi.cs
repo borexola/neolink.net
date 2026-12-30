@@ -231,7 +231,8 @@ public static class WebApi
         string? DoorbellLightState, int? IrBrightness);
     private sealed record PirRequest(bool? Enabled);
     private sealed record PushSettingsRequest(bool? Enabled, bool? AllowPrivate);
-    private sealed record AppPhone(string Account, string? Name, string? Platform, string? Version, DateTime? LastSeen, bool Alerts);
+    private sealed record AppPhone(string Account, string? Name, string? Platform, string? Version, DateTime? LastSeen, bool Alerts,
+        int? Level, bool Older, bool TooOld);
     private sealed record PtzRequest(string? Command, float? Speed);
     private sealed record ZoomFocusRequest(uint? Zoom, uint? Focus);
     private sealed record FloodlightRequest(int? Brightness, bool? Auto);
@@ -701,9 +702,9 @@ public static class WebApi
             if (named is not { } seen || ctx.Response.StatusCode >= 400) return;
             try
             {
-                if (!userStore.Enabled) o.Apps!.Seen("", null, seen.Platform, seen.Version);
+                if (!userStore.Enabled) o.Apps!.Seen("", null, seen.Platform, seen.Version, seen.Level);
                 else if (ctx.Items["authUser"] is UserRecord u && SessionToken(ctx) is { } t && userStore.SessionOf(t) is { } s)
-                    o.Apps!.Seen(u.Name, s, seen.Platform, seen.Version);
+                    o.Apps!.Seen(u.Name, s, seen.Platform, seen.Version, seen.Level);
             }
             catch (Exception ex) { Log.Debug($"Mobile app not remembered: {ex.Message}"); }
         });
@@ -747,6 +748,8 @@ public static class WebApi
                 language = user?.Lang,
                 defaultLanguage = serverLanguage.Code,
                 // Non-null = offer "Sign in with ..."; home is the only page address it works from.
+                // The mobile app reads which app levels this server fits (compat-contract.md); no version here.
+                app = new { level = MobileApps.Level, oldest = MobileApps.Oldest },
                 sso = userStore.GetSso() is { Enabled: true } sso && userStore.Enabled
                     ? new { name = sso.DisplayName, auto = sso.Auto, home = OidcClient.HomeOf(sso), app = SsoAppCodes.Redirect }
                     : null,
@@ -2814,18 +2817,20 @@ public static class WebApi
             var devices = accounts && o.Push != null ? o.Push.DevicesOf(scope) : new();
             // Phones are the apps whose session still stands, and alert devices.
             var live = apps.Where(a => !accounts || (a.Session != null && userStore.LiveUser(a.Session) != null)).ToList();
+            var latest = o.Updates?.MobileTag;
             var phones = live.Select(a =>
                 {
                     var d = devices.FirstOrDefault(x => x.Session.Id == a.Session?.Id);
-                    return new AppPhone(a.User, d?.Name, a.Platform, a.Version, a.LastSeenUtc, d != null);
+                    return new AppPhone(a.User, d?.Name, a.Platform, a.Version, a.LastSeenUtc, d != null,
+                        a.Level, MobileApps.Older(a.Version, latest) == true, a.Level < MobileApps.Oldest);
                 })
                 .Concat(devices.Where(d => !live.Any(a => a.Session?.Id == d.Session.Id))
-                    .Select(d => new AppPhone(d.User, d.Name, null, null, null, true)))
+                    .Select(d => new AppPhone(d.User, d.Name, null, null, null, true, null, false, false)))
                 .OrderBy(p => p.Account, StringComparer.OrdinalIgnoreCase).ThenByDescending(p => p.LastSeen).ToList();
             bool known = apps.Any(a => string.Equals(a.User, own, StringComparison.OrdinalIgnoreCase))
                          || devices.Any(d => string.Equals(d.User, own, StringComparison.OrdinalIgnoreCase));
             // Without accounts the requests cannot tell phones apart: the list is of versions seen.
-            return Results.Json(new { known, phones, versionsOnly = !accounts });
+            return Results.Json(new { known, phones, latest, oldest = MobileApps.Oldest, versionsOnly = !accounts });
         });
 
         // ------------------------------------------------------------ phone alerts (Web Push)
@@ -2973,6 +2978,8 @@ public static class WebApi
             repoUrl = UpdateChecker.RepoUrl,
             // The mobile app's releases page once one is public; null hides the suggestion.
             mobileApp = o.Updates?.MobileRelease,
+            // When the server last learnt its own newest release: null = could not check since its start.
+            updateCheckedUtc = o.Updates?.CheckedUtc,
             // Footage encryption active on this server: the UI swaps the brand
             // dot for a padlock so anyone signed in can see recordings are
             // protected at rest.

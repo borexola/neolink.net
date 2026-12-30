@@ -24,7 +24,8 @@ public sealed class UpdateChecker
 
     private readonly System.Version _current;
     private volatile string? _latest;
-    private volatile bool _mobileRelease;
+    private volatile string? _mobileTag;
+    private long _checkedTicks; // UTC ticks of the last clear answer about this repo's newest release; 0 = none
     private long _lastAttemptMs;   // Environment.TickCount64 when a check last STARTED
     private int _checking;         // one check in flight, ever
 
@@ -47,7 +48,13 @@ public sealed class UpdateChecker
     public string? Latest => _latest;
 
     /// <summary>The mobile app's releases page once it has a public release; null before (a private repo answers 404).</summary>
-    public string? MobileRelease => _mobileRelease ? MobileReleasesUrl : null;
+    public string? MobileRelease => _mobileTag != null ? MobileReleasesUrl : null;
+
+    /// <summary>When GitHub last gave a clear answer about the server's own newest release; null when never since the start.</summary>
+    public DateTime? CheckedUtc => Interlocked.Read(ref _checkedTicks) is > 0 and var t ? new DateTime(t, DateTimeKind.Utc) : null;
+
+    /// <summary>The mobile app's newest public release tag (m1.12, 1.0.0); null before the first.</summary>
+    public string? MobileTag => _mobileTag;
 
     /// <summary>A page load can pull the next daily check forward: /api/features
     /// calls this, so a full refresh means "check now" instead of "wait for the
@@ -113,7 +120,8 @@ public sealed class UpdateChecker
         }
 
         var tag = await FetchTagAsync(http, ct).ConfigureAwait(false);
-        if (tag == null) return;
+        if (tag == null || !System.Version.TryParse(tag.TrimStart('v', 'V'), out _)) return;
+        Interlocked.Exchange(ref _checkedTicks, DateTime.UtcNow.Ticks);
 
         if (IsNewer(tag))
         {
@@ -131,11 +139,12 @@ public sealed class UpdateChecker
     private async Task CheckMobileAsync(HttpClient http, CancellationToken ct)
     {
         using var res = await http.GetAsync($"{_api}/repos/borexola/neolink.net-mobile/releases/latest", ct).ConfigureAwait(false);
-        if (res.StatusCode == System.Net.HttpStatusCode.NotFound) { _mobileRelease = false; return; }
+        if (res.StatusCode == System.Net.HttpStatusCode.NotFound) { _mobileTag = null; return; }
         if (!res.IsSuccessStatusCode) return;
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        _mobileRelease = doc.RootElement.ValueKind == JsonValueKind.Object
-            && doc.RootElement.TryGetProperty("tag_name", out var t) && t.ValueKind == JsonValueKind.String && t.GetString()!.Length > 0;
+        _mobileTag = doc.RootElement.ValueKind == JsonValueKind.Object
+            && doc.RootElement.TryGetProperty("tag_name", out var t) && t.GetString() is { Length: > 0 and <= 64 } tag
+            && tag.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+') ? tag : null;
     }
 
     private async Task<string?> FetchTagAsync(HttpClient http, CancellationToken ct)
