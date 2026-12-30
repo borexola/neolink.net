@@ -14,19 +14,26 @@ namespace Neolink.Web;
 public sealed class UpdateChecker
 {
     public const string RepoUrl = "https://github.com/borexola/neolink.net";
-    private const string ApiLatest = "https://api.github.com/repos/borexola/neolink.net/releases/latest";
-    private const string ApiTags = "https://api.github.com/repos/borexola/neolink.net/tags";
+    /// <summary>The mobile app's releases page, suggested once it has a public release.</summary>
+    public const string MobileReleasesUrl = "https://github.com/borexola/neolink.net-mobile/releases";
+    private const string DefaultApi = "https://api.github.com";
+    private readonly string _api;
     private static readonly TimeSpan Interval = TimeSpan.FromHours(24);
 
     private static readonly TimeSpan NudgeFloor = TimeSpan.FromHours(6);
 
     private readonly System.Version _current;
     private volatile string? _latest;
+    private volatile bool _mobileRelease;
     private long _lastAttemptMs;   // Environment.TickCount64 when a check last STARTED
     private int _checking;         // one check in flight, ever
 
-    public UpdateChecker(string currentVersion)
+    public UpdateChecker(string currentVersion) : this(currentVersion, null) { }
+
+    /// <summary><paramref name="api"/> replaces GitHub's API address, for the self-test.</summary>
+    internal UpdateChecker(string currentVersion, string? api)
     {
+        _api = string.IsNullOrWhiteSpace(api) ? DefaultApi : api.TrimEnd('/');
         // Only the numeric prefix counts: "0.8.5-events-test" compares as 0.8.5.
         // System.Version can't parse suffixed versions, and falling back to 0.0
         // made every test build see every release as an "update" (a downgrade
@@ -38,6 +45,9 @@ public sealed class UpdateChecker
 
     /// <summary>The newest available version, only when strictly newer than the running one.</summary>
     public string? Latest => _latest;
+
+    /// <summary>The mobile app's releases page once it has a public release; null before (a private repo answers 404).</summary>
+    public string? MobileRelease => _mobileRelease ? MobileReleasesUrl : null;
 
     /// <summary>A page load can pull the next daily check forward: /api/features
     /// calls this, so a full refresh means "check now" instead of "wait for the
@@ -79,6 +89,8 @@ public sealed class UpdateChecker
         }
     }
 
+    internal Task CheckNowAsync(CancellationToken ct) => CheckGuardedAsync(ct);
+
     private async Task CheckGuardedAsync(CancellationToken ct)
     {
         if (Interlocked.CompareExchange(ref _checking, 1, 0) != 0) return;
@@ -93,6 +105,12 @@ public sealed class UpdateChecker
         Interlocked.Exchange(ref _lastAttemptMs, Environment.TickCount64);
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"neolink.net/{_current}"); // GitHub requires a UA
+
+        try { await CheckMobileAsync(http, ct).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            Log.Debug($"Mobile app release check failed: {Log.Flatten(ex)}");
+        }
 
         var tag = await FetchTagAsync(http, ct).ConfigureAwait(false);
         if (tag == null) return;
@@ -109,9 +127,20 @@ public sealed class UpdateChecker
     internal bool IsNewer(string tag) =>
         System.Version.TryParse(tag.TrimStart('v', 'V'), out var latest) && latest > _current;
 
-    private static async Task<string?> FetchTagAsync(HttpClient http, CancellationToken ct)
+    /// <summary>Whether the mobile repo has a published release: 200 with a tag says yes, 404 says no, anything else keeps the last answer.</summary>
+    private async Task CheckMobileAsync(HttpClient http, CancellationToken ct)
     {
-        using var res = await http.GetAsync(ApiLatest, ct).ConfigureAwait(false);
+        using var res = await http.GetAsync($"{_api}/repos/borexola/neolink.net-mobile/releases/latest", ct).ConfigureAwait(false);
+        if (res.StatusCode == System.Net.HttpStatusCode.NotFound) { _mobileRelease = false; return; }
+        if (!res.IsSuccessStatusCode) return;
+        using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        _mobileRelease = doc.RootElement.ValueKind == JsonValueKind.Object
+            && doc.RootElement.TryGetProperty("tag_name", out var t) && t.ValueKind == JsonValueKind.String && t.GetString()!.Length > 0;
+    }
+
+    private async Task<string?> FetchTagAsync(HttpClient http, CancellationToken ct)
+    {
+        using var res = await http.GetAsync($"{_api}/repos/borexola/neolink.net/releases/latest", ct).ConfigureAwait(false);
         if (res.IsSuccessStatusCode)
         {
             using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
@@ -121,7 +150,7 @@ public sealed class UpdateChecker
             return null;
 
         // No formal releases yet: fall back to the newest tag.
-        using var tagsRes = await http.GetAsync(ApiTags, ct).ConfigureAwait(false);
+        using var tagsRes = await http.GetAsync($"{_api}/repos/borexola/neolink.net/tags", ct).ConfigureAwait(false);
         if (!tagsRes.IsSuccessStatusCode) return null;
         using var tags = JsonDocument.Parse(await tagsRes.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
         if (tags.RootElement.ValueKind != JsonValueKind.Array) return null;

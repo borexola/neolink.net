@@ -1718,5 +1718,12 @@
  "Send phone alerts": "Meldingen naar telefoons sturen",
  "Registered devices": "Geregistreerde apparaten",
  "Allow push servers on the local network": "Pushservers op het lokale netwerk toestaan",
- "Only for a push server you run yourself, such as ntfy on your own network.": "Alleen voor een pushserver die je zelf draait, zoals ntfy op je eigen netwerk."
+ "Only for a push server you run yourself, such as ntfy on your own network.": "Alleen voor een pushserver die je zelf draait, zoals ntfy op je eigen netwerk.",
+ "Try Neolink.NET on your Android phone": "Probeer Neolink.NET op je Android-telefoon",
+ "Get the app": "App downloaden",
+ "Mobile app in use: {0}": "Mobiele app in gebruik: {0}",
+ "Mobile app: 1 phone": "Mobiele app: 1 telefoon",
+ "Mobile app: {0} phones": "Mobiele app: {0} telefoons",
+ "last seen {0}": "laatst gezien {0}",
+ "Phone": "Telefoon"
 }

@@ -173,6 +173,15 @@ cached, so it is always as current as the server. Requires a secure context
 (HTTPS or localhost); on plain `http://lan-ip` the install option is hidden
 though the UI works as always.
 
+## Mobile app
+
+Once the Android app has a public release, the sidebar of a desktop browser
+suggests it (with a link to its releases page) until you dismiss it, your
+account uses the app or a phone is in your list; the update banner goes first. Phones that use the app
+show as *Mobile app: 2 phones* above the account row: hover or tap for name,
+version and last seen. Each account sees its own phones, the admin sees all.
+Without accounts it lists the app versions seen, as phones cannot be told apart.
+
 ## Browser alerts (per user)
 
 The settings *Alerts* tab picks which detections pop a system notification,

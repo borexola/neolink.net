@@ -131,6 +131,16 @@
                 </div>
             </div>
         }
+        else if (AppNoticeShown)
+        {
+            <div class="update-banner">
+                <span class="update-banner-text">📱 @T["Try Neolink.NET on your Android phone"]</span>
+                <div class="sec-banner-actions">
+                    <a class="chip" href="@_mobileAppUrl" target="_blank" rel="noopener">@T["Get the app"]</a>
+                    <button class="icon-btn" title="@T["Dismiss"]" @onclick="DismissAppNoticeAsync">✕</button>
+                </div>
+            </div>
+        }
 
         @if (_storage is { Full: true })
         {
@@ -319,6 +329,22 @@
         }
 
         <div class="sidebar-foot">
+            @if (Phones is { Count: > 0 } phones)
+            {
+                <button class="sidebar-apps" title="@string.Join("\n", phones.Select(PhoneLine))" @onclick="() => _showPhones = !_showPhones">
+                    📱 @(_apps!.VersionsOnly ? T.F("Mobile app in use: {0}", string.Join(", ", phones.Select(p => p.Version).Distinct()))
+                        : phones.Count == 1 ? T["Mobile app: 1 phone"] : T.F("Mobile app: {0} phones", phones.Count))
+                </button>
+                @if (_showPhones)
+                {
+                    <div class="sidebar-apps-list">
+                        @foreach (var p in phones)
+                        {
+                            <div>@PhoneLine(p)</div>
+                        }
+                    </div>
+                }
+            }
             @if (_authUser != null)
             {
                 <div class="sidebar-user">
@@ -5186,6 +5212,7 @@
             _storageWarnDismissed = await JS.InvokeAsync<string?>("neolink.ssGet", StorageWarnDismissKey) == "1";
             _mainWarned = await JS.InvokeAsync<string?>("neolink.lsGet", MainWarnKey) == "1";
             _updateDismissedVersion = await JS.InvokeAsync<string?>("neolink.lsGet", "neolink.updateDismissed");
+            _appNoticeDismissed = await JS.InvokeAsync<string?>("neolink.lsGet", "neolink.appNoticeDismissed") == "1";
             _sidebarCollapsed = await JS.InvokeAsync<string?>("neolink.lsGet", RailCollapsedKey) == "1";
             _playSd = await JS.InvokeAsync<string?>("neolink.lsGet", "neolink.eventSd") == "1";
             if (double.TryParse(await JS.InvokeAsync<string?>("neolink.lsGet", "neolink.eventSpeed"),
@@ -6242,6 +6269,52 @@
     private bool _footageEncrypted;
     /// <summary>Server allows the admin background-process strip (ui.show_background_tasks).</summary>
     private bool _showBgTasks = true;
+
+    // ------------------------------------------------------------ mobile app
+
+    /// <summary>The mobile app's releases page, once it has a public release (from /api/features).</summary>
+    private string? _mobileAppUrl;
+    private ApiApps? _apps;
+    private string? _appsFor;
+    private DateTime _appsAt;
+    private bool _appNoticeDismissed, _showPhones;
+
+    /// <summary>Desktop only, once a release exists, while this account has never used the app and sees no phone; the update banner wins.</summary>
+    private bool AppNoticeShown =>
+        !_coarsePointer && !_appNoticeDismissed && !UpdateAvailable && _mobileAppUrl != null
+        && _appsFor == _authUser && _apps is { Known: false, Phones.Count: 0 };
+
+    private List<ApiAppPhone>? Phones => _appsFor == _authUser ? _apps?.Phones : null;
+
+    private string PhoneLine(ApiAppPhone p)
+    {
+        var parts = _apps?.VersionsOnly == true ? new List<string>() : new List<string> { p.Name ?? T["Phone"] };
+        if (_authAdmin && parts.Count > 0 && p.Account.Length > 0 && p.Account != _authUser) parts[0] += $" ({p.Account})";
+        if (p.Version != null) parts.Add($"{p.Platform} {p.Version}");
+        if (p.LastSeen is { } seen) parts.Add(T.F("last seen {0}", T.DateShort(seen.ToLocalTime())));
+        return string.Join(" · ", parts);
+    }
+
+    /// <summary>At most every five minutes, and at once for another account.</summary>
+    private async Task RefreshAppsAsync()
+    {
+        if (_appsFor == _authUser && _apps != null && DateTime.UtcNow - _appsAt < TimeSpan.FromMinutes(5)) return;
+        var who = _authUser;
+        _appsAt = DateTime.UtcNow;
+        try
+        {
+            using var res = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/apps"));
+            _apps = res.IsSuccessStatusCode ? await res.Content.ReadFromJsonAsync<ApiApps>() : null;
+        }
+        catch { _apps = null; /* an older server: no phones, no suggestion */ }
+        _appsFor = who;
+    }
+
+    private async Task DismissAppNoticeAsync()
+    {
+        _appNoticeDismissed = true;
+        await JS.InvokeVoidAsync("neolink.lsSet", "neolink.appNoticeDismissed", "1");
+    }
 
     private async Task DismissUpdateAsync()
     {
@@ -7936,9 +8009,11 @@
                 _storage = features.Storage;
                 _footageEncrypted = features.Encrypted;
                 _showBgTasks = features.ShowBackgroundTasks;
+                _mobileAppUrl = features.MobileApp;
                 await MaybeNotifySystemAsync(features.Storage?.Full == true,
                     features.Overload, features.WriteFailure);
             }
+            if (features != null) await RefreshAppsAsync();
         }
         catch
         {

@@ -157,6 +157,8 @@ public sealed class WebApiOptions
     public Neolink.Notifications.Notifier? Notifier { get; init; }
     /// <summary>Phone alerts by Web Push; null when not wired.</summary>
     public Neolink.Notifications.PushService? Push { get; init; }
+    /// <summary>Mobile apps seen through their X-Neolink-App header; null when not wired.</summary>
+    public MobileApps? Apps { get; init; }
     /// <summary>AI event descriptions: the global settings store (admin only).
     /// Its Enabled switch also gates the per-camera opt-in.</summary>
     public Neolink.Ai.AiStore? Ai { get; init; }
@@ -229,6 +231,7 @@ public static class WebApi
         string? DoorbellLightState, int? IrBrightness);
     private sealed record PirRequest(bool? Enabled);
     private sealed record PushSettingsRequest(bool? Enabled, bool? AllowPrivate);
+    private sealed record AppPhone(string Account, string? Name, string? Platform, string? Version, DateTime? LastSeen, bool Alerts);
     private sealed record PtzRequest(string? Command, float? Speed);
     private sealed record ZoomFocusRequest(uint? Zoom, uint? Focus);
     private sealed record FloodlightRequest(int? Brightness, bool? Auto);
@@ -687,6 +690,22 @@ public static class WebApi
                 }
             }
             await next();
+        });
+
+        // The mobile app names itself on every request: remembered after a successful, signed-in one. Grants nothing.
+        app.Use(async (ctx, next) =>
+        {
+            var named = o.Apps != null && ctx.Request.Path.StartsWithSegments("/api")
+                        && ctx.Request.Headers[MobileApps.Header] is { Count: 1 } h ? MobileApps.Parse(h[0]) : null;
+            await next();
+            if (named is not { } seen || ctx.Response.StatusCode >= 400) return;
+            try
+            {
+                if (!userStore.Enabled) o.Apps!.Seen("", null, seen.Platform, seen.Version);
+                else if (ctx.Items["authUser"] is UserRecord u && SessionToken(ctx) is { } t && userStore.SessionOf(t) is { } s)
+                    o.Apps!.Seen(u.Name, s, seen.Platform, seen.Version);
+            }
+            catch (Exception ex) { Log.Debug($"Mobile app not remembered: {ex.Message}"); }
         });
 
         bool IsAdmin(HttpContext ctx) => ctx.Items["authUser"] is UserRecord { Admin: true };
@@ -1246,6 +1265,7 @@ public static class WebApi
             if (!userStore.Delete(name))
                 return Results.Json(new { error = "unknown user (the admin cannot be deleted)" }, statusCode: 400);
             o.Push?.Sweep();
+            o.Apps?.ForgetUser(name);
             return Results.Json(new { ok = true });
         });
 
@@ -2783,6 +2803,31 @@ public static class WebApi
             }
         });
 
+        // The caller's phones (the admin's: everyone's), and whether its account has used an app at all.
+        app.MapGet("/api/apps", (HttpContext ctx) =>
+        {
+            bool accounts = userStore.Enabled;
+            var me = ctx.Items["authUser"] as UserRecord;
+            string own = accounts ? me?.Name ?? "" : "";
+            string? scope = !accounts ? "" : me is { Admin: true } ? null : own;
+            var apps = (o.Apps?.Of(scope) ?? new()).Where(a => !accounts || a.User.Length > 0).ToList();
+            var devices = accounts && o.Push != null ? o.Push.DevicesOf(scope) : new();
+            // Phones are the apps whose session still stands, and alert devices.
+            var live = apps.Where(a => !accounts || (a.Session != null && userStore.LiveUser(a.Session) != null)).ToList();
+            var phones = live.Select(a =>
+                {
+                    var d = devices.FirstOrDefault(x => x.Session.Id == a.Session?.Id);
+                    return new AppPhone(a.User, d?.Name, a.Platform, a.Version, a.LastSeenUtc, d != null);
+                })
+                .Concat(devices.Where(d => !live.Any(a => a.Session?.Id == d.Session.Id))
+                    .Select(d => new AppPhone(d.User, d.Name, null, null, null, true)))
+                .OrderBy(p => p.Account, StringComparer.OrdinalIgnoreCase).ThenByDescending(p => p.LastSeen).ToList();
+            bool known = apps.Any(a => string.Equals(a.User, own, StringComparison.OrdinalIgnoreCase))
+                         || devices.Any(d => string.Equals(d.User, own, StringComparison.OrdinalIgnoreCase));
+            // Without accounts the requests cannot tell phones apart: the list is of versions seen.
+            return Results.Json(new { known, phones, versionsOnly = !accounts });
+        });
+
         // ------------------------------------------------------------ phone alerts (Web Push)
 
         if (o.Push is { } push)
@@ -2926,6 +2971,8 @@ public static class WebApi
             version = o.Version,
             latestVersion = o.Updates?.Latest,
             repoUrl = UpdateChecker.RepoUrl,
+            // The mobile app's releases page once one is public; null hides the suggestion.
+            mobileApp = o.Updates?.MobileRelease,
             // Footage encryption active on this server: the UI swaps the brand
             // dot for a padlock so anyone signed in can see recordings are
             // protected at rest.
@@ -5722,6 +5769,7 @@ public static class WebApi
         Log.Info($"  API:    http://{displayHost}:{port}/api/cameras" + (webUi ? "" : " (web UI disabled)"));
         await using var reg = ct.Register(() => app.Lifetime.StopApplication());
         await app.RunAsync().ConfigureAwait(false);
+        o.Apps?.Flush(); // a clean stop keeps the last minute
     }
 
     /// <summary>Serializes footage exports: bulk reads off the recordings disk

@@ -18547,6 +18547,227 @@ public static class SelfTest
             }
         });
 
+        Test("mobile app: the header is remembered per account and bounded, and the suggestion waits for a public release", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "config.json"), """{ "cameras": [ { "name": "yard", "address": "127.0.0.1:9" } ] }""");
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            var gh = new System.Net.HttpListener();
+            int ghPort = FreeTcpPort();
+            gh.Prefixes.Add($"http://127.0.0.1:{ghPort}/");
+            gh.Start();
+            int mobileStatus = 404;
+            string mobileTag = "m1.12";
+            _ = Task.Run(async () =>
+            {
+                while (gh.IsListening)
+                {
+                    System.Net.HttpListenerContext c;
+                    try { c = await gh.GetContextAsync(); } catch { return; }
+                    var path = c.Request.Url!.AbsolutePath;
+                    var (status, body) = path switch
+                    {
+                        "/repos/borexola/neolink.net-mobile/releases/latest" => (mobileStatus, mobileStatus == 200 ? $$"""{"tag_name":"{{mobileTag}}"}""" : "{}"),
+                        "/repos/borexola/neolink.net/releases/latest" => (200, """{"tag_name":"v9.9.9"}"""),
+                        _ => (404, "{}"),
+                    };
+                    c.Response.StatusCode = status;
+                    var bytes = Encoding.UTF8.GetBytes(body);
+                    c.Response.OutputStream.Write(bytes);
+                    c.Response.Close();
+                }
+            });
+            try
+            {
+                // A private repo answers 404: no suggestion. A public release brings it.
+                var updates = new Web.UpdateChecker("1.0.0", $"http://127.0.0.1:{ghPort}");
+                updates.CheckNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+                AssertEq(updates.Latest ?? "", "v9.9.9");
+                Assert(updates.MobileRelease == null, "no release, no suggestion");
+                mobileStatus = 200;
+                updates.CheckNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+                AssertEq(updates.MobileRelease ?? "", "https://github.com/borexola/neolink.net-mobile/releases");
+                mobileStatus = 500;
+                updates.CheckNowAsync(CancellationToken.None).GetAwaiter().GetResult();
+                Assert(updates.MobileRelease != null, "an odd answer keeps the last one");
+                mobileStatus = 200;
+
+                // The header: a strict form or nothing.
+                foreach (var good in new[] { "android/1.2.3", "android/m1.12", "android/1.0.0-beta.2+abc" })
+                    Assert(Web.MobileApps.Parse(good) != null, $"{good} is read");
+                foreach (var bad in new[] { null, "", "android", "android/", "ios/1.0", "Android/1.0", "android/1.0 ", " android/1.0", "android/1.0\r\nX-A: b",
+                             "android/1_0", "android/" + new string('1', 33), "android/<script>", "android/1.0,android/2.0" })
+                    Assert(Web.MobileApps.Parse(bad) == null, $"{bad} is ignored");
+
+                int port = FreeTcpPort();
+                var users = new Web.UserStore(dir);
+                var apps = new Web.MobileApps(dir);
+                Web.WebCameraInfo Cam(Streaming.ICameraControl c) => new(c.CameraName,
+                    new List<Web.WebStreamInfo> { new("mainStream", $"/{c.CameraName}/mainStream", new Streaming.StreamHub(c.CameraName)) },
+                    c, PermittedUsers: null);
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = new[] { Cam(new SnapStub("yard")) },
+                    Users = new Dictionary<string, string>(),
+                    RtspPort = 8654,
+                    UserStore = users,
+                    Updates = updates,
+                    Apps = apps,
+                    Version = "1.0.0",
+                    ConfigPath = Path.Combine(dir, "config.json"),
+                    RestartRequested = () => { },
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(20) };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/features"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+                (int Status, string Body) Send(string method, string path, string? token, string? app = null)
+                {
+                    using var req = new HttpRequestMessage(new HttpMethod(method), path);
+                    if (token != null) req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    if (app != null) req.Headers.TryAddWithoutValidation(Web.MobileApps.Header, app);
+                    using var res = http.Send(req);
+                    return ((int)res.StatusCode, res.Content.ReadAsStringAsync().Result);
+                }
+                System.Text.Json.JsonElement Apps(string? token)
+                {
+                    var (status, body) = Send("GET", "/api/apps", token);
+                    Assert(status == 200, $"GET /api/apps: {status} {body}");
+                    return System.Text.Json.JsonDocument.Parse(body).RootElement;
+                }
+                var file = Path.Combine(dir, "apps.json");
+                AssertEq(GetJson(http, "/api/features").GetProperty("mobileApp").GetString() ?? "", "https://github.com/borexola/neolink.net-mobile/releases");
+
+                // Without accounts: one entry for the server; no header stores nothing.
+                Send("GET", "/api/cameras", null);
+                Assert(!File.Exists(file) && !Apps(null).GetProperty("known").GetBoolean(), "no header, nothing stored");
+                Send("GET", "/api/cameras", null, "android/bogus value");
+                Assert(!File.Exists(file), "rubbish is not stored");
+                Send("GET", "/api/cameras", null, "android/1.0");
+                var open = Apps(null);
+                Assert(open.GetProperty("known").GetBoolean() && open.GetProperty("phones").GetArrayLength() == 1, $"the server's app: {open}");
+                AssertEq(open.GetProperty("phones")[0].GetProperty("version").GetString(), "1.0");
+                // Two phones without accounts: two versions seen, not a count of phones.
+                Send("GET", "/api/cameras", null, "android/1.1");
+                Send("GET", "/api/cameras", null, "android/1.0");
+                open = Apps(null);
+                Assert(open.GetProperty("versionsOnly").GetBoolean() && open.GetProperty("phones").GetArrayLength() == 2, $"two versions: {open}");
+
+                // With accounts: per account, after a successful signed-in request only.
+                const string pw = "selftest-password";
+                users.Add("admin", pw, admin: true);
+                users.Add("normal", pw, admin: false);
+                users.Add("watcher", pw, admin: false, viewer: true);
+                string SignIn(string name) => PostJson(http, "/api/auth/login",
+                    $$"""{"username":"{{name}}","password":"{{pw}}"}""").GetProperty("token").GetString()!;
+                string admin = SignIn("admin"), normal = SignIn("normal"), watcher = SignIn("watcher");
+                Assert(!Apps(admin).GetProperty("known").GetBoolean() && Apps(admin).GetProperty("phones").GetArrayLength() == 0,
+                    "the server's entry from before accounts is nobody's");
+                Send("GET", "/api/cameras", null, "android/2.0");                  // 401
+                Send("GET", "/api/cameras/nope/recording", normal, "android/2.0"); // 404
+                Send("POST", "/api/auth/login", null, "android/2.0");              // not signed in
+                Assert(!Apps(normal).GetProperty("known").GetBoolean(), "a failed or unsigned request is not remembered");
+                Send("GET", "/api/cameras", normal, "android/2.0");
+                var mine = Apps(normal);
+                Assert(mine.GetProperty("known").GetBoolean() && mine.GetProperty("phones").GetArrayLength() == 1, $"normal's phone: {mine}");
+                AssertEq(mine.GetProperty("phones")[0].GetProperty("account").GetString(), "normal");
+                Assert(!Apps(watcher).GetProperty("known").GetBoolean() && Apps(watcher).GetProperty("phones").GetArrayLength() == 0,
+                    "each account sees its own");
+                var watcher2 = SignIn("watcher");
+                Send("GET", "/api/cameras", watcher, "android/2.0");
+                Send("GET", "/api/cameras", watcher2, "android/2.1");
+                AssertEq(Apps(watcher).GetProperty("phones").GetArrayLength(), 2); // a viewer may have phones too
+                Assert(!Apps(admin).GetProperty("known").GetBoolean(), "the admin has not used one");
+                AssertEq(Apps(admin).GetProperty("phones").GetArrayLength(), 3);  // but sees everyone's
+                // A newer version shows at once; the file follows later, and the same one changes nothing.
+                Send("GET", "/api/cameras", normal, "android/2.2");
+                AssertEq(Apps(normal).GetProperty("phones")[0].GetProperty("version").GetString(), "2.2");
+                apps.Flush();
+                var stamp = File.ReadAllText(file);
+                Send("GET", "/api/cameras", normal, "android/2.2");
+                apps.Flush();
+                AssertEq(File.ReadAllText(file), stamp);
+                Assert(!stamp.Contains(normal, StringComparison.Ordinal), "no token in the file");
+                // Signed out: no longer a phone, still known. A deleted account is forgotten.
+                Send("POST", "/api/auth/logout", normal);
+                normal = SignIn("normal");
+                var after = Apps(normal);
+                Assert(after.GetProperty("known").GetBoolean() && after.GetProperty("phones").GetArrayLength() == 0, $"after sign-out: {after}");
+                Send("DELETE", "/api/users/watcher", admin);
+                AssertEq(Apps(admin).GetProperty("phones").GetArrayLength(), 0);
+
+                // Bounded, per account and in all; once a day.
+                var bounded = new Web.MobileApps(Path.Combine(dir, "b"));
+                Directory.CreateDirectory(Path.Combine(dir, "b"));
+                var now = new DateTime(2026, 12, 29, 12, 0, 0, DateTimeKind.Utc);
+                bounded.Now = () => now;
+                Web.UserStore.SessionRef Ref(string user, int i) => new(user, $"s{i}", "tag", long.MaxValue, "key");
+                for (int i = 0; i < 12; i++) { now = now.AddMinutes(1); bounded.Seen("x", Ref("x", i), "android", "1"); }
+                var kept = bounded.Of("x");
+                Assert(kept.Count == Web.MobileApps.MaxPerAccount && kept.All(a => a.Session!.Id != "s0" && a.Session!.Id != "s1"), "the oldest go first");
+                for (int i = 0; i < 600; i++) bounded.Seen($"u{i}", Ref($"u{i}", 0), "android", "1");
+                AssertEq(bounded.Of(null).Count, Web.MobileApps.MaxTotal);
+                var seen = bounded.Of("u599").Single().LastSeenUtc;
+                now = now.AddHours(23);
+                bounded.Seen("u599", Ref("u599", 0), "android", "1");
+                AssertEq(bounded.Of("u599").Single().LastSeenUtc, seen);
+                now = now.AddHours(2);
+                bounded.Seen("u599", Ref("u599", 0), "android", "1");
+                AssertEq(bounded.Of("u599").Single().LastSeenUtc, now);
+                now = now.AddDays(181);
+                AssertEq(bounded.Of("u599").Count, 0); // forgotten after half a year
+
+                // Requests only change memory: a storm of changing versions is one write per window, bounded in size.
+                var stormDir = Path.Combine(dir, "storm");
+                Directory.CreateDirectory(stormDir);
+                var storm = new Web.MobileApps(stormDir) { SaveEvery = TimeSpan.FromSeconds(3) };
+                var oneSession = Ref("y", 1);
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 20_000; i++)
+                {
+                    storm.Seen("", null, "android", $"9.{i % 50}");
+                    storm.Seen("y", oneSession, "android", $"9.{i % 2}");
+                }
+                var spent = timer.Elapsed;
+                Assert(storm.Writes == 0 && spent < TimeSpan.FromSeconds(2), $"no write on the request path ({storm.Writes} writes, {spent.TotalMilliseconds:0} ms)");
+                Assert(storm.Of("").Count == Web.MobileApps.MaxPerAccount && storm.Of("y").Count == 1, "bounded: versions without accounts, one per session");
+                Thread.Sleep(1600);
+                AssertEq(storm.Writes, 1);
+                for (int i = 0; i < 1000; i++) storm.Seen("y", oneSession, "android", $"9.{i % 2}");
+                Thread.Sleep(800);
+                AssertEq(storm.Writes, 1); // still within the window
+                Thread.Sleep(2500);
+                AssertEq(storm.Writes, 2);
+                AssertEq(new Web.MobileApps(stormDir).Of("y").Single().Version, "9.1");
+
+                // Null and broken entries are dropped on load.
+                var nullDir = Path.Combine(dir, "nulls");
+                Directory.CreateDirectory(nullDir);
+                File.WriteAllText(Path.Combine(nullDir, "apps.json"), $$"""[null, {"user":"a","platform":"android","version":"1","lastSeenUtc":"{{DateTime.UtcNow:O}}"}, {"user":null,"platform":"android","version":"1"}, {"user":"b"}]""");
+                AssertEq(new Web.MobileApps(nullDir).Of(null).Count, 1);
+
+                // A clean stop saves what the last minute changed.
+                Send("GET", "/api/cameras", normal, "android/3.0");
+                cts.Cancel();
+                server.Wait(TimeSpan.FromSeconds(10));
+                Assert(File.ReadAllText(file).Contains("\"3.0\"", StringComparison.Ordinal), "saved at stop");
+            }
+            finally
+            {
+                cts.Cancel();
+                try { server?.Wait(TimeSpan.FromSeconds(10)); } catch { }
+                gh.Close();
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
         Test("SIGTERM: the whole server stops cleanly, with and without the web UI", () =>
         {
             // The ASP.NET host takes SIGTERM for itself and stops only the web host, so

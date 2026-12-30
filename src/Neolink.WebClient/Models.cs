@@ -229,7 +229,26 @@ public sealed record LocalApiInfo(string BaseUrl, Func<Microsoft.AspNetCore.Http
 public sealed record ApiFeaturesInfo(bool Events, bool Continuous, double TrickleSpeed = 4,
     string? Version = null, string? LatestVersion = null, string? RepoUrl = null,
     ApiStorageState? Storage = null, bool Encrypted = false, bool ShowBackgroundTasks = true,
-    bool Overload = false, bool WriteFailure = false);
+    bool Overload = false, bool WriteFailure = false, string? MobileApp = null);
+
+/// <summary>GET /api/apps: the account's phones (the admin's: everyone's), and whether it has used an app.</summary>
+public sealed class ApiApps
+{
+    public bool Known { get; set; }
+    public List<ApiAppPhone> Phones { get; set; } = new();
+    /// <summary>A server without accounts: the list is of app versions seen, not of phones.</summary>
+    public bool VersionsOnly { get; set; }
+}
+
+public sealed class ApiAppPhone
+{
+    public string Account { get; set; } = "";
+    public string? Name { get; set; }
+    public string? Platform { get; set; }
+    public string? Version { get; set; }
+    public DateTime? LastSeen { get; set; }
+    public bool Alerts { get; set; }
+}
 
 /// <summary>The worst storage tier's state (in /api/features); null = all healthy.</summary>
 public sealed record ApiStorageState(string Label, double UsedPercent, bool Full);

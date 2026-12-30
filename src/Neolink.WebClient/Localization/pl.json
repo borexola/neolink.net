@@ -1718,5 +1718,12 @@
  "Send phone alerts": "Wysyłaj alerty na telefon",
  "Registered devices": "Zarejestrowane urządzenia",
  "Allow push servers on the local network": "Zezwalaj na serwery push w sieci lokalnej",
- "Only for a push server you run yourself, such as ntfy on your own network.": "Tylko dla własnego serwera push, na przykład ntfy w Twojej sieci."
+ "Only for a push server you run yourself, such as ntfy on your own network.": "Tylko dla własnego serwera push, na przykład ntfy w Twojej sieci.",
+ "Try Neolink.NET on your Android phone": "Wypróbuj Neolink.NET na telefonie z Androidem",
+ "Get the app": "Pobierz aplikację",
+ "Mobile app in use: {0}": "Aplikacja mobilna w użyciu: {0}",
+ "Mobile app: 1 phone": "Aplikacja mobilna: 1 telefon",
+ "Mobile app: {0} phones": "Aplikacja mobilna: telefony: {0}",
+ "last seen {0}": "ostatnio widziany {0}",
+ "Phone": "Telefon"
 }

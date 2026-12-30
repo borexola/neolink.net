@@ -552,6 +552,31 @@ html, body {
 }
 
 /* Signed-in user + sign-out, pinned at the sidebar bottom */
+.sidebar-apps {
+    display: block;
+    width: 100%;
+    background: none;
+    border: 0;
+    padding: 0 0 6px;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+}
+
+.sidebar-apps-list {
+    color: var(--muted);
+    font-size: 11px;
+    padding: 0 0 8px;
+    text-align: left;
+    overflow-wrap: anywhere;
+    max-height: 30vh;
+    overflow-y: auto;
+}
+
+.sidebar-apps-list > div + div { margin-top: 4px; }
+
 .sidebar-user {
     display: flex;
     align-items: center;

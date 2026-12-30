@@ -1233,6 +1233,7 @@ if (config.WebPort > 0)
         RecordingHealth = recordingHealth,
         Notifier = notifier,
         Push = pushService,
+        Apps = new MobileApps(stateDir),
         Ai = aiStore,
         Emergency = emergency,
         Detect = (detectStore, detectAssets),
