@@ -52,12 +52,17 @@ public sealed class PushService
     private const int PauseAfterTimeouts = 3;
     private static readonly TimeSpan Pause = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan GiveUpAfter = TimeSpan.FromDays(1);
+    private static readonly TimeSpan MaxFailureGap = TimeSpan.FromHours(12);
+    private const int MinFailures = 3;
     private const int PerHost = 2;
     /// <summary>Web Push asks for a contact. This is only text for the push service, used instead of
     /// this server's own web address: nothing is ever sent to this page.</summary>
     private const string Contact = "https://github.com/borexola/neolink.net";
     /// <summary>What a client is told when a test does not go through; the reason is logged only.</summary>
     public const string NotTaken = "the push service did not take the message";
+    internal const string NotSaved = "Could not save phone alerts. Check that the server can write push.json.";
+    internal const string DisableNotSaved = "Phone alerts are off, but the change could not be saved.";
+    internal const string RemovalNotSaved = "Alerts stopped for this device, but its removal could not be saved.";
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -108,7 +113,8 @@ public sealed class PushService
         /// <summary>Waiting alerts in arrival order, one per topic (camera): the newest for a camera replaces its older one.</summary>
         public readonly List<(byte[] Payload, string Topic)> Waiting = new();
         public int Unanswered;
-        public DateTime? FailingSince;
+        public int Failures;
+        public DateTime FirstFailure, LastFailure;
         public DateTime PausedUntil;
     }
 
@@ -121,6 +127,8 @@ public sealed class PushService
     private readonly object _gate = new();
     private readonly bool _loadFailed;
     private bool _enabled = true, _allowPrivate;
+    private bool _pendingRemoval, _pendingDisable, _saveFailed, _keySaved;
+    private DateTime _retrySaveAt;
     private List<PushDevice> _devices = new();
     private readonly ECDsa _vapid = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     private readonly Dictionary<string, (string Header, DateTimeOffset Renew)> _jwts = new();
@@ -136,6 +144,7 @@ public sealed class PushService
     public string ServerName { get; set; } = "Neolink.NET server";
     /// <summary>The self-test waits on deliveries through this.</summary>
     internal Action<string, string?>? Delivered { get; set; }
+    internal Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
 
     public PushService(string stateDir, SecretProtector? protector, RecordingSettings? recording, PushNet? net = null)
     {
@@ -170,7 +179,11 @@ public sealed class PushService
             }
             else if (model.VapidKey is { Length: > 0 } plainKey) key = Convert.FromBase64String(plainKey);
             else save = true;
-            if (key != null) _vapid.ImportPkcs8PrivateKey(key, out _);
+            if (key != null)
+            {
+                _vapid.ImportPkcs8PrivateKey(key, out _);
+                _keySaved = true;
+            }
             // Subscriptions are made for one key: with a new key the old devices are useless.
             if (!lost && key != null) _devices = model.Devices.Select(Open).OfType<PushDevice>().ToList();
             if (CanProtect && (model.VapidKey != null || model.Devices.Any(d => d.Endpoint != null))) save = !lost;
@@ -182,7 +195,7 @@ public sealed class PushService
             _devices = new();
             Log.Error($"push.json unreadable ({ex.Message}); phone alerts are off until it is repaired or removed");
         }
-        if (save) lock (_gate) SaveLocked();
+        if (save && !_loadFailed) TrySaveLocked();
     }
 
     private PushDevice? Open(FileDevice f)
@@ -207,14 +220,22 @@ public sealed class PushService
     public bool AllowPrivate { get { lock (_gate) return _allowPrivate; } }
     public bool Broken => _loadFailed;
 
-    public void SetSettings(bool? enabled, bool? allowPrivate)
+    public bool SetSettings(bool? enabled, bool? allowPrivate)
     {
         lock (_gate)
         {
             if (_loadFailed) throw new InvalidOperationException("push.json is unreadable");
-            if (enabled is { } e) _enabled = e;
-            if (allowPrivate is { } p) _allowPrivate = p;
-            SaveLocked();
+            var previous = (_enabled, _allowPrivate);
+            _enabled = enabled ?? _enabled;
+            _allowPrivate = allowPrivate ?? _allowPrivate;
+            if (TrySaveLocked()) return true;
+            (_enabled, _allowPrivate) = previous;
+            if (enabled == false && _enabled)
+            {
+                _enabled = false;
+                _pendingDisable = true;
+            }
+            return false;
         }
     }
 
@@ -259,46 +280,57 @@ public sealed class PushService
 
         lock (_gate)
         {
-            var device = _devices.FirstOrDefault(d => Same(d.User, session.User) && d.Endpoint == uri!.AbsoluteUri);
-            if (device == null)
+            if (!_enabled) return (null, 403, "phone alerts are switched off on this server");
+            if (Users?.LiveUser(session) == null) return (null, 401, "authentication required");
+            int at = _devices.FindIndex(d => Same(d.User, session.User) && d.Endpoint == uri!.AbsoluteUri);
+            var previous = at < 0 ? null : _devices[at];
+            if (previous == null)
             {
                 if (_devices.Count(d => Same(d.User, session.User)) >= MaxPerAccount)
                     return (null, 409, $"this account already has {MaxPerAccount} devices: remove one first");
                 if (_devices.Count >= MaxDevices) return (null, 409, "this server has too many devices");
-                device = new PushDevice
-                {
-                    Id = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(),
-                    User = session.User,
-                    Endpoint = uri!.AbsoluteUri,
-                    P256dh = r.P256dh!,
-                    Auth = r.Auth!,
-                    Session = session,
-                    CreatedUtc = DateTime.UtcNow,
-                };
-                _devices.Add(device);
-                Log.Info($"Phone alerts: device {device.Id} added for '{session.User}'");
             }
-            device.P256dh = r.P256dh!.TrimEnd('=');
-            device.Auth = r.Auth!.TrimEnd('=');
-            device.Name = name;
-            device.Cameras = r.Cameras?.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            device.Kinds = kinds;
-            device.Session = session;
-            if (_flights.TryGetValue(device.Id, out var f)) (f.PausedUntil, f.Unanswered, f.FailingSince) = (default, 0, null); // a fresh start
-            SaveLocked();
+            var device = new PushDevice
+            {
+                Id = previous?.Id ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(),
+                User = previous?.User ?? session.User,
+                Endpoint = uri!.AbsoluteUri,
+                P256dh = r.P256dh!.TrimEnd('='),
+                Auth = r.Auth!.TrimEnd('='),
+                Name = name,
+                Cameras = r.Cameras?.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                Kinds = kinds,
+                Session = session,
+                CreatedUtc = previous?.CreatedUtc ?? DateTime.UtcNow,
+                LastSentUtc = previous?.LastSentUtc,
+            };
+            if (previous == null) _devices.Add(device);
+            else _devices[at] = device;
+            if (!TrySaveLocked())
+            {
+                if (previous == null) _devices.RemoveAt(_devices.Count - 1);
+                else _devices[at] = previous;
+                return (null, 503, NotSaved);
+            }
+            if (previous == null) Log.Info($"Phone alerts: device {device.Id} added for '{session.User}'");
+            if (_flights.TryGetValue(device.Id, out var f))
+                (f.PausedUntil, f.Unanswered, f.Failures) = (default, 0, 0); // a fresh start
             return (device, 200, null);
         }
     }
 
     /// <summary>Removes one device; with a <paramref name="user"/>, only that account's.</summary>
-    public bool Remove(string id, string? user)
+    public bool Remove(string id, string? user) => Remove(id, user, out _);
+
+    public bool Remove(string id, string? user, out bool saved)
     {
         lock (_gate)
         {
-            int n = _devices.RemoveAll(d => d.Id == id && (user == null || Same(d.User, user)));
-            if (n == 0) return false;
-            ForgetLocked(id);
-            SaveLocked();
+            saved = false;
+            var device = _devices.FirstOrDefault(d => d.Id == id && (user == null || Same(d.User, user)));
+            if (device == null) return false;
+            RemoveLocked(device);
+            saved = TrySaveLocked();
             return true;
         }
     }
@@ -310,28 +342,40 @@ public sealed class PushService
         if (users == null || !users.Readable) return; // an unreadable account list proves nothing gone
         lock (_gate)
         {
-            var gone = _devices.Where(d => users.LiveUser(d.Session) == null).ToList();
-            if (gone.Count == 0) return;
-            foreach (var d in gone)
+            for (int i = _devices.Count - 1; i >= 0; i--)
             {
-                _devices.Remove(d);
-                ForgetLocked(d.Id);
+                var d = _devices[i];
+                if (users.LiveUser(d.Session) != null) continue;
+                RemoveLocked(d);
                 Log.Info($"Phone alerts: device {d.Id} of '{d.User}' removed, as its session ended");
             }
-            SaveLocked();
+            RetrySaveLocked();
         }
     }
 
-    private void ForgetLocked(string id)
+    public void Flush()
     {
-        _flights.Remove(id);
-        foreach (var key in _bursts.Keys.Where(k => k.StartsWith(id + "\n", StringComparison.Ordinal)).ToList()) _bursts.Remove(key);
+        lock (_gate)
+            if (_pendingRemoval || _pendingDisable) TrySaveLocked();
+    }
+
+    private void RetrySaveLocked()
+    {
+        if ((_pendingRemoval || _pendingDisable) && UtcNow() >= _retrySaveAt) TrySaveLocked();
+    }
+
+    private void RemoveLocked(PushDevice d)
+    {
+        _devices.Remove(d);
+        _flights.Remove(d.Id);
+        foreach (var key in _bursts.Keys.Where(k => k.StartsWith(d.Id + "\n", StringComparison.Ordinal)).ToList()) _bursts.Remove(key);
+        _pendingRemoval = true;
     }
 
     /// <summary>Whether the device is paused after it stopped answering.</summary>
     internal bool Paused(string id)
     {
-        lock (_gate) return _flights.TryGetValue(id, out var f) && f.PausedUntil > DateTime.UtcNow;
+        lock (_gate) return _flights.TryGetValue(id, out var f) && f.PausedUntil > UtcNow();
     }
 
     // ------------------------------------------------------------------ events
@@ -441,7 +485,7 @@ public sealed class PushService
     private void QueueLocked(PushDevice d, byte[] payload, string topic)
     {
         if (!_flights.TryGetValue(d.Id, out var f)) _flights[d.Id] = f = new Flight();
-        if (f.PausedUntil > DateTime.UtcNow) return;
+        if (f.PausedUntil > UtcNow()) return;
         if (f.Busy)
         {
             int at = f.Waiting.FindIndex(w => w.Topic == topic);
@@ -470,8 +514,10 @@ public sealed class PushService
             if (isFirst) (first, isFirst) = (error, false);
             lock (_gate)
             {
-                if (f.Waiting.Count > 0 && f.PausedUntil <= DateTime.UtcNow && _devices.Contains(d))
+                if (f.Waiting.Count > 0 && f.PausedUntil <= UtcNow()
+                    && _devices.FirstOrDefault(x => x.Id == d.Id) is { } current)
                 {
+                    d = current;
                     (payload, topic) = f.Waiting[0];
                     f.Waiting.RemoveAt(0);
                     ct = default;
@@ -498,7 +544,7 @@ public sealed class PushService
         }
         if (d == null) return (404, "unknown device");
         if (!Enabled) return (403, "phone alerts are switched off on this server");
-        bool Blocked() => f!.Busy || f.PausedUntil > DateTime.UtcNow;
+        bool Blocked() => f!.Busy || f.PausedUntil > UtcNow();
         lock (_gate) if (Blocked()) return (502, NotTaken); // not counted: nothing was sent
         if (!TakeAction(user)) return (429, "too many tests: try again in a few minutes");
         lock (_gate)
@@ -518,6 +564,7 @@ public sealed class PushService
     }
 
     private const string Gone = "the push service no longer knows this device: it was removed";
+    private const string NoLongerActive = "this device is no longer active";
 
     /// <summary>One POST to the push service; null on success, else why not. Keeps the device's health.</summary>
     private async Task<string?> DeliverAsync(PushDevice d, Flight f, byte[] payload, string topic, CancellationToken ct)
@@ -535,31 +582,50 @@ public sealed class PushService
         }
         finally { host.Release(); }
 
-        var now = DateTime.UtcNow;
-        bool giveUp = false;
+        var now = UtcNow();
         lock (_gate)
         {
-            if (error == null)
+            // An old delivery result does not apply to a device that has since re-registered.
+            if (_devices.Contains(d))
             {
-                d.LastSentUtc = now;
-                f.Unanswered = 0;
-                f.FailingSince = null;
-            }
-            else if (error != Gone)
-            {
-                f.FailingSince ??= now;
-                f.Unanswered = unanswered ? f.Unanswered + 1 : 0;
-                if (f.Unanswered >= PauseAfterTimeouts)
+                if (error == null)
                 {
-                    f.Unanswered = 0;
-                    f.PausedUntil = now + Pause;
-                    Log.Warn($"Phone alerts: device {d.Id} ({d.Host}) paused for {Pause.TotalMinutes:0} minutes, as its push service does not answer");
+                    d.LastSentUtc = now;
+                    f.Unanswered = f.Failures = 0;
                 }
-                giveUp = now - f.FailingSince >= GiveUpAfter;
+                else if (error == Gone)
+                {
+                    RemoveLocked(d);
+                    RetrySaveLocked();
+                    Log.Info($"Phone alerts: device {d.Id} removed, as its push service no longer knows it");
+                }
+                else if (error != NoLongerActive)
+                {
+                    if (f.Failures == 0 || now - f.LastFailure > MaxFailureGap)
+                    {
+                        f.FirstFailure = now;
+                        f.Failures = 0;
+                    }
+                    f.LastFailure = now;
+                    f.Failures++;
+                    f.Unanswered = unanswered ? f.Unanswered + 1 : 0;
+                    if (f.Unanswered >= PauseAfterTimeouts)
+                    {
+                        f.Unanswered = 0;
+                        f.PausedUntil = now + Pause;
+                        Log.Warn($"Phone alerts: device {d.Id} ({d.Host}) paused for {Pause.TotalMinutes:0} minutes, as its push service does not answer");
+                    }
+                    if (f.Failures >= MinFailures && now - f.FirstFailure >= GiveUpAfter)
+                    {
+                        RemoveLocked(d);
+                        RetrySaveLocked();
+                        Log.Warn($"Phone alerts: device {d.Id} removed after a day of failed alerts");
+                    }
+                }
             }
         }
-        if (error != null && error != Gone) Log.Warn($"Phone alert to device {d.Id} ({d.Host}) failed: {error}");
-        if (giveUp && Remove(d.Id, null)) Log.Warn($"Phone alerts: device {d.Id} removed after a day of failed alerts");
+        if (error != null && error != Gone && error != NoLongerActive)
+            Log.Warn($"Phone alert to device {d.Id} ({d.Host}) failed: {error}");
         Delivered?.Invoke(d.Id, error);
         return error;
     }
@@ -595,14 +661,17 @@ public sealed class PushService
             // Same topic: an undelivered alert for this camera is replaced, not stacked.
             req.Headers.TryAddWithoutValidation("Topic", TopicOf(topic));
             req.Headers.TryAddWithoutValidation("Authorization", Vapid(uri!));
-            using var res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+            Task<HttpResponseMessage> sending;
+            lock (_gate)
+            {
+                if (!_enabled || !_devices.Contains(d) || Users?.LiveUser(d.Session) == null)
+                    return (NoLongerActive, false);
+                sending = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            }
+            using var res = await sending.ConfigureAwait(false);
             int code = (int)res.StatusCode;
             if (code is >= 200 and < 300) return (null, false);
-            if (code is 404 or 410)
-            {
-                if (Remove(d.Id, null)) Log.Info($"Phone alerts: device {d.Id} removed, as its push service no longer knows it");
-                return (Gone, false);
-            }
+            if (code is 404 or 410) return (Gone, false);
             if (code is >= 300 and < 400) return ($"the push service answered HTTP {code} (a redirect, not followed)", false);
             return ($"the push service answered HTTP {code}", false);
         }
@@ -663,9 +732,32 @@ public sealed class PushService
 
     private bool CanProtect => _protector is { KeySource: not "ephemeral" };
 
+    private bool TrySaveLocked()
+    {
+        try
+        {
+            SaveLocked();
+            _keySaved = true;
+            _pendingRemoval = _pendingDisable = _saveFailed = false;
+            _retrySaveAt = default;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            if (!_saveFailed)
+            {
+                var key = _keySaved ? "" : " The phone alert key lasts only for this run unless a later save succeeds.";
+                var removed = _pendingRemoval ? " Removed devices may remain on disk until a save succeeds." : "";
+                Log.Warn($"Cannot write push.json ({Log.Flatten(ex)}).{key}{removed}");
+            }
+            _saveFailed = true;
+            _retrySaveAt = UtcNow().AddMinutes(1);
+            return false;
+        }
+    }
+
     private void SaveLocked()
     {
-        if (_loadFailed) return;
         string? Seal(string plain) => CanProtect ? _protector!.Protect(plain) : null;
         string? Plain(string plain) => CanProtect ? null : plain;
         var key = Convert.ToBase64String(_vapid.ExportPkcs8PrivateKey());

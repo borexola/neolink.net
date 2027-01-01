@@ -48,14 +48,25 @@ public static class FootageVault
     /// <summary>Creates a footage file for writing (replacing any existing file):
     /// encrypted when the vault says so, plain otherwise. The returned stream is
     /// seekable and readable either way, exactly like the FileStream it replaces.</summary>
-    public static Stream Create(string path)
+    public static Stream Create(string path) => Create(path, FileMode.Create);
+
+    internal static Stream CreateNew(string path) => Create(path, FileMode.CreateNew);
+
+    private static Stream Create(string path, FileMode mode)
     {
         if (!_encryptNew || _master == null)
             // Large buffer: fewer, bigger writes are what HDDs want.
-            return new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 1 << 20);
+            return new FileStream(path, mode, FileAccess.ReadWrite, FileShare.Read, 1 << 20);
         // The encrypting layer already writes in whole chunks, so no extra buffer.
-        var inner = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 1);
-        return EncryptedFootageStream.Create(inner, _master);
+        var inner = new FileStream(path, mode, FileAccess.ReadWrite, FileShare.Read, 1);
+        try { return EncryptedFootageStream.Create(inner, _master); }
+        catch
+        {
+            try { inner.Dispose(); } catch { }
+            if (mode == FileMode.CreateNew)
+                try { File.Delete(path); } catch { }
+            throw;
+        }
     }
 
     /// <summary>Opens footage for reading, sniffing the format: encrypted files

@@ -258,6 +258,14 @@ public interface ICameraControl
     /// reports them (doorbells; IR-brightness models like the Elite).</summary>
     Task SetLedStateAsync(string? state, string? lightState,
         string? doorbellLightState, int? irBrightness, CancellationToken ct);
+
+    /// <summary>The LedState as the operator's light switch reads it (GET /led). Default: the raw state.</summary>
+    Task<XElement?> GetOperatorLedAsync(CancellationToken ct) => GetLedStateAsync(ct);
+
+    /// <summary>The operator's write (POST /led). Default: the raw write.</summary>
+    Task SetOperatorLedAsync(string? state, string? lightState,
+        string? doorbellLightState, int? irBrightness, CancellationToken ct) =>
+        SetLedStateAsync(state, lightState, doorbellLightState, irBrightness, ct);
     Task<XElement?> GetPirStateAsync(CancellationToken ct);
     Task SetPirEnabledAsync(bool enabled, CancellationToken ct);
     Task PtzAsync(string command, float speed, CancellationToken ct);
@@ -669,120 +677,124 @@ public sealed class CameraControl : ICameraControl
     }
 
     public Task<CameraCapabilities> GetCapabilitiesAsync(CancellationToken ct) =>
-        WithCameraAsync(async camera =>
+        WithCameraAsync(camera => GetSessionCapabilitiesAsync(camera, ct), ct);
+
+    // The caller holds the command gate for the selected session.
+    private async Task<CameraCapabilities> GetSessionCapabilitiesAsync(IBcCamera camera, CancellationToken ct)
+    {
+        // Fresh session, cached caps: re-discover for wired cameras (cheap, and
+        // it picks up firmware/config changes), but NOT for battery cameras,
+        // they reconnect on every wake-capture event, and re-running the probe
+        // fan-out each time held the camera awake for extra seconds per event.
+        // Hardware features don't change between naps; a restart rediscovers.
+        if (_caps != null && (ReferenceEquals(_capsSession, camera) || _caps.Features.Battery))
         {
-            // Fresh session, cached caps: re-discover for wired cameras (cheap, and
-            // it picks up firmware/config changes), but NOT for battery cameras,
-            // they reconnect on every wake-capture event, and re-running the probe
-            // fan-out each time held the camera awake for extra seconds per event.
-            // Hardware features don't change between naps; a restart rediscovers.
-            if (_caps != null && (ReferenceEquals(_capsSession, camera) || _caps.Features.Battery))
-            {
-                _capsSession = camera; // don't pin the previous session object
-                return _caps;
-            }
-
-            var support = await TryAsync(() => camera.GetSupportAsync(ProbeTimeout, ct)).ConfigureAwait(false);
-            var version = await TryAsync(() => camera.GetVersionAsync(ProbeTimeout, ct)).ConfigureAwait(false);
-
-            // Feature discovery. PTZ is advertised in the Support xml; the rest are
-            // probed with their harmless "get" command: a camera without the feature
-            // rejects it (non-200) or stays silent. The probes run IN PARALLEL:
-            // each uses a distinct message id (the connection routes replies per id,
-            // and the command gate is held, so nothing else interleaves), and run
-            // sequentially the silent ones stack up to 4s each, long enough for the
-            // UI's HTTP timeout to abort the first panel open after a reconnect.
-            bool ptz = SupportFlag(support, "ptzMode") || SupportFlag(support, "ptzCfg");
-            // Siren comes from the Support flags alone: its only "probe" command
-            // PLAYS the siren, which is not something discovery may ever do.
-            bool siren = SupportFlag(support, "supportAudioAlarm")
-                         || SupportFlag(support, "audioAlarm")
-                         || SupportFlag(support, "supportAudioAlarmEnable");
-            var ledTask = ProbeAsync(() => camera.GetLedStateAsync(ProbeTimeout, ct));
-            var pirTask = ProbeAsync(() => camera.GetPirStateAsync(ProbeTimeout, ct));
-            var batteryTask = ProbeAsync(() => camera.GetBatteryInfoAsync(ProbeTimeout, ct));
-            var talkTask = TryAsync(() => camera.GetTalkAbilityAsync(ProbeTimeout, ct));
-            var zoomTask = TryAsync(() => camera.GetZoomFocusAsync(ProbeTimeout, ct));
-            // FloodlightTask: 289 is in every shared IPC binary, so only a camera advertising
-            // a light is asked; 438 (reference neolink's id) stays for firmware that answers it.
-            uint ledCtrl = ChannelSupportValue(support, camera.ChannelId, "ledCtrl");
-            bool lightAdvertised = (ledCtrl & 4) != 0
-                                   || ChannelSupportValue(support, camera.ChannelId, "lightType") > 0;
-            var floodGetTask = lightAdvertised
-                ? TryAsync(() => camera.GetFloodlightTasksAsync(ProbeTimeout, ct, BcConstants.MsgIdFloodlightTasksGet))
-                : Task.FromResult<XElement?>(null);
-            var floodTask = TryAsync(() => camera.GetFloodlightTasksAsync(ProbeTimeout, ct, BcConstants.MsgIdFloodlightTasksRead));
-            // White-LED / spotlight over the HTTP API (Lumus, Elite, ... cameras
-            // that don't answer the Baichuan FloodlightTask). Runs in parallel with
-            // the BC probes and shares their timeout, so an unreachable HTTP port
-            // (port 80 closed) doesn't slow discovery.
-            var whiteLedTask = _httpApi == null
-                ? Task.FromResult<WhiteLedState?>(null)
-                : ProbeWhiteLedAsync(ct);
-            // Privacy mode needs BOTH of Reolink's support signals (mirroring
-            // reolink_aio, which is what Home Assistant ships):
-            //   1. the login DeviceInfo advertises a <sleep> element, AND
-            //   2. this channel's Support flags carry remoteAbility > 0.
-            // Either alone over-detects: some non-battery firmwares (e.g. the
-            // RLC "Elite" WiFi line) include <sleep> in DeviceInfo as a status
-            // field and answer the 574 state query, but ignore writes. Only
-            // cameras passing both gates get the (beta) privacy section.
-            bool sleepAd = camera.DeviceInfo?.HasSleep == true;
-            bool remoteAbility = ChannelSupportFlag(support, camera.ChannelId, "remoteAbility");
-            var privacyTask = sleepAd && remoteAbility
-                ? ProbeValueAsync(() => camera.GetPrivacyModeAsync(ProbeTimeout, ct))
-                : Task.FromResult<bool?>(null);
-            await Task.WhenAll(ledTask, pirTask, batteryTask, talkTask, zoomTask, floodTask, floodGetTask,
-                privacyTask, whiteLedTask).ConfigureAwait(false);
-            bool led = ledTask.Result;
-            bool pir = pirTask.Result;
-            bool battery = batteryTask.Result;
-            bool talk = talkTask.Result != null
-                && talkTask.Result.AudioType.Equals("adpcm", StringComparison.OrdinalIgnoreCase);
-            // A real zoom lens reports a usable range; fixed-lens cameras answer
-            // with max 0 (or not at all) and get no zoom UI.
-            bool zoom = ZoomMax(zoomTask.Result) > 0;
-            bool spotlightBit = (ledCtrl & 4) != 0;
-            var (floodlight, spotlightTasks, floodReadId) =
-                ClassifyFloodlight(floodTask.Result != null, HasLightRange(floodGetTask.Result), spotlightBit);
-            _floodlightReadId = floodReadId;
-            bool privacy = privacyTask.Result != null; // camera answered the sleep query
-            // A physical white spotlight is advertised by ledCtrl bit 2 in Support:
-            // this picks out the Lumus/Elite lines and leaves status-LED-only models
-            // (E1 Pro) and the doorbell out. With the HTTP white LED, on/off and brightness
-            // ride that; without it, on/off is lightState and brightness FloodlightTask 289.
-            bool spotlight = !floodlight && spotlightBit;
-            bool whiteLed = spotlight && whiteLedTask.Result != null;
-            // A real video doorbell advertises doorbellVersion in its Support block.
-            // Needed as a gate because some non-doorbells (the RLC "Elite" WiFi line)
-            // report a doorbellLightState field in their LedState anyway.
-            bool doorbell = ChannelSupportValue(support, camera.ChannelId, "doorbellVersion") > 0;
-
-            _caps = new CameraCapabilities(version, support, new CameraFeatures(
-                ptz, led, pir, battery, talk, zoom, siren, floodlight, privacy, whiteLed, spotlight, doorbell,
-                SpotlightTasks: spotlight && spotlightTasks));
-            _capsSession = camera;
-            // This sweep probes with a longer budget than the stream service's one
-            // short login-time battery query, so it is often the first path to prove
-            // a slow battery camera IS one. Tell every stream service: their idle
-            // grace and sleep policy hang off that flag.
-            if (battery)
-                foreach (var s in _sources)
-                    s.BatteryDetected();
-            if (SubLenses(support) is > 0 and var extraLenses)
-                foreach (var s in _sources)
-                    s.LensesDetected(1 + extraLenses);
-            Log.Info($"{CameraName}: capabilities discovered " +
-                     $"(ptz={ptz}, led={led}, pir={pir}, battery={battery}, talk={talk}" +
-                     $", zoom={zoom}, siren={siren}, floodlight={floodlight}, privacy={privacy}" +
-                     $", spotlight={spotlight}, whiteLed={whiteLed}, doorbell={doorbell}" +
-                     $"{(floodlight || spotlightTasks ? $", floodlightTaskId={floodReadId}" : "")}" +
-                     $"{(version != null && version.Model.Length > 0 ? $", model={version.Model}" : "")})");
-            if (sleepAd != remoteAbility)
-                Log.Debug($"{CameraName}: privacy gate: DeviceInfo<sleep>={sleepAd}, " +
-                          $"remoteAbility={remoteAbility} (both required; mismatch means privacy stays off)");
+            _capsSession = camera; // don't pin the previous session object
             return _caps;
-        }, ct);
+        }
+
+        var support = await TryAsync(() => camera.GetSupportAsync(ProbeTimeout, ct)).ConfigureAwait(false);
+        var version = await TryAsync(() => camera.GetVersionAsync(ProbeTimeout, ct)).ConfigureAwait(false);
+
+        // Feature discovery. PTZ is advertised in the Support xml; the rest are
+        // probed with their harmless "get" command: a camera without the feature
+        // rejects it (non-200) or stays silent. The probes run IN PARALLEL:
+        // each uses a distinct message id (the connection routes replies per id,
+        // and the command gate is held, so nothing else interleaves), and run
+        // sequentially the silent ones stack up to 4s each, long enough for the
+        // UI's HTTP timeout to abort the first panel open after a reconnect.
+        bool ptz = SupportFlag(support, "ptzMode") || SupportFlag(support, "ptzCfg");
+        // Siren comes from the Support flags alone: its only "probe" command
+        // PLAYS the siren, which is not something discovery may ever do.
+        bool siren = SupportFlag(support, "supportAudioAlarm")
+                     || SupportFlag(support, "audioAlarm")
+                     || SupportFlag(support, "supportAudioAlarmEnable");
+        var ledTask = ProbeAsync(() => camera.GetLedStateAsync(ProbeTimeout, ct));
+        var pirTask = ProbeAsync(() => camera.GetPirStateAsync(ProbeTimeout, ct));
+        var batteryTask = ProbeAsync(() => camera.GetBatteryInfoAsync(ProbeTimeout, ct));
+        var talkTask = TryAsync(() => camera.GetTalkAbilityAsync(ProbeTimeout, ct));
+        var zoomTask = TryAsync(() => camera.GetZoomFocusAsync(ProbeTimeout, ct));
+        // FloodlightTask: 289 is in every shared IPC binary, so only a camera advertising
+        // a light is asked; 438 (reference neolink's id) stays for firmware that answers it.
+        uint ledCtrl = ChannelSupportValue(support, camera.ChannelId, "ledCtrl");
+        bool lightAdvertised = (ledCtrl & 4) != 0
+                               || ChannelSupportValue(support, camera.ChannelId, "lightType") > 0;
+        var floodGetTask = lightAdvertised
+            ? TryAsync(() => camera.GetFloodlightTasksAsync(ProbeTimeout, ct, BcConstants.MsgIdFloodlightTasksGet))
+            : Task.FromResult<XElement?>(null);
+        var floodTask = TryAsync(() => camera.GetFloodlightTasksAsync(ProbeTimeout, ct, BcConstants.MsgIdFloodlightTasksRead));
+        // White-LED / spotlight over the HTTP API (Lumus, Elite, ... cameras
+        // that don't answer the Baichuan FloodlightTask). Runs in parallel with
+        // the BC probes and shares their timeout, so an unreachable HTTP port
+        // (port 80 closed) doesn't slow discovery.
+        var whiteLedTask = _httpApi == null
+            ? Task.FromResult<WhiteLedState?>(null)
+            : ProbeWhiteLedAsync(ct);
+        // Privacy mode needs BOTH of Reolink's support signals (mirroring
+        // reolink_aio, which is what Home Assistant ships):
+        //   1. the login DeviceInfo advertises a <sleep> element, AND
+        //   2. this channel's Support flags carry remoteAbility > 0.
+        // Either alone over-detects: some non-battery firmwares (e.g. the
+        // RLC "Elite" WiFi line) include <sleep> in DeviceInfo as a status
+        // field and answer the 574 state query, but ignore writes. Only
+        // cameras passing both gates get the (beta) privacy section.
+        bool sleepAd = camera.DeviceInfo?.HasSleep == true;
+        bool remoteAbility = ChannelSupportFlag(support, camera.ChannelId, "remoteAbility");
+        var privacyTask = sleepAd && remoteAbility
+            ? ProbeValueAsync(() => camera.GetPrivacyModeAsync(ProbeTimeout, ct))
+            : Task.FromResult<bool?>(null);
+        await Task.WhenAll(ledTask, pirTask, batteryTask, talkTask, zoomTask, floodTask, floodGetTask,
+            privacyTask, whiteLedTask).ConfigureAwait(false);
+        bool led = ledTask.Result;
+        bool pir = pirTask.Result;
+        bool battery = batteryTask.Result;
+        bool talk = talkTask.Result != null
+            && talkTask.Result.AudioType.Equals("adpcm", StringComparison.OrdinalIgnoreCase);
+        // A real zoom lens reports a usable range; fixed-lens cameras answer
+        // with max 0 (or not at all) and get no zoom UI.
+        bool zoom = ZoomMax(zoomTask.Result) > 0;
+        bool spotlightBit = (ledCtrl & 4) != 0;
+        var (floodlight, spotlightTasks, floodReadId) =
+            ClassifyFloodlight(floodTask.Result != null, HasLightRange(floodGetTask.Result), spotlightBit);
+        _floodlightReadId = floodReadId;
+        bool privacy = privacyTask.Result != null; // camera answered the sleep query
+        // A physical white spotlight is advertised by ledCtrl bit 2 in Support:
+        // this picks out the Lumus/Elite lines and leaves status-LED-only models
+        // (E1 Pro) and the doorbell out. With the HTTP white LED, on/off and brightness
+        // ride that; without it, on/off is lightState and brightness FloodlightTask 289.
+        bool spotlight = !floodlight && spotlightBit;
+        bool whiteLed = spotlight && whiteLedTask.Result != null;
+        if (whiteLedTask.Result != null) _whiteLedSeen = true;
+        // A real video doorbell advertises doorbellVersion in its Support block.
+        // Needed as a gate because some non-doorbells (the RLC "Elite" WiFi line)
+        // report a doorbellLightState field in their LedState anyway.
+        bool doorbell = ChannelSupportValue(support, camera.ChannelId, "doorbellVersion") > 0;
+
+        _caps = new CameraCapabilities(version, support, new CameraFeatures(
+            ptz, led, pir, battery, talk, zoom, siren, floodlight, privacy, whiteLed, spotlight, doorbell,
+            SpotlightTasks: spotlight && spotlightTasks));
+        _capsSession = camera;
+        // This sweep probes with a longer budget than the stream service's one
+        // short login-time battery query, so it is often the first path to prove
+        // a slow battery camera IS one. Tell every stream service: their idle
+        // grace and sleep policy hang off that flag.
+        if (battery)
+            foreach (var s in _sources)
+                s.BatteryDetected();
+        if (SubLenses(support) is > 0 and var extraLenses)
+            foreach (var s in _sources)
+                s.LensesDetected(1 + extraLenses);
+        Log.Info($"{CameraName}: capabilities discovered " +
+                 $"(ptz={ptz}, led={led}, pir={pir}, battery={battery}, talk={talk}" +
+                 $", zoom={zoom}, siren={siren}, floodlight={floodlight}, privacy={privacy}" +
+                 $", spotlight={spotlight}, whiteLed={whiteLed}, doorbell={doorbell}" +
+                 $"{(floodlight || spotlightTasks ? $", floodlightTaskId={floodReadId}" : "")}" +
+                 $"{(version != null && version.Model.Length > 0 ? $", model={version.Model}" : "")})");
+        if (sleepAd != remoteAbility)
+            Log.Debug($"{CameraName}: privacy gate: DeviceInfo<sleep>={sleepAd}, " +
+                      $"remoteAbility={remoteAbility} (both required; mismatch means privacy stays off)");
+        return _caps;
+    }
 
     /// <summary>Probe returning the value itself (null = feature absent/silent).</summary>
     private static async Task<T?> ProbeValueAsync<T>(Func<Task<T?>> op) where T : struct
@@ -963,26 +975,92 @@ public sealed class CameraControl : ICameraControl
         string? doorbellLightState, int? irBrightness, CancellationToken ct) =>
         WithCameraAsync<object?>(async camera =>
         {
-            // Read-modify-write: only touch the requested fields, keep the rest verbatim.
-            var led = await camera.GetLedStateAsync(ct: ct).ConfigureAwait(false)
-                ?? throw new NotSupportedException($"{CameraName} does not expose LED state");
-            if (state != null) SetChild(led, "state", state);
-            if (lightState != null) SetChild(led, "lightState", lightState);
-            // These two only exist on cameras that report them; writing the element
-            // into a LedState that lacks it would be guesswork, so that's refused.
-            if (doorbellLightState != null)
+            await SetSessionLedStateAsync(camera, state, lightState, doorbellLightState, irBrightness, ct).ConfigureAwait(false);
+            return null;
+        }, ct);
+
+    private async Task SetSessionLedStateAsync(IBcCamera camera, string? state, string? lightState,
+        string? doorbellLightState, int? irBrightness, CancellationToken ct)
+    {
+        // Read-modify-write: only touch the requested fields, keep the rest verbatim.
+        var led = await camera.GetLedStateAsync(ct: ct).ConfigureAwait(false)
+            ?? throw new NotSupportedException($"{CameraName} does not expose LED state");
+        if (state != null) SetChild(led, "state", state);
+        if (lightState != null) SetChild(led, "lightState", lightState);
+        // These two only exist on cameras that report them; writing the element
+        // into a LedState that lacks it would be guesswork, so that's refused.
+        if (doorbellLightState != null)
+        {
+            if (led.Element("doorbellLightState") == null)
+                throw new NotSupportedException($"{CameraName} has no doorbell light");
+            SetChild(led, "doorbellLightState", doorbellLightState);
+        }
+        if (irBrightness is { } irb)
+        {
+            if (led.Element("IRLedBrightness") == null)
+                throw new NotSupportedException($"{CameraName} does not report an adjustable IR brightness");
+            SetChild(led, "IRLedBrightness", Math.Clamp(irb, 0, 100).ToString());
+        }
+        await camera.SetLedStateAsync(led, ct).ConfigureAwait(false);
+    }
+
+    // ------------------------------------------- operator light switch (GET/POST /led)
+
+    /// <summary>Seconds a lamp lit by hand stays on (msg 288), as the reference client sends.</summary>
+    internal const int LampSeconds = 180;
+
+    private sealed record LampWrite(LampState State, IBcCamera Session);
+    private volatile LampWrite? _lampWritten;
+    private volatile bool _whiteLedSeen;
+
+    /// <summary>Whether the operator's Spotlight switch is msg 288 rather than lightState (the status
+    /// LED): a spotlight that answered FloodlightTask 289 and has never shown an HTTP API.</summary>
+    internal static bool LampByHand(CameraFeatures? f, bool httpSeen) =>
+        f is { Spotlight: true, WhiteLed: false, SpotlightTasks: true } && !httpSeen;
+
+    private bool ManualLamp(CameraCapabilities caps) =>
+        LampByHand(caps.Features, _httpAnswered || _whiteLedSeen);
+
+    /// <summary>The newer of the last write and the camera's last push; a lit write lapses with its duration.</summary>
+    internal static bool LampLit(LampState? written, LampState? seen, long now)
+    {
+        if (written != null && (seen == null || written.At >= seen.At))
+            return written.On && now - written.At < LampSeconds * 1000L;
+        return seen?.On == true;
+    }
+
+    public Task<XElement?> GetOperatorLedAsync(CancellationToken ct) =>
+        WithCameraAsync(async camera =>
+        {
+            var caps = await GetSessionCapabilitiesAsync(camera, ct).ConfigureAwait(false);
+            var led = await camera.GetLedStateAsync(ct: ct).ConfigureAwait(false);
+            if (ManualLamp(caps) && led?.Element("lightState") is { } light)
             {
-                if (led.Element("doorbellLightState") == null)
-                    throw new NotSupportedException($"{CameraName} has no doorbell light");
-                SetChild(led, "doorbellLightState", doorbellLightState);
+                // A write counts only while the session it went out on is still up.
+                var w = _lampWritten;
+                var written = w != null && _sources.Any(s => ReferenceEquals(s.LiveCamera, w.Session)) ? w.State : null;
+                var seen = _sources.Select(s => s.Lamp).Where(l => l != null).MaxBy(l => l!.At);
+                light.Value = LampLit(written, seen, Environment.TickCount64) ? "open" : "close";
             }
-            if (irBrightness is { } irb)
+            return led;
+        }, ct);
+
+    public Task SetOperatorLedAsync(string? state, string? lightState,
+        string? doorbellLightState, int? irBrightness, CancellationToken ct) =>
+        WithCameraAsync<object?>(async camera =>
+        {
+            var caps = await GetSessionCapabilitiesAsync(camera, ct).ConfigureAwait(false);
+            if (lightState is "open" or "close" && ManualLamp(caps))
             {
-                if (led.Element("IRLedBrightness") == null)
-                    throw new NotSupportedException($"{CameraName} does not report an adjustable IR brightness");
-                SetChild(led, "IRLedBrightness", Math.Clamp(irb, 0, 100).ToString());
+                bool on = lightState == "open";
+                bool acked = await camera.FloodlightManualAsync(on, LampSeconds, ct).ConfigureAwait(false);
+                _lampWritten = new LampWrite(new LampState(on, Environment.TickCount64), camera);
+                Log.Info($"{CameraName}: spotlight {(on ? $"on for {LampSeconds}s" : "off")} sent (msg 288, " +
+                         $"{(acked ? "acknowledged" : "no acknowledgement")})");
+                if (state == null && doorbellLightState == null && irBrightness == null) return null;
+                lightState = null; // the status LED stays as it is
             }
-            await camera.SetLedStateAsync(led, ct).ConfigureAwait(false);
+            await SetSessionLedStateAsync(camera, state, lightState, doorbellLightState, irBrightness, ct).ConfigureAwait(false);
             return null;
         }, ct);
 

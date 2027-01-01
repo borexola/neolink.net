@@ -32,6 +32,24 @@ config file (in Docker: the `/config` mount), so they survive restarts:
   `segment_minutes`-long MP4 files, browsable under 🕘 → Recordings (grouped by
   day, click to play). Off by default; enable per camera in the UI.
 
+## Instant timeline scrubbing
+
+Only administrators can change the global **Instant timeline scrubbing** switch in
+**Server settings → Recording**. It takes effect without restarting the server.
+While on, it indexes sub-stream keyframes as continuous or passive wake footage is recorded.
+Older footage without a scrub index may have no drag preview; clicking or releasing the
+Timeline slider still seeks normally, and playback still works. Scrubbing does not turn
+recording on or wake a camera. Turning it off leaves existing indexes under the normal
+retention policy. Refresh an already-open Timeline to pick up the switch.
+
+New installs using the generated starter, Home Assistant add-on, or current bundled example
+config default to on when no prior state or footage is found. Upgrades and unmarked manual
+configs default to off, even if a camera previously had it enabled. For a genuinely new manual
+config, use `bootstrap_instant_timeline_scrubbing` as shown in the example. The first decision
+and later changes are saved in `instant-timeline-scrubbing.json` in `ui.state_dir` (the config
+directory by default); the bootstrap flag cannot override that file. If the state directory
+cannot save the first decision, scrubbing stays off until a setting can be saved.
+
 ## Options
 
 | Option | Default | Description |

@@ -340,12 +340,12 @@ public static class BcCameraCommands
             new XElement("status", on ? 1 : 0),
             new XElement("duration", durationSeconds));
 
-    /// <summary>Manually turns the floodlight on (for a duration) or off (msg 288).</summary>
-    public static async Task FloodlightManualAsync(this IBcCamera cam, bool on, int durationSeconds, CancellationToken ct = default)
+    /// <summary>Manually turns the floodlight on (for a duration) or off (msg 288). False: sent, never acknowledged.</summary>
+    public static async Task<bool> FloodlightManualAsync(this IBcCamera cam, bool on, int durationSeconds, CancellationToken ct = default)
     {
-        await cam.SendCommandAsync(BcConstants.MsgIdFloodlightManual,
+        return await cam.SendCommandAsync(BcConstants.MsgIdFloodlightManual,
             BcXmlBody.FromRaw(BuildFloodlightManual(cam.ChannelId, on, durationSeconds)), ChannelExt(cam),
-            replyTimeout: TimeSpan.FromMilliseconds(500), tolerateNoReply: true, ct: ct).ConfigureAwait(false);
+            replyTimeout: TimeSpan.FromMilliseconds(500), tolerateNoReply: true, ct: ct).ConfigureAwait(false) != null;
     }
 
     // ------------------------------------------------------------------ device settings

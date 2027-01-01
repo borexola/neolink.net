@@ -415,6 +415,7 @@ public sealed class ApiEmergency
 
 /// <summary>GET/PUT /api/admin/camera-clock: the server-wide opt-in for correcting camera clocks.</summary>
 public sealed record ApiCameraClock(bool Enabled);
+public sealed record ApiTimelineScrubbing(bool Enabled);
 
 /// <summary>The state of the files the browser's detector needs: "ready",
 /// "missing", "downloading" (with a percentage) or "failed" (with the reason).</summary>
@@ -516,7 +517,7 @@ public sealed record ApiRecordingSettings(bool Events, bool Continuous,
     bool SdFillAvailable = false, bool SdFill = false,
     // The detection types that notify; null = every type that records.
     List<string>? NotifyTypes = null,
-    // Instant timeline scrubbing: per-camera opt-in (default off, sub-stream only).
+    // Effective server setting and capability for Timeline playback.
     bool ScrubAvailable = false, bool Scrub = false)
 {
     /// <summary>null EventTypes = every detection type is recorded.</summary>

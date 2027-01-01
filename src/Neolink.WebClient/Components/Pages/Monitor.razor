@@ -95,6 +95,15 @@
                     <span class="mon-card-value">@(Last?.View.ToString() ?? "-")</span>
                     <span class="mon-card-sub">@T["watching live (RTSP + web), recorders not counted"]</span>
                 </div>
+                @if (_admin)
+                {
+                    <button type="button" class="mon-card mon-apps-toggle" aria-controls="mon-app-sessions"
+                            aria-expanded="@(_appsOpen ? "true" : "false")" @onclick="ToggleAppsAsync">
+                        <span class="mon-card-label">@T["Mobile apps"] <span aria-hidden="true">@(_appsOpen ? "▾" : "▸")</span></span>
+                        <span class="mon-card-value">@(_appSessions?.Count.ToString() ?? "-")</span>
+                        <span class="mon-card-sub wrap">@T["App sessions seen on this server"]</span>
+                    </button>
+                }
                 <div class="mon-card">
                     <span class="mon-card-label">@T["RECORDING"]</span>
                     <span class="mon-card-value" style="@(Last is { RecCams: > 0 } ? "color: var(--err)" : "")">@(Last?.RecCams.ToString() ?? "-")</span>
@@ -150,6 +159,54 @@
                         }
                     </div>
                 }
+            }
+
+            @if (_admin)
+            {
+                <section id="mon-app-sessions" aria-labelledby="mon-app-sessions-title" hidden="@(!_appsOpen)">
+                    <div class="mon-section">
+                        <span id="mon-app-sessions-title" class="mon-section-title">@T["Mobile apps"]</span>
+                    </div>
+                    @if (_appsOpen)
+                    {
+                        @if (_appsRequest is { IsCompleted: false })
+                        {
+                            <div class="mon-avail-sub mon-apps-status" role="status">@T["Loading…"]</div>
+                        }
+                        else if (_appsProblem != null)
+                        {
+                            <div class="mon-avail-sub mon-apps-status" role="status">@T[_appsProblem]</div>
+                        }
+                        else if (_appSessions is { Count: > 0 })
+                        {
+                            <ul class="mon-avail-grid mon-apps-list">
+                                @foreach (var app in _appSessions)
+                                {
+                                    <li class="mon-avail-card">
+                                        <span class="mon-avail-name">@app.Platform @app.Version</span>
+                                        @if (!string.IsNullOrWhiteSpace(app.Name))
+                                        {
+                                            <span class="mon-apps-meta">@app.Name</span>
+                                        }
+                                        @if (!string.IsNullOrWhiteSpace(app.Account))
+                                        {
+                                            <span class="mon-apps-meta">@T["User"]: @app.Account</span>
+                                        }
+                                        @if (app.LastSeen is { } seen)
+                                        {
+                                            var local = seen.ToLocalTime();
+                                            <time class="mon-apps-meta" datetime="@local.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)">@T.F("last seen {0}", $"{T.DateShort(local)} {local:yyyy}")</time>
+                                        }
+                                    </li>
+                                }
+                            </ul>
+                        }
+                        else
+                        {
+                            <div class="mon-avail-sub mon-apps-status" role="status">@T["No mobile app sessions found."]</div>
+                        }
+                    }
+                </section>
             }
 
             <div class="mon-grid">
@@ -362,6 +419,7 @@
     private void RedirectToSignIn()
     {
         if (_authRedirected) return;
+        DropAdminAccess();
         _authRedirected = true;
         Nav.NavigateTo("/?return=" + Uri.EscapeDataString("/" + Nav.ToBaseRelativePath(Nav.Uri)));
     }
@@ -386,11 +444,15 @@
     private PeriodicTimer? _timer;
     private bool _perfStarted;
 
-    // Admin session? Gates the toolbar link to the logs page and the viewer list.
+    // Admin-only logs and session details.
     private bool _admin;
     private bool _viewersOpen;
     private List<ApiViewer>? _viewers; // null until the first fetch answers
     private bool _viewersUnsupported;   // the server has no viewer list
+    private bool _appsOpen;
+    private List<ApiAppPhone>? _appSessions;
+    private string? _appsProblem;
+    private Task? _appsRequest;
 
     private sealed record BrowserSample(long T, double HeapMb, double Fps, double LatencyMs, int DomNodes);
     private sealed record JsPerf(long Heap, long HeapLimit, double Fps, int DomNodes);
@@ -431,10 +493,17 @@
         _perfStarted = true;
         try { await JS.InvokeVoidAsync("neolink.monHoverInit"); } catch { }
 
-        await FetchAuthAsync();  // are we the admin? gates the live-logs section
-        await FetchAsync();      // backfills up to an hour of server history
+        await FetchAuthAsync();
+        var apps = _admin ? RefreshAppsAsync() : Task.CompletedTask;
+        await FetchAsync(); // backfills up to an hour of server history
+        if (_authRedirected) return;
         StateHasChanged();
         _ = PollLoopAsync();
+        if (!apps.IsCompleted)
+        {
+            await apps;
+            StateHasChanged();
+        }
     }
 
     private async Task PollLoopAsync()
@@ -469,6 +538,11 @@
             if (res.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
                 RedirectToSignIn();
+                return;
+            }
+            if (res.StatusCode == System.Net.HttpStatusCode.Forbidden)
+            {
+                DropAdminAccess();
                 return;
             }
             if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
@@ -522,17 +596,86 @@
             }
             if (res.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
             {
-                // No longer an admin session: close the list rather than let it go stale.
-                _admin = false;
-                _viewersOpen = false;
-                _viewers = null;
+                DropAdminAccess();
                 return;
             }
             if (!res.IsSuccessStatusCode) return;
             _viewersUnsupported = false;
-            _viewers = await res.Content.ReadFromJsonAsync<List<ApiViewer>>() ?? new();
+            var viewers = await res.Content.ReadFromJsonAsync<List<ApiViewer>>();
+            if (_admin) _viewers = viewers ?? new();
         }
         catch { /* keep the last list; the next poll retries */ }
+    }
+
+    private void DropAdminAccess()
+    {
+        _admin = false;
+        _viewersOpen = false;
+        _viewers = null;
+        _appsOpen = false;
+        _appSessions = null;
+        _appsProblem = null;
+    }
+
+    private Task ToggleAppsAsync()
+    {
+        if (!_admin) return Task.CompletedTask;
+        _appsOpen = !_appsOpen;
+        return _appsOpen ? RefreshAppsAsync() : Task.CompletedTask;
+    }
+
+    private Task RefreshAppsAsync()
+    {
+        if (_appsRequest is not { IsCompleted: false }) _appsRequest = FetchAppsAsync();
+        return _appsRequest;
+    }
+
+    private async Task FetchAppsAsync()
+    {
+        const string unavailable = "Could not load mobile app sessions.";
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{ApiBase}/api/apps");
+            if (!string.IsNullOrEmpty(_token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _token);
+            using var res = await Http.SendAsync(req, timeout.Token);
+            if (!_admin) return;
+            if (res.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+            {
+                RedirectToSignIn();
+                return;
+            }
+            if (res.StatusCode == System.Net.HttpStatusCode.Forbidden)
+            {
+                DropAdminAccess();
+                return;
+            }
+            if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                _appSessions = null;
+                _appsProblem = "This server does not list mobile app sessions.";
+                return;
+            }
+            var apps = res.IsSuccessStatusCode ? await res.Content.ReadFromJsonAsync<ApiApps>() : null;
+            if (!_admin) return;
+            if (apps?.VersionsOnly == true)
+            {
+                DropAdminAccess();
+                return;
+            }
+
+            // Alert-only devices have no app platform or version.
+            _appSessions = apps?.Phones?.Where(p => !string.IsNullOrWhiteSpace(p.Platform)
+                && !string.IsNullOrWhiteSpace(p.Version)).ToList();
+            _appsProblem = _appSessions == null ? unavailable : null;
+        }
+        catch
+        {
+            if (!_admin) return;
+            _appSessions = null;
+            _appsProblem = unavailable;
+        }
     }
 
     /// <summary>Storage-tier capacities (only rendered when split storage is
@@ -581,7 +724,7 @@
             using var res = await Http.SendAsync(req);
             if (!res.IsSuccessStatusCode) return;
             var status = await res.Content.ReadFromJsonAsync<ApiAuthStatus>();
-            _admin = status?.Admin ?? false;
+            _admin = status is { Enabled: true, Admin: true };
         }
         catch { /* the logs link just stays hidden */ }
     }
@@ -841,6 +984,7 @@
 
     public async ValueTask DisposeAsync()
     {
+        DropAdminAccess();
         _timer?.Dispose();
         if (_perfStarted)
         {

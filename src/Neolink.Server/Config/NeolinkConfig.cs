@@ -18,6 +18,8 @@ public sealed class NeolinkConfig
     public bool WebUi { get; set; } = true;
     /// <summary>Event recording (motion/AI detections + clips); null = disabled.</summary>
     public RecordingConfig? Recording { get; set; }
+    internal bool BootstrapInstantTimelineScrubbing { get; set; }
+    internal bool HasDisabledRecording { get; private set; }
     /// <summary>Web-UI specific settings ("ui" section).</summary>
     public UiConfig Ui { get; set; } = new();
     /// <summary>MQTT / Home Assistant integration ("mqtt" section); null = disabled.</summary>
@@ -152,8 +154,10 @@ public sealed class NeolinkConfig
                     config.Recording = ParseJsonRecording(prop.Value);
                     break;
                 case "recordingdisabled":
-                    // The UI's Disable recording parks the section here so its
-                    // settings survive; it is deliberately not configuration.
+                    config.HasDisabledRecording = prop.Value.ValueKind == JsonValueKind.Object;
+                    break;
+                case "bootstrapinstanttimelinescrubbing":
+                    config.BootstrapInstantTimelineScrubbing = prop.Value.ValueKind == JsonValueKind.True;
                     break;
                 case "resetadminpassword":
                     config.ResetAdminPassword = prop.Value.GetBoolean();
@@ -433,6 +437,7 @@ public sealed class NeolinkConfig
             PtzBind = MiniToml.GetString(root, "ptz_bind"),
             WebUi = MiniToml.GetBool(root, "web_ui") ?? MiniToml.GetBool(root, "webui") ?? true,
             ResetAdminPassword = MiniToml.GetBool(root, "reset_admin_password") ?? false,
+            BootstrapInstantTimelineScrubbing = MiniToml.GetBool(root, "bootstrap_instant_timeline_scrubbing") == true,
         };
 
         if (MiniToml.GetString(root, "certificate") != null)

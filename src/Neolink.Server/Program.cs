@@ -220,6 +220,8 @@ catch (Exception ex)
 if (stateDir != configDir)
     Log.Info($"UI state directory: {stateDir}");
 
+var timelineScrubSettings = new TimelineScrubSettings(stateDir, configPath, config);
+
 using var shutdown = new CancellationTokenSource();
 // The SCM's stop button and Ctrl+C are the same request; route them to the
 // same place. (A stop that raced the startup is latched and lands here too.)
@@ -798,7 +800,7 @@ foreach (var cam in config.Cameras)
                     // recorder's frame demand would hold it awake until it dies.
                     blocked: () => camServices.Any(s => s.SleepFriendly),
                     scrubHub: scrubStream?.Hub,
-                    scrubStore: scrubStore);
+                    scrubStore: scrubStore, timelineScrubSettings: timelineScrubSettings);
                 continuousRecorder = continuous;
                 tasks.Add(Task.Run(() => continuous.RunAsync(shutdown.Token)));
             }
@@ -1192,6 +1194,7 @@ if (config.WebPort > 0)
     if (!userStore.Enabled)
         Log.Info("Web UI authentication is off: create the admin account from the UI to enable it");
     pushService.Users = userStore;
+    pushService.Sweep();
     if (config.EffectiveResetAdminPassword)
         Log.Warn("reset_admin_password is TRUE: anyone on the LAN reaching the login page can set a new admin " +
                  "password. The flag turns itself off after one reset.");
@@ -1210,6 +1213,7 @@ if (config.WebPort > 0)
         RtspPort = config.BindPort,
         Events = eventStore,
         ScrubStore = scrubStore,
+        TimelineScrubSettings = timelineScrubSettings,
         RecordingSettings = recordingSettings,
         Recording = config.Recording,
         ArchiveAvailable = storage?.HasArchiveTier ?? false,
@@ -1294,6 +1298,7 @@ try
     await Task.WhenAll(tasks);
 }
 catch (OperationCanceledException) { }
+pushService.Flush();
 
 Log.Info("Goodbye");
 if (runningAsService) WindowsService.NotifyStopped(exitCode);
@@ -1423,6 +1428,7 @@ static string StarterConfig(string? recordingPath = null)
       "bind_port": 8654,   // RTSP
       "web_port": 8655,    // web UI + API
       "webui": true,
+      "bootstrap_instant_timeline_scrubbing": true,
 
       // One entry per camera. Uncomment a block and fill in your camera's IP and
       // the same username/password you use in the Reolink app. Until you add at

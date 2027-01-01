@@ -28,6 +28,7 @@ template() {
   "bind_port": 8654,
   "web_port": 8655,
   "webui": true,
+  "bootstrap_instant_timeline_scrubbing": true,
   "recording": {
     "path": "/media/neolink"
   },

@@ -969,13 +969,14 @@
     // paints straight onto .tl-scrub-canvas with zero SignalR round-trips per drag.
     // Stays completely dormant when no visible camera has scrubbing enabled.
     const tlScrub = {
-        ctx: { server: '', token: '', date: '', cameras: [] },
+        ctx: { server: '', token: '', pageKey: '', date: '', dayGen: 0, cameras: [] },
         camIds: new Map(),
         ws: null,
         wsReady: false,
         wsUrl: null,
         idleTimer: 0,
         handoffTimer: 0,
+        cancelDrag: null,
         dragging: false,
         lastSendAt: 0,
         lastT: null,
@@ -1028,10 +1029,15 @@
         },
 
         buildWsUrl() {
-            const u = new URL(this.ctx.server || location.origin, location.origin);
-            const wsBase = (u.origin + u.pathname.replace(/\/+$/, '')).replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
-            const tok = this.ctx.token ? `?token=${encodeURIComponent(this.ctx.token)}` : '';
-            return `${wsBase}/api/timeline/scrub${tok}`;
+            const ownApi = window.neolink.defaultServer();
+            const u = new URL(this.ctx.server || ownApi, location.origin);
+            const api = u.origin + u.pathname.replace(/\/+$/, '');
+            const wsBase = api.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+            const query = new URLSearchParams();
+            if (this.ctx.token) query.set('token', this.ctx.token);
+            if (this.ctx.pageKey && api === ownApi) query.set('pageKey', this.ctx.pageKey);
+            const qs = query.toString();
+            return `${wsBase}/api/timeline/scrub${qs ? '?' + qs : ''}`;
         },
 
         bumpIdle() {
@@ -1148,6 +1154,7 @@
 
         sendCam(st, t) {
             if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.ctx.date) return;
+            if (!this.ctx.cameras.includes(st.name)) return;
             try {
                 this.ws.send(JSON.stringify({
                     camera: st.name,
@@ -1180,7 +1187,7 @@
         },
 
         drawSource(camName, src, w, h) {
-            if (!this.dragging && !this.handoffTimer) return;
+            if ((!this.dragging && !this.handoffTimer) || !this.ctx.cameras.includes(camName)) return;
             const { canvas, tile } = this.canvasAndTile(camName);
             if (!canvas || !tile || !w || !h) return;
             if (canvas.width !== w) canvas.width = w;
@@ -1208,6 +1215,7 @@
                 if (this.ctx.cameras.length === 0) this.toPlain();
                 return;
             }
+            if (!this.ctx.cameras.includes(msg.camera)) return;
             if (msg.type === 'gap') {
                 if (this.dragging) {
                     const { canvas, tile } = this.canvasAndTile(msg.camera);
@@ -1246,6 +1254,7 @@
             const cfgId = msg.configId;
             st.wcReady = false;
             VideoDecoder.isConfigSupported(wcCfg).then((res) => {
+                if (this.cams.get(st.name) !== st) return;
                 if (!res.supported) {
                     this.switchToMse(st);
                     return;
@@ -1257,7 +1266,8 @@
                 const dec = new VideoDecoder({
                     output: (frame) => {
                         try {
-                            this.drawSource(st.name, frame, frame.displayWidth || frame.codedWidth, frame.displayHeight || frame.codedHeight);
+                            if (this.cams.get(st.name) === st)
+                                this.drawSource(st.name, frame, frame.displayWidth || frame.codedWidth, frame.displayHeight || frame.codedHeight);
                         } finally {
                             frame.close();
                         }
@@ -1287,6 +1297,7 @@
         },
 
         switchToMse(st) {
+            if (this.cams.get(st.name) !== st) return;
             if (st.wcDecoder) {
                 try { st.wcDecoder.close(); } catch { }
                 st.wcDecoder = null;
@@ -2548,15 +2559,27 @@
                     });
                 }
             }
-            const prevDate = tlScrub.ctx.date;
+            const prev = tlScrub.ctx;
             tlScrub.ctx = {
                 server: ctx.server || '',
                 token: ctx.token || '',
+                pageKey: ctx.pageKey || '',
                 date: ctx.date || '',
+                dayGen: ctx.dayGen || 0,
                 cameras: names,
             };
-            if (prevDate !== tlScrub.ctx.date) tlScrub.lastT = null;
-            if (names.length === 0) tlScrub.disposeAll();
+            if (prev.date !== tlScrub.ctx.date || prev.dayGen !== tlScrub.ctx.dayGen) {
+                tlScrub.cancelDrag?.();
+                tlScrub.disposeAll();
+                return;
+            }
+            for (const name of prev.cameras) {
+                if (!names.includes(name)) tlScrub.clearTileHandoff(tlScrub.canvasAndTile(name).tile);
+            }
+            if (names.length === 0) {
+                tlScrub.toPlain();
+                if (!tlScrub.handoffTimer) tlScrub.disposeAll();
+            }
         },
 
         // Pointer-drag scrubbing on the timeline lanes: reports the horizontal
@@ -2568,14 +2591,14 @@
             const el = document.getElementById(elemId);
             if (!el) return;
             let lastSent = 0;
-            const send = (e, final) => {
+            const send = (e, final, dayGen) => {
                 if (tlPinching) return; // two-finger zoom owns the gesture
                 const now = performance.now();
                 if (!final && now - lastSent < 70) return;
                 lastSent = now;
                 const r = el.getBoundingClientRect();
                 const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-                dotnetRef.invokeMethodAsync('OnTimelineScrub', f, final);
+                dotnetRef.invokeMethodAsync('OnTimelineScrub', f, final, dayGen);
             };
             const fmtTime = (sec) => {
                 const s = Math.max(0, Math.min(86399, Math.floor(sec)));
@@ -2617,35 +2640,27 @@
                 return f;
             };
             // In a preview drag the tiles that do not preview get beta's seek, at beta's pace.
-            const sendRest = (e) => {
+            const sendRest = (e, dayGen) => {
                 const now = performance.now();
                 if (tlPinching || now - lastSent < 70 || !tlScrub.hasRest()) return;
                 lastSent = now;
                 const r = el.getBoundingClientRect();
                 const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
                 // The page draws the cursor where that seek was; put it back under the pointer.
-                dotnetRef.invokeMethodAsync('OnTimelineScrubRest', f, tlScrub.ctx.cameras)
-                    .then(() => { if (tlScrub.dragging && painted) paint(painted[0], painted[1]); }).catch(() => { });
+                dotnetRef.invokeMethodAsync('OnTimelineScrubRest', f, tlScrub.ctx.cameras, dayGen)
+                    .then(() => {
+                        if (dayGen === tlScrub.ctx.dayGen && tlScrub.dragging && painted) paint(painted[0], painted[1]);
+                    }).catch(() => { });
             };
             const down = (e) => {
                 if (e.button !== 0 && e.pointerType === 'mouse') return;
                 if (e.target.closest('.tl-overview')) return; // the day strip pans, never scrubs
                 if (e.target.closest('.tl-bm')) return; // a bookmark ribbon click jumps (Blazor), never scrubs
+                if (tlScrub.cancelDrag) return;
                 e.preventDefault();
-                if (!tlScrub.usable()) {
-                    try { el.setPointerCapture(e.pointerId); } catch { }
-                    send(e, false);
-                    const move = (ev) => send(ev, false);
-                    const up = (ev) => {
-                        el.removeEventListener('pointermove', move);
-                        el.removeEventListener('pointerup', up);
-                        send(ev, true);
-                    };
-                    el.addEventListener('pointermove', move);
-                    el.addEventListener('pointerup', up);
-                    return;
-                }
-                try { el.setPointerCapture(e.pointerId); } catch { }
+                const pointerId = e.pointerId;
+                const dayGen = tlScrub.ctx.dayGen;
+                try { el.setPointerCapture(pointerId); } catch { }
                 // A plain drag until the socket is open, and again when it fails: no drag waits for it.
                 // A release moments ago left the page in the preview state: it is taken over or ended here.
                 let previewing = !!tlScrub.handoffTimer;
@@ -2656,7 +2671,7 @@
                     tlScrub.onOpen = null;
                     tlScrub.onFail = plain;
                     tlScrub.dragging = true;
-                    dotnetRef.invokeMethodAsync('OnTimelineScrubState', true).catch(() => { });
+                    dotnetRef.invokeMethodAsync('OnTimelineScrubState', true, dayGen).catch(() => { });
                     document.querySelectorAll('.tl-tile').forEach(t => {
                         if (t._scrubHandoffCleanup) t._scrubHandoffCleanup();
                         const v = t.querySelector('video:not(.tl-scrub-video)');
@@ -2665,7 +2680,7 @@
                         }
                     });
                     updateAt(e, true);
-                    sendRest(e);
+                    sendRest(e, dayGen);
                 };
                 const plain = () => {
                     if (previewing) {
@@ -2673,38 +2688,48 @@
                         tlScrub.dragging = false;
                         document.querySelectorAll('.tl-tile.tl-scrub-active, .tl-tile.tl-scrub-mse-active')
                             .forEach(t => tlScrub.clearTileHandoff(t));
-                        dotnetRef.invokeMethodAsync('OnTimelineScrubState', false).catch(() => { });
+                        dotnetRef.invokeMethodAsync('OnTimelineScrubState', false, dayGen).catch(() => { });
                     }
                     tlScrub.onFail = null;
                     tlScrub.onOpen = tlScrub.usable() ? preview : null;
-                    send(e, false);
+                    send(e, false, dayGen);
                 };
-                if (tlScrub.ensureSocket()) preview(); else plain();
                 const move = (ev) => {
+                    if (ev.pointerId !== pointerId) return;
                     e = ev;
-                    if (!previewing) { send(ev, false); return; }
+                    if (!previewing) { send(ev, false, dayGen); return; }
                     updateAt(ev, false);
-                    sendRest(ev);
+                    sendRest(ev, dayGen);
                 };
-                const up = (ev) => {
+                const cancel = () => {
                     el.removeEventListener('pointermove', move);
                     el.removeEventListener('pointerup', up);
                     el.removeEventListener('pointercancel', up);
+                    if (tlScrub.cancelDrag === cancel) tlScrub.cancelDrag = null;
+                    try { el.releasePointerCapture(pointerId); } catch { }
+                };
+                const up = (ev) => {
+                    if (ev.pointerId !== pointerId) return;
+                    cancel();
                     tlScrub.onFail = null;
                     tlScrub.onOpen = null;
-                    if (!previewing) { send(ev.type === 'pointercancel' ? e : ev, true); return; }
+                    if (!previewing) { send(ev.type === 'pointercancel' ? e : ev, true, dayGen); return; }
                     const f = updateAt(ev, true);
                     tlScrub.dragging = false;
                     if (f != null) {
                         clearTimeout(tlScrub.handoffTimer);
                         tlScrub.handoffTimer = setTimeout(() => {
+                            if (dayGen !== tlScrub.ctx.dayGen) return;
                             tlScrub.handoffTimer = 0;
-                            dotnetRef.invokeMethodAsync('OnTimelineScrub', f, true);
+                            if (tlScrub.ctx.cameras.length === 0) tlScrub.disposeAll();
+                            dotnetRef.invokeMethodAsync('OnTimelineScrub', f, true, dayGen);
                         }, 150);
                     } else {
-                        dotnetRef.invokeMethodAsync('OnTimelineScrubState', false).catch(() => { });
+                        dotnetRef.invokeMethodAsync('OnTimelineScrubState', false, dayGen).catch(() => { });
                     }
                 };
+                tlScrub.cancelDrag = cancel;
+                if (tlScrub.ensureSocket()) preview(); else plain();
                 el.addEventListener('pointermove', move);
                 el.addEventListener('pointerup', up);
                 el.addEventListener('pointercancel', up);
@@ -2714,7 +2739,11 @@
         },
         tlScrubDispose(elemId) {
             const s = scrubs[elemId];
-            if (s) { s.el.removeEventListener('pointerdown', s.down); delete scrubs[elemId]; }
+            if (s) {
+                s.el.removeEventListener('pointerdown', s.down);
+                tlScrub.cancelDrag?.();
+                delete scrubs[elemId];
+            }
             tlScrub.disposeAll();
         },
 

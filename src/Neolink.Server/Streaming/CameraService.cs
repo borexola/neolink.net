@@ -41,7 +41,13 @@ public interface ILiveCameraSource
 
     /// <summary>True once the camera has answered a battery query. Default: mains.</summary>
     bool BatteryPowered => false;
+
+    /// <summary>The lamp as this session's camera last pushed it (msg 291). Default: nothing seen.</summary>
+    LampState? Lamp => null;
 }
+
+/// <summary>A lamp state and the tick (Environment.TickCount64) it was learned at.</summary>
+public sealed record LampState(bool On, long At);
 
 /// <summary>
 /// Owns the connection to one camera stream (main/sub/extern): connects, logs in,
@@ -160,6 +166,7 @@ public sealed class CameraService : ILiveCameraSource
     private volatile string? _netType;            // msg 464 <net_type>: "wifi", "ethernet", …
     private volatile int _sirenOn = -1;    // from msg 547 pushes: -1 unknown, 0 off, 1 on
     private volatile int _privacyOn = -1;  // from msg 623 pushes: -1 unknown, 0 off, 1 on
+    private volatile LampState? _lamp;     // from msg 291 pushes; cleared with the session
     private volatile bool _privacyLoop;    // dark + reconnecting: log it once, then quiet the churn
     private volatile bool _parked;
     private volatile bool _suspended;      // user pressed "suspend": hold no connection at all
@@ -422,6 +429,8 @@ public sealed class CameraService : ILiveCameraSource
 
     /// <summary>Last siren state the camera pushed (msg 547); null before the first push.</summary>
     public bool? SirenOn => _sirenOn < 0 ? null : _sirenOn == 1;
+
+    public LampState? Lamp => _lamp;
 
     /// <summary>Last privacy-mode state the camera pushed (msg 623); null before the first push.</summary>
     public bool? PrivacyOn => _privacyOn < 0 ? null : _privacyOn == 1;
@@ -1553,6 +1562,7 @@ public sealed class CameraService : ILiveCameraSource
                     if (!string.IsNullOrEmpty(w.NetType)) _netType = w.NetType;
                     break;
                 case SirenStatusPush s: _sirenOn = s.On ? 1 : 0; break;
+                case FloodlightStatusPush f when ReferenceEquals(_live, camera): _lamp = new LampState(f.On, Environment.TickCount64); break;
                 case SleepStatusPush sl:
                     _privacyOn = sl.Sleeping ? 1 : 0;
                     // The camera's own account of whether it was sleeping when we
@@ -1754,6 +1764,7 @@ public sealed class CameraService : ILiveCameraSource
         finally
         {
             _live = null;
+            _lamp = null; // a lamp seen on a gone session says nothing about now
             bool wasReceiving = ReceivingMedia;
             ReceivingMedia = false;
             if (wasReceiving) MediaStopped?.Invoke();

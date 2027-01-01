@@ -6,6 +6,9 @@
   "bind_port": 8654,     // RTSP (VLC, Frigate, Home Assistant, ...)
   "web_port": 8655,      // web UI and API; 0 = off
 
+  // First run only: defaults instant timeline scrubbing on when there is no previous install state.
+  "bootstrap_instant_timeline_scrubbing": true,
+
   "ui": {
     // Where accounts and layouts are kept (default: this file's folder). Use a persistent volume.
     // "state_dir": "/config",

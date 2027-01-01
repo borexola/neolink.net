@@ -686,6 +686,7 @@
 
     private readonly List<ApiCamera> _cameras = new();
     private readonly HashSet<string> _scrubCams = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _dayScrubCams = new(StringComparer.OrdinalIgnoreCase);
     private HashSet<string> _included = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<Seg>> _cov = new(StringComparer.OrdinalIgnoreCase);
     // Event clips as playable segments: the fallback when there is no continuous
@@ -707,6 +708,7 @@
     private DateTime _lastTick;
     private bool _scrubInit;
     private string? _scrubCtxSig;
+    private string? _pageKey;
     private bool _railInit; // rail-divider drag hooked (focused studio only)
     private bool _booted;
     private bool _prefsReady; // saved layout known: the toolbar may paint
@@ -988,6 +990,11 @@
             StateHasChanged();
 
             await LoadCamerasAsync();
+            if (_scrubCams.Count != 0 && OwnApi)
+            {
+                try { _pageKey = (await GetJsonAsync<ApiAuthStatus>("/api/auth/status"))?.PageKey; }
+                catch { /* the existing plain drag is the fallback */ }
+            }
             _included.RemoveWhere(name => _cameras.All(c => !string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)));
             _camsLoaded = true;
             var day = LoadDayAsync(); // started first, so the cameras paint as loading
@@ -1037,10 +1044,10 @@
         if (board)
         {
             var camList = _continuous
-                ? Included.Select(c => c.Name).Where(n => _scrubCams.Contains(n)).ToArray()
+                ? Included.Select(c => c.Name).Where(_dayScrubCams.Contains).ToArray()
                 : Array.Empty<string>();
             var dateStr = _date.ToString("yyyy-MM-dd");
-            var sig = $"{_server}|{_token}|{dateStr}|{string.Join(",", camList)}";
+            var sig = $"{_server}|{_token}|{dateStr}|{_dayGen}|{string.Join(",", camList)}";
             if (!string.Equals(_scrubCtxSig, sig, StringComparison.Ordinal))
             {
                 _scrubCtxSig = sig;
@@ -1048,7 +1055,9 @@
                 {
                     server = _server,
                     token = _token,
+                    pageKey = OwnApi ? _pageKey : null,
                     date = dateStr,
+                    dayGen = _dayGen,
                     cameras = camList.Select(name => new
                     {
                         name,
@@ -1149,10 +1158,10 @@
     /// Base for SERVER-side fetches: the circuit runs in this process, so its own
     /// origin resolves to loopback instead of looping out through a reverse proxy.
     /// </summary>
-    private string ApiBase =>
-        _origin.Length > 0 && string.Equals(Base, _origin.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)
-            ? Local.BaseUrl.TrimEnd('/')
-            : Base;
+    private string ApiBase => OwnApi ? Local.BaseUrl.TrimEnd('/') : Base;
+
+    private bool OwnApi => _origin.Length > 0
+        && string.Equals(Base, _origin.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
 
     private string _origin = "";
 
@@ -1160,7 +1169,7 @@
         string.IsNullOrEmpty(_token) ? "" : $"{sep}token={Uri.EscapeDataString(_token)}";
 
     /// <summary>Authenticated GET; null on failure (401 bounces to sign-in).</summary>
-    private async Task<TValue?> GetJsonAsync<TValue>(string path)
+    private async Task<TValue?> GetJsonAsync<TValue>(string path, Action<HttpResponseMessage>? onSuccess = null)
     {
         var req = new HttpRequestMessage(HttpMethod.Get, $"{ApiBase}{path}");
         if (!string.IsNullOrEmpty(_token))
@@ -1172,6 +1181,7 @@
             return default;
         }
         if (!res.IsSuccessStatusCode) return default;
+        onSuccess?.Invoke(res);
         return await res.Content.ReadFromJsonAsync<TValue>();
     }
 
@@ -1227,11 +1237,13 @@
     private async Task LoadDayCoreAsync()
     {
         _cov.Clear();
+        _dayScrubCams.Clear();
         _eventSegs.Clear();
         _sdSegs.Clear();
         _sdStrip.Clear();
         _marks.Clear();
         _playing = false;
+        _scrubbing = false;
         int gen = ++_dayGen;
         // The cursor lands first so it does not jump when the lanes fill:
         // today starts five minutes back, other days at midday.
@@ -1244,15 +1256,16 @@
         try
         {
             var features = await GetJsonAsync<ApiFeaturesInfo>("/api/features");
+            if (gen != _dayGen) return;
             _supported = features?.Events == true;
             _continuous = features?.Continuous == true;
         }
         catch
         {
-            _supported = false;
+            if (gen == _dayGen) _supported = false;
             return;
         }
-        if (!_supported || gen != _dayGen) return;
+        if (!_supported) return;
 
         // The events reply gives the day's colored lane marks AND playable event
         // clips. The date filter must run on the server, inside the cap: a
@@ -1271,7 +1284,7 @@
         }
         catch
         {
-            _supported = false;
+            if (gen == _dayGen) _supported = false;
             return;
         }
 
@@ -1363,14 +1376,21 @@
 
     private async Task LoadCoverageAsync(string camera)
     {
-        var day = _date;
-        var date = day.ToString("yyyy-MM-dd");
+        int gen = _dayGen;
+        var date = _date.ToString("yyyy-MM-dd");
+        bool checkTrack = _scrubCams.Contains(camera);
+        bool hasTrack = false;
         List<Seg>? segs = null;
         _covLoading.Add(camera);
         try
         {
-            var files = await GetJsonAsync<List<ApiSegment>>(
-                $"/api/recordings/{Uri.EscapeDataString(camera)}/{date}");
+            string path = $"/api/recordings/{Uri.EscapeDataString(camera)}/{date}";
+            var files = await GetJsonAsync<List<ApiSegment>>(checkTrack ? path + "?scrub=true" : path,
+                checkTrack ? res =>
+                {
+                    // An older server has no header: keep its existing preview behavior.
+                    hasTrack = !res.Headers.TryGetValues("X-Neolink-Scrub-Track", out var values) || values.Contains("1");
+                } : null);
             if (files != null) segs = BuildSegs(files, camera, date);
         }
         catch { }
@@ -1378,8 +1398,13 @@
         {
             _covLoading.Remove(camera);
         }
-        if (day != _date) return; // the day changed meanwhile: this answer is stale
-        if (segs != null) _cov[camera] = segs;
+        if (gen != _dayGen || !_included.Contains(camera)) return;
+        if (segs != null)
+        {
+            _cov[camera] = segs;
+            if (hasTrack) _dayScrubCams.Add(camera);
+            else _dayScrubCams.Remove(camera);
+        }
         else _cov.TryAdd(camera, new List<Seg>()); // a failed read keeps what is already shown
     }
 
@@ -1517,17 +1542,18 @@
     // ------------------------------------------------------------ playback
 
     [JSInvokable]
-    public Task OnTimelineScrubState(bool dragging)
+    public Task OnTimelineScrubState(bool dragging, int dayGen)
     {
-        _scrubbing = dragging;
+        if (dayGen == _dayGen) _scrubbing = dragging;
         return Task.CompletedTask;
     }
 
     [JSInvokable]
-    public async Task OnTimelineScrub(double fraction, bool final)
+    public async Task OnTimelineScrub(double fraction, bool final, int dayGen)
     {
         await InvokeAsync(async () =>
         {
+            if (dayGen != _dayGen) return;
             if (final) _scrubbing = false;
             // The lane strip shows the view window, so a drag fraction maps
             // through it: zoomed in, the same pixel distance seeks far finer.
@@ -1539,11 +1565,11 @@
 
     /// <summary>During a drag that previews some cameras itself: the plain seek for the others.</summary>
     [JSInvokable]
-    public async Task OnTimelineScrubRest(double fraction, string[] previewed)
+    public async Task OnTimelineScrubRest(double fraction, string[] previewed, int dayGen)
     {
         await InvokeAsync(async () =>
         {
-            if (!_scrubbing) return; // late, the drag is over: its last seek stands
+            if (dayGen != _dayGen || !_scrubbing) return;
             _t = _viewStart + Math.Clamp(fraction, 0, 1) * _viewSpan;
             await SyncVideosAsync(previewed);
             StateHasChanged();
@@ -2137,6 +2163,7 @@
         if (_included.Remove(name))
         {
             _cov.Remove(name); // free it; reselecting fetches fresh coverage
+            _dayScrubCams.Remove(name);
             if (IsAudio(name)) _audioCam = null; // no tile left to mute it from
         }
         else

@@ -323,6 +323,7 @@ internal static class ScrubIndexFile
 public sealed class ScrubTrackWriter : IDisposable
 {
     private const long QueueBudgetBytes = 4 * 1024 * 1024;
+    private const long FirstRetryMs = 60_000, MaxRetryMs = 600_000;
     private readonly string _camera;
     private readonly EventStore _store;
     private readonly ScrubTrackStore? _registry;
@@ -350,6 +351,9 @@ public sealed class ScrubTrackWriter : IDisposable
 
     private long _queuedBytes;
     private long _lastEnqueuedMs = -10_000;
+    private long _retryAt = long.MinValue;
+    internal Func<long> TickNow { get; init; } = () => Environment.TickCount64;
+    internal Func<string, Stream> CreateTrack { get; init; } = FootageVault.CreateNew;
     private DateTime _lastEnqueuedDay;
     private bool _dropping;
     private volatile bool _disposed;
@@ -381,13 +385,14 @@ public sealed class ScrubTrackWriter : IDisposable
     public void Enqueue(HubVideo v, IStreamHub hub, DateTime localNow)
     {
         if (_disposed || !v.Keyframe) return;
+        long tick = TickNow();
+        if (tick < Volatile.Read(ref _retryAt)) return;
         // The keyframe's own parameters: at a resolution change the hub may already hold the next set.
         var own = v.Params ?? (hub.Codec is { } hc && hub.Sps is { } hs && hub.Pps is { } hp
             ? new VideoParams(hc, hs, hp, hub.Vps, hub.Width, hub.Height) : null);
         if (own is not { Sps.Length: > 0, Pps.Length: > 0 }) return;
         var codec = own.Codec;
 
-        long tick = Environment.TickCount64;
         if (localNow.Date == _lastEnqueuedDay && _minIntervalMs > 0 && tick - _lastEnqueuedMs < _minIntervalMs)
             return;
 
@@ -449,19 +454,30 @@ public sealed class ScrubTrackWriter : IDisposable
 
     private void WriteLoop()
     {
+        long retryMs = 0;
         try
         {
             foreach (var item in _queue.GetConsumingEnumerable())
             {
                 Interlocked.Add(ref _queuedBytes, -item.Sample.Length);
+                if (TickNow() < Volatile.Read(ref _retryAt)) continue;
                 try
                 {
                     WriteItem(item);
+                    if (retryMs != 0)
+                    {
+                        retryMs = 0;
+                        Volatile.Write(ref _retryAt, long.MinValue);
+                        Log.Info($"{_camera}: scrub-track writing resumed");
+                    }
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn($"{_camera}: scrub-track write error: {ex.Message}");
+                    bool first = retryMs == 0;
+                    retryMs = first ? FirstRetryMs : Math.Min(retryMs * 2, MaxRetryMs);
+                    Volatile.Write(ref _retryAt, TickNow() + retryMs);
                     CloseActiveStream();
+                    if (first) Log.Warn($"{_camera}: scrub-track writes paused, retrying in one minute: {ex.Message}");
                 }
             }
         }
@@ -481,14 +497,13 @@ public sealed class ScrubTrackWriter : IDisposable
             {
                 CloseActiveStreamLocked();
                 var path = _store.NewScrubPath(_camera, item.LocalNow);
-                var s = FootageVault.Create(path);
+                _stream = CreateTrack(path);
+                _activePath = path;
                 Span<byte> hdr = stackalloc byte[ScrubFileFormat.HeaderLen];
                 ScrubFileFormat.Magic.CopyTo(hdr);
                 BinaryPrimitives.WriteUInt16LittleEndian(hdr[8..], ScrubFileFormat.Version);
                 BinaryPrimitives.WriteUInt16LittleEndian(hdr[10..], 0);
-                s.Write(hdr);
-                _stream = s;
-                _activePath = path;
+                _stream.Write(hdr);
                 _activeDay = item.LocalNow.Date;
                 _activeDateStr = item.LocalNow.ToString("yyyy-MM-dd");
                 _writePos = ScrubFileFormat.HeaderLen;
@@ -562,6 +577,10 @@ public sealed class ScrubTrackWriter : IDisposable
         _configPayloads.Clear();
         _entries.Clear();
 
+        if (closedPath != null && idxEntries == null)
+        {
+            try { File.Delete(closedPath); } catch { }
+        }
         if (closedPath != null && cfgs != null && idxEntries != null)
         {
             try

@@ -4,11 +4,11 @@ Release notes for Neolink.NET. Releasing works by tagging `vX.Y.Z`: the docker
 workflow bakes the tag into the app as its version (see "Versioning & releases"
 in docs/development.md). Paste the matching section below into the GitHub release.
 
-## 1.2.10
+## 2.0.0
 
 ### Added
 
-- **Opt-in instant timeline scrubbing.** A new per-camera *Instant timeline scrubbing* toggle under *Recording → Continuous (24/7)* (off by default, sub-stream cameras only) saves one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline.
+- **Instant timeline scrubbing.** One switch under *Server settings → Recording* controls previews for cameras with a sub stream. Defaults on for new installs and off for upgrades.
 - **Viewer accounts that can only watch.** An account set to "Viewer (read-only)" under Users sees live video, recordings and events and can download them, but changes nothing (#95).
 - **Identity-provider sign-in for the mobile app.** The app can sign in through the same provider as the web page, using the phone's browser and a one-time code; the provider settings do not change.
 - **The web app suggests the Android app** on desktop browsers once it has a public release, until dismissed or the account uses it, and lists the phones that use it.
@@ -41,6 +41,7 @@ in docs/development.md). Paste the matching section below into the GitHub releas
 - **An account that could not be saved can be created again** once the disk is writable, instead of "already exists".
 - **Settings files with tokens and keys are private from the first byte written,** and still save on storage that refuses file permissions.
 - **Live view keeps playing when a camera changes its resolution or restarts its stream,** instead of going blank for a few seconds.
+- **Camera-limited accounts get a clear error** when a bookmark names an unavailable camera.
 - **Smaller fixes:** cameras can't be named `.` or `..`, folder fields holding only spaces count as empty, a camera's own event clips accept the RTSP login like other clips, odd numbers from a camera no longer fail a request, and the ingress path check is stricter.
 
 ### Security

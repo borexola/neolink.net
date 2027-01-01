@@ -35,6 +35,7 @@ public sealed class ContinuousRecorder
     private readonly Func<bool>? _blocked;
     private readonly IStreamHub? _scrubHub;
     private readonly ScrubTrackStore? _scrubStore;
+    private readonly TimelineScrubSettings? _timelineScrubSettings;
     private volatile bool _writing;
     private bool _fullLogged;
 
@@ -67,7 +68,8 @@ public sealed class ContinuousRecorder
         IReadOnlyDictionary<string, IStreamHub>? hubsByKind = null,
         Func<bool>? hasRoom = null, Action<string>? onWriteError = null,
         Func<bool>? blocked = null,
-        IStreamHub? scrubHub = null, ScrubTrackStore? scrubStore = null)
+        IStreamHub? scrubHub = null, ScrubTrackStore? scrubStore = null,
+        TimelineScrubSettings? timelineScrubSettings = null)
     {
         _camera = camera;
         _hub = hub;
@@ -81,6 +83,7 @@ public sealed class ContinuousRecorder
         _blocked = blocked;
         _scrubHub = scrubHub;
         _scrubStore = scrubStore;
+        _timelineScrubSettings = timelineScrubSettings;
     }
 
     /// <summary>Whether 24/7 taping is EFFECTIVELY on right now: the camera's switch
@@ -108,7 +111,7 @@ public sealed class ContinuousRecorder
     {
         try
         {
-            if (_scrubStore != null && _scrubHub != null)
+            if (_scrubStore != null && _scrubHub != null && _timelineScrubSettings != null)
                 await Task.WhenAll(RunMainAsync(ct), RunScrubLoopAsync(ct)).ConfigureAwait(false);
             else
                 await RunMainAsync(ct).ConfigureAwait(false);
@@ -168,8 +171,8 @@ public sealed class ContinuousRecorder
                 }
 
                 if (packet is not HubVideo { Keyframe: true } v) continue;
-                bool on = (ContinuousEnabled || WakeTapActive)
-                          && _settings.Get(_camera).Scrub
+                bool on = _timelineScrubSettings!.Enabled
+                          && (ContinuousEnabled || WakeTapActive)
                           && _hasRoom?.Invoke() != false;
                 if (!on)
                 {

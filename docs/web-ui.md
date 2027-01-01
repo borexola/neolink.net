@@ -211,13 +211,19 @@ Timeline within a minute.
 
 A Timeline **bookmark** belongs to the cameras shown when it was saved, or to
 the focused one. An account limited to some cameras sees only bookmarks whose
-cameras it may all see; not the ones saved before 1.2.10, with no camera shown,
+cameras it may all see; not the ones saved before 2.0.0, with no camera shown,
 or with a camera deleted since.
 
 RTSP logins are separate: the role and the camera limit do not cover the RTSP
 port, and without RTSP users anyone on the network can open the streams there.
-Versions before 1.2.10 do not know the role: going back makes viewers normal
-users, and they stay so after the next update.
+Releases before 2.0.0 treat viewers as normal users. If an older release
+rewrites `users.json`, restore the Viewer role after upgrading again.
+
+On 1.2.9 or older, adding or deleting a bookmark drops the camera lists from
+all saved bookmarks. After upgrading again, limited accounts cannot see
+those bookmarks and must save them again. Instant timeline scrubbing is
+unavailable on 1.2.9 and older, but saving camera recording settings there
+does not change the global switch when you return to 2.0.0.
 
 The same tab holds **sign-in protection**: an account locks for a
 set time after a set number of failed sign-ins (10 unless changed), and an

@@ -113,6 +113,7 @@ public sealed class WebApiOptions
     public required int RtspPort { get; init; }
     public EventStore? Events { get; init; }
     public ScrubTrackStore? ScrubStore { get; init; }
+    public TimelineScrubSettings? TimelineScrubSettings { get; init; }
     public RecordingSettings? RecordingSettings { get; init; }
     /// <summary>Recording defaults (retention etc.) reported to the UI; null when recording is off.</summary>
     public RecordingConfig? Recording { get; init; }
@@ -330,6 +331,7 @@ public static class WebApi
     private sealed record EmergencyRequest(bool? Enabled, bool? Email, bool? Webhook,
         bool? Siren, bool? Lights, Dictionary<string, EmergencyCameraRequest>? Cameras);
     private sealed record CameraClockRequest(bool Enabled);
+    private sealed record TimelineScrubRequest(bool? Enabled);
     /// <summary>Live object boxes: null = unchanged. Groups is set whenever present,
     /// so an empty list means "back to the default set".</summary>
     private sealed record DetectRequest(bool? Enabled, int? MinConfidence, int? Fps, List<string>? Groups,
@@ -510,6 +512,12 @@ public static class WebApi
         var events = o.Events;
         var bookmarks = events == null ? null : new BookmarkStore(events.Root);
         var recordingSettings = o.RecordingSettings;
+        var timelineScrubSettings = o.TimelineScrubSettings;
+        var scrubCameras = cameras.Where(c => c.Streams.Any(s => s.Kind == "subStream"))
+            .Select(c => c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool ScrubAvailable(string camera) => o.ScrubStore != null && RecordingConfig.ContinuousEnabled
+            && scrubCameras.Contains(camera);
+        bool ScrubEnabled(string camera) => timelineScrubSettings?.Enabled == true && ScrubAvailable(camera);
         var userStore = o.UserStore;
         // Sign-in protection (opt-in): reads its live settings from the store, so
         // an admin's save applies to the very next attempt with no restart.
@@ -2675,6 +2683,26 @@ public static class WebApi
             });
         }
 
+        if (timelineScrubSettings != null)
+        {
+            app.MapGet("/api/admin/timeline-scrubbing", (HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                ctx.Response.Headers.CacheControl = "no-store";
+                return Results.Json(new { enabled = timelineScrubSettings.Enabled });
+            });
+            app.MapPut("/api/admin/timeline-scrubbing", (TimelineScrubRequest req, HttpContext ctx) =>
+            {
+                if (AdminOnly(ctx) is { } denied) return denied;
+                if (req.Enabled is not { } enabled)
+                    return Results.Json(new { error = "provide enabled: true|false" }, statusCode: 400);
+                if (!timelineScrubSettings.TrySet(enabled))
+                    return Results.Json(new { error = "cannot write the instant timeline scrubbing setting" }, statusCode: 500);
+                Log.Info($"Instant timeline scrubbing switched {(enabled ? "on" : "off")}");
+                return Results.Json(new { enabled });
+            });
+        }
+
         // ------------------------------------------------------- live object boxes (preview)
 
         if (o.Detect is { } detect)
@@ -2896,10 +2924,16 @@ public static class WebApi
                     : Results.Json(new { error }, statusCode: status);
             });
 
+            IResult RemoveDevice(string id, string? user)
+            {
+                if (!push.Remove(id, user, out bool saved))
+                    return Results.Json(new { error = "unknown device" }, statusCode: 404);
+                return saved ? Results.Json(new { ok = true })
+                    : Results.Json(new { error = Neolink.Notifications.PushService.RemovalNotSaved }, statusCode: 503);
+            }
+
             app.MapDelete("/api/push/devices/{id}", (string id, HttpContext ctx) =>
-                ctx.Items["authUser"] is not UserRecord me ? NoAccounts()
-                : push.Remove(id, me.Name) ? Results.Json(new { ok = true })
-                : Results.Json(new { error = "unknown device" }, statusCode: 404));
+                ctx.Items["authUser"] is UserRecord me ? RemoveDevice(id, me.Name) : NoAccounts());
 
             app.MapPost("/api/push/devices/{id}/test", async (string id, HttpContext ctx) =>
             {
@@ -2926,8 +2960,14 @@ public static class WebApi
             app.MapPut("/api/admin/push", (PushSettingsRequest req, HttpContext ctx) =>
             {
                 if (AdminOnly(ctx) is { } denied) return denied;
-                try { push.SetSettings(req.Enabled, req.AllowPrivate); }
-                catch (InvalidOperationException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
+                if (push.Broken)
+                    return Results.Json(new { error = "push.json is unreadable" }, statusCode: 503);
+                if (!push.SetSettings(req.Enabled, req.AllowPrivate))
+                {
+                    var error = req.Enabled == false && !push.Enabled
+                        ? Neolink.Notifications.PushService.DisableNotSaved : Neolink.Notifications.PushService.NotSaved;
+                    return Results.Json(new { error }, statusCode: 503);
+                }
                 Log.Info($"Phone alerts {(push.Enabled ? "on" : "off")}, private push servers {(push.AllowPrivate ? "allowed" : "refused")} " +
                          $"(set by '{SessionName(ctx)}')");
                 return Results.Json(new { ok = true, enabled = push.Enabled, allowPrivate = push.AllowPrivate });
@@ -2936,7 +2976,7 @@ public static class WebApi
             app.MapDelete("/api/admin/push/devices/{id}", (string id, HttpContext ctx) =>
             {
                 if (AdminOnly(ctx) is { } denied) return denied;
-                return push.Remove(id, null) ? Results.Json(new { ok = true }) : Results.Json(new { error = "unknown device" }, statusCode: 404);
+                return RemoveDevice(id, null);
             });
         }
 
@@ -3625,7 +3665,7 @@ public static class WebApi
         app.MapGet("/api/cameras/{name}/led", (string name, HttpContext ctx) =>
             ExecAsync(name, ctx, mutating: false, async (control, reqCt) =>
             {
-                var led = await control.GetLedStateAsync(reqCt);
+                var led = await control.GetOperatorLedAsync(reqCt);
                 return led == null
                     ? Results.Json(new { error = "no LED state" }, statusCode: 404)
                     : Results.Json(XmlToJson(led));
@@ -3644,7 +3684,7 @@ public static class WebApi
                     return Results.Json(new { error = "values must be open, close or auto" }, statusCode: 400);
                 if (req.IrBrightness is { } irb && irb is < 0 or > 100)
                     return Results.Json(new { error = "irBrightness must be 0-100" }, statusCode: 400);
-                await control.SetLedStateAsync(req.State, req.LightState,
+                await control.SetOperatorLedAsync(req.State, req.LightState,
                     req.DoorbellLightState, req.IrBrightness, reqCt);
                 NudgeHa(name);
                 return Results.Json(new { ok = true });
@@ -5095,9 +5135,11 @@ public static class WebApi
                 var limit = CameraLimit(ctx);
                 var made = req.Cameras is { Count: > 0 } sent ? sent
                     : limit == null ? null : cameras.Select(c => c.Name).Where(limit.Contains).ToList();
-                if (limit != null && (made!.Count == 0 || !made.All(limit.Contains)))
-                    return Results.Json(new { error = "unknown camera" }, statusCode: 404);
-                if (made?.All(m => cameras.Any(c => string.Equals(c.Name, m, StringComparison.OrdinalIgnoreCase))) == false)
+                bool allowed = limit == null || (made!.Count != 0 && made.All(limit.Contains));
+                bool available = allowed && (made?.All(m => cameras.Any(c => string.Equals(c.Name, m, StringComparison.OrdinalIgnoreCase))) ?? true);
+                if (limit != null && !available)
+                    return Results.Json(new { error = "Choose cameras available to this account." }, statusCode: 400);
+                if (!available)
                     made = null; // a name no camera has now must not come to mean a later one
                 try
                 {
@@ -5152,11 +5194,8 @@ public static class WebApi
                     // The passive wake tap that replaces 24/7 on those cameras:
                     // self-wake footage lands on the timeline at zero battery cost.
                     wakeTimeline = s.WakeTimeline,
-                    // Instant timeline scrubbing: per-camera opt-in (default off, sub-stream only).
-                    scrubAvailable = o.ScrubStore != null && RecordingConfig.ContinuousEnabled
-                                     && cam.Streams.Any(x => x.Kind == "subStream"),
-                    scrub = o.ScrubStore != null && RecordingConfig.ContinuousEnabled
-                            && cam.Streams.Any(x => x.Kind == "subStream") && s.Scrub,
+                    scrubAvailable = ScrubAvailable(cam.Name),
+                    scrub = ScrubEnabled(cam.Name),
                     // The camera's own copy of each event from its SD card: off until
                     // switched on; the panel offers it to battery cameras only.
                     sdFillAvailable = cam.SleepFriendly?.Invoke() == true || s.SdFill == true,
@@ -5216,6 +5255,7 @@ public static class WebApi
 
             app.MapGet("/api/cameras/{name}/recording", (string name, HttpContext ctx) =>
             {
+                ctx.Response.Headers.CacheControl = "no-store";
                 var cam = cameras.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
                 return cam == null
                     ? Results.Json(new { error = $"unknown camera '{name}'" }, statusCode: 404)
@@ -5235,6 +5275,8 @@ public static class WebApi
                 // work, like every other server setting.
                 if (userStore.Enabled && !IsAdmin(ctx))
                     return Results.Json(new { error = "admin only: recording settings are server settings" }, statusCode: 403);
+                if (req.Scrub != null)
+                    return Results.Json(new { error = "instant timeline scrubbing is now a server setting" }, statusCode: 409);
                 // The UI disables the 24/7 toggle for these cameras; this catches
                 // direct API callers with the same reason.
                 if (req.Continuous == true && cam.SleepFriendly?.Invoke() == true)
@@ -5357,8 +5399,7 @@ public static class WebApi
                     setAiContext: req.AiContext != null,
                     emailEvents: req.EmailEvents,
                     webhookEvents: req.WebhookEvents,
-                    notifyTypes: notify, setNotifyTypes: req.NotifyTypes != null,
-                    scrub: req.Scrub);
+                    notifyTypes: notify, setNotifyTypes: req.NotifyTypes != null);
                 NudgeHa(cam.Name);
                 return Results.Json(ShapeSettings(cam, updated));
             });
@@ -5374,11 +5415,18 @@ public static class WebApi
                     : Results.Json(events.ListContinuousDays(cam.Name));
             });
 
-            app.MapGet("/api/recordings/{camera}/{date}", (string camera, string date) =>
+            app.MapGet("/api/recordings/{camera}/{date}", (string camera, string date, bool? scrub, HttpContext ctx) =>
             {
                 var cam = cameras.FirstOrDefault(c => string.Equals(c.Name, camera, StringComparison.OrdinalIgnoreCase));
                 if (cam == null)
                     return Results.Json(new { error = $"unknown camera '{camera}'" }, statusCode: 404);
+                if (scrub == true)
+                {
+                    bool hasTrack = false;
+                    try { hasTrack = ScrubEnabled(cam.Name) && events.ListScrubFiles(cam.Name, date).Count != 0; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    ctx.Response.Headers["X-Neolink-Scrub-Track"] = hasTrack ? "1" : "0";
+                }
                 var segments = OverlayActiveSegment(
                         events.ListSegments(cam.Name, date), cam.ActiveSegment?.Invoke(), date)
                     .Select(s => new { file = s.File, size = s.Size, seconds = Math.Round(s.Seconds, 1), live = s.Live });
@@ -5738,7 +5786,7 @@ public static class WebApi
 
                 using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
                 await ScrubTimelineWebSocketAsync(ws, o.ScrubStore, cameras, canSeeNow, signedIn,
-                        cam => recordingSettings?.Get(cam).Scrub ?? false, ct)
+                        ScrubEnabled, ct)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -6600,7 +6648,7 @@ public static class WebApi
                 foreach (var ik in pendingIdx.Keys.ToList())
                 {
                     if (!pendingIdx.TryRemove(ik, out var upd)) continue;
-                    if (!canSeeNow(upd.Camera)) continue;
+                    if (!canSeeNow(upd.Camera) || !scrubEnabled(upd.Camera)) continue;
                     var idxJson = JsonSerializer.SerializeToUtf8Bytes(new
                     {
                         type = "index",

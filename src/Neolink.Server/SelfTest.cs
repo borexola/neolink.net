@@ -1769,7 +1769,7 @@ public static class SelfTest
             File.WriteAllText(tmp, json);
             try
             {
-                var cfg = NeolinkConfig.Load(tmp);
+                var cfg = NeolinkConfig.Load(tmp, resolvePaths: false);
                 AssertEq(cfg.BindAddr, "127.0.0.1");
                 AssertEq(cfg.BindPort, 8555);
                 AssertEq(cfg.Cameras.Count, 2);
@@ -9607,6 +9607,139 @@ public static class SelfTest
             AssertEq(published["neolink/lumus/spotlight"], "ON");
         });
 
+        Test("the operator's Spotlight switch on a spotlight without an HTTP API is msg 288, not the status LED", () =>
+        {
+            static bool Throws<T>(Func<Task> a) where T : Exception
+            {
+                try { a().GetAwaiter().GetResult(); return false; }
+                catch (T) { return true; }
+            }
+            var ct = CancellationToken.None;
+            var cam = new LampCamera { LedCtrl = 4 };
+            var source = new LampSource { Camera = cam };
+            var control = new Streaming.CameraControl(source);
+            Streaming.ICameraControl api = control; // as the /led routes hold it
+            string? Shown() => (string?)api.GetOperatorLedAsync(ct).GetAwaiter().GetResult()?.Element("lightState");
+            string? Raw() => (string?)api.GetLedStateAsync(ct).GetAwaiter().GetResult()?.Element("lightState");
+            void Switch(string light) => api.SetOperatorLedAsync(null, light, null, null, ct).GetAwaiter().GetResult();
+            int Count(LampCamera c, uint id) { lock (c.Sent) return c.Sent.Count(s => s.MsgId == id); }
+
+            var f = control.GetCapabilitiesAsync(ct).GetAwaiter().GetResult().Features;
+            Assert(f is { Spotlight: true, WhiteLed: false, Floodlight: false, Led: true, SpotlightTasks: true },
+                "the camera both apps show a Spotlight switch for");
+            Assert(Shown() == "close" && Raw() == "open", "the switch reads the lamp (off); the raw read is still the status LED (on)");
+
+            Switch("open");
+            Assert(cam.Lamp && cam.StatusLed == "open" && Count(cam, BcConstants.MsgIdSetLedStatus) == 0, "the lamp lights; no LedState write");
+            System.Xml.Linq.XElement sent;
+            lock (cam.Sent) sent = cam.Sent.Last(s => s.MsgId == BcConstants.MsgIdFloodlightManual).Body;
+            Assert((string?)sent.Element("status") == "1" && (string?)sent.Element("channelId") == "0"
+                   && (string?)sent.Element("duration") == Streaming.CameraControl.LampSeconds.ToString(), "msg 288 carries on and the duration");
+            AssertEq(Shown(), "open");
+            Switch("open");
+            Assert(cam.Lamp && Shown() == "open", "on again while on stays on");
+            Switch("close");
+            Assert(!cam.Lamp && cam.StatusLed == "open" && Shown() == "close", "off, and the status LED was never touched");
+
+            // The camera's own word (msg 291) wins when it is newer than the last write.
+            source.Lamp = new Streaming.LampState(true, Environment.TickCount64 + 1000);
+            AssertEq(Shown(), "open");
+            source.Lamp = null;
+
+            // Everything else the route carries goes to LedState as before, "auto" included.
+            api.SetOperatorLedAsync("close", null, null, null, ct).GetAwaiter().GetResult();
+            Assert(cam.Ir == "close" && cam.StatusLed == "open" && Count(cam, BcConstants.MsgIdSetLedStatus) == 1, "infrared rides LedState");
+            Switch("auto");
+            Assert(cam.StatusLed == "auto" && Count(cam, BcConstants.MsgIdSetLedStatus) == 2
+                   && Count(cam, BcConstants.MsgIdFloodlightManual) == 3, "auto is a LedState value, never msg 288");
+
+            // The legacy calls (emergency mode, Home Assistant) are the raw LedState, both ways:
+            // a restore of a stored "open" must not light the lamp.
+            api.SetLedStateAsync(null, "open", null, null, ct).GetAwaiter().GetResult();
+            Assert(!cam.Lamp && cam.StatusLed == "open" && Raw() == "open" && Shown() == "close"
+                   && Count(cam, BcConstants.MsgIdFloodlightManual) == 3, "the legacy write is the status LED's");
+
+            // A write shows only while its session lives; a reconnect starts from what the camera says.
+            Switch("open");
+            AssertEq(Shown(), "open");
+            var next = new LampCamera { LedCtrl = 4 };
+            source.Camera = next;
+            Assert(Shown() == "close" && Count(next, BcConstants.MsgIdFloodlightManual) == 0, "a new session does not inherit the old write");
+            Switch("open");
+            Assert(next.Lamp && Shown() == "open", "and the switch works on it");
+
+            next.RefuseLamp = true;
+            Assert(Throws<Protocol.CameraCommandException>(() => api.SetOperatorLedAsync(null, "close", null, null, ct))
+                   && next.Lamp && Shown() == "open", "a refused command is an error and changes nothing shown");
+            source.Camera = null;
+            Assert(Throws<Streaming.CameraOfflineException>(() => api.SetOperatorLedAsync(null, "open", null, null, ct))
+                   && Throws<Streaming.CameraOfflineException>(() => api.GetOperatorLedAsync(ct)), "an offline camera fails as before");
+
+            // A lit write lapses with its duration; an older push never outvotes a newer write.
+            var on = new Streaming.LampState(true, 1000);
+            long life = Streaming.CameraControl.LampSeconds * 1000L;
+            Assert(Streaming.CameraControl.LampLit(on, null, 1000 + life - 1) && !Streaming.CameraControl.LampLit(on, null, 1000 + life)
+                   && Streaming.CameraControl.LampLit(on, new Streaming.LampState(false, 999), 2000)
+                   && !Streaming.CameraControl.LampLit(on, new Streaming.LampState(false, 1001), 2000)
+                   && !Streaming.CameraControl.LampLit(null, null, 0), "the newest account of the lamp is the one shown");
+
+            // The gate: spotlight, FloodlightTask 289 answered, no HTTP white LED now or ever.
+            var lumus = new Streaming.CameraFeatures(false, true, false, false, false, Spotlight: true, SpotlightTasks: true);
+            Assert(Streaming.CameraControl.LampByHand(lumus, httpSeen: false)
+                   && !Streaming.CameraControl.LampByHand(lumus, httpSeen: true)
+                   && !Streaming.CameraControl.LampByHand(lumus with { WhiteLed = true }, false)
+                   && !Streaming.CameraControl.LampByHand(lumus with { SpotlightTasks = false }, false)
+                   && !Streaming.CameraControl.LampByHand(lumus with { Spotlight = false, Floodlight = true }, false)
+                   && !Streaming.CameraControl.LampByHand(null, false), "anything less keeps the lightState switch");
+
+            // Outside the gate the operator path is the legacy one: no 289 answer, and no spotlight bit.
+            foreach (var (ledCtrl, tasks) in new[] { (4, false), (0, true) })
+            {
+                var other = new LampCamera { LedCtrl = ledCtrl, NoTasks = !tasks };
+                Streaming.ICameraControl otherApi = new Streaming.CameraControl(new LampSource { Camera = other });
+                otherApi.SetOperatorLedAsync(null, "close", null, null, ct).GetAwaiter().GetResult();
+                Assert(other.StatusLed == "close" && Count(other, BcConstants.MsgIdFloodlightManual) == 0
+                       && (string?)otherApi.GetOperatorLedAsync(ct).GetAwaiter().GetResult()?.Element("lightState") == "close",
+                    "its write and read are lightState's own");
+            }
+        });
+
+        Test("operator LED reads and writes stay on their selected session during stream takeover", () =>
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            const string extraLedState = "<doorbellLightState>close</doorbellLightState><IRLedBrightness>20</IRLedBrightness>";
+            var primarySession = new LampCamera { LedCtrl = 4, ExtraLedState = extraLedState };
+            var primary = new LampSource();
+            var fallback = new LampSource();
+            Streaming.ICameraControl api = new Streaming.CameraControl(primary, allSources: [primary, fallback]);
+
+            LampCamera ConnectFallback()
+            {
+                primary.Camera = null;
+                var session = new LampCamera { LedCtrl = 4, Ir = "close", ExtraLedState = extraLedState };
+                session.OnSpotlightProbe = () => primary.Camera = primarySession;
+                fallback.Camera = session;
+                return session;
+            }
+
+            ConnectFallback();
+            var led = api.GetOperatorLedAsync(timeout.Token).GetAwaiter().GetResult();
+            Assert(primary.Camera == primarySession && (string?)led?.Element("state") == "close"
+                   && (string?)led?.Element("lightState") == "close", "read the selected session and show its lamp is off");
+
+            var writeSession = ConnectFallback();
+            writeSession.Lamp = true;
+            api.SetOperatorLedAsync("auto", "close", "open", 75, timeout.Token).GetAwaiter().GetResult();
+            Assert(primary.Camera == primarySession && primarySession.Sent.Count == 0 && !writeSession.Lamp,
+                "the manual command stays on the selected session");
+            Assert(writeSession.Sent.Select(s => s.MsgId).SequenceEqual(
+                    [BcConstants.MsgIdFloodlightManual, BcConstants.MsgIdSetLedStatus]), "send both writes on that session");
+            var fields = writeSession.Sent[1].Body;
+            Assert((string?)fields.Element("state") == "auto" && (string?)fields.Element("lightState") == "open"
+                   && (string?)fields.Element("doorbellLightState") == "open" && (int?)fields.Element("IRLedBrightness") == 75,
+                "the combined write leaves the status LED alone");
+        });
+
         Test("HA detection-events switch: shares the web UI setting + persists", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
@@ -13634,6 +13767,7 @@ public static class SelfTest
                 server = Web.WebApi.RunAsync(new Web.WebApiOptions
                 {
                     BindAddr = "127.0.0.1", Port = port, WebUi = false, TalkEnabled = true, CorsOrigins = listed,
+                    ScrubStore = new Recording.ScrubTrackStore(new Recording.EventStore(Path.Combine(dir, "recordings"))),
                     Cameras = new[] { new Web.WebCameraInfo("corscam",
                         new List<Web.WebStreamInfo> { new("mainStream", "/corscam/mainStream", hub) },
                         new SnapStub("corscam"), PermittedUsers: null) },
@@ -13700,6 +13834,11 @@ public static class SelfTest
                 var key = GetJson(http, "/api/auth/status").GetProperty("pageKey").GetString();
                 AssertEq(Socket($"{live}&pageKey={key}", "https://cams.example"), "101");
                 AssertEq(Socket($"{talk}&pageKey={key}", "https://cams.example"), "101");
+                const string scrub = "/api/timeline/scrub";
+                AssertEq(Socket(scrub, own), "101");
+                AssertEq(Socket(scrub, "https://cams.example"), "403");
+                AssertEq(Socket(scrub + "?pageKey=guess", "https://cams.example"), "403");
+                AssertEq(Socket($"{scrub}?pageKey={key}", "https://cams.example"), "101");
                 AssertEq(Ask(HttpMethod.Get, "/detect/asset/none.js", "http://evil.example").Split(' ')[1], "*"); // public files
 
                 // ui.cors_origins lets a page in, but not claim the server.
@@ -16783,6 +16922,187 @@ public static class SelfTest
             }
         });
 
+        Test("scrub track: failed writes back off, remove empty tracks, and resume", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            var previousTap = Log.Tap;
+            var previousLevel = Log.Level;
+            var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            Log.Level = LogLevel.Info;
+            Log.Tap = (level, msg) =>
+            {
+                previousTap?.Invoke(level, msg);
+                if (msg.StartsWith("backoffcam: scrub-track", StringComparison.Ordinal)) lines.Enqueue(msg);
+            };
+            try
+            {
+                var store = new Recording.EventStore(dir);
+                var hub = new Streaming.StreamHub("backoffcam");
+                byte[] annexB = Convert.FromHexString("000000016742E01F96740A0FC80000000168CE388000000001658880");
+                hub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null, annexB));
+                var day = new DateTime(2026, 12, 5, 10, 0, 0);
+                long tick = 0;
+                int attempts = 0;
+                using var writer = new Recording.ScrubTrackWriter("backoffcam", store, minIntervalMs: 0)
+                {
+                    TickNow = () => Interlocked.Read(ref tick),
+                    CreateTrack = path =>
+                    {
+                        var s = Recording.FootageVault.CreateNew(path);
+                        if (Interlocked.Increment(ref attempts) > 2) return s;
+                        s.Dispose();
+                        return File.OpenRead(path); // a real empty file whose first write fails on any OS
+                    },
+                };
+                void Queue(int seconds) => writer.Enqueue(new Streaming.HubVideo(seconds, annexB, true, (uint)seconds * 90_000), hub, day.AddSeconds(seconds));
+                int Files() => store.ListScrubFiles("backoffcam", "2026-12-05").Count;
+                Queue(0);
+                Assert(SpinWait.SpinUntil(() => lines.Count == 1, TimeSpan.FromSeconds(5)), "first error logged");
+                AssertEq(Files(), 0);
+
+                Interlocked.Exchange(ref tick, 59_000);
+                for (int i = 1; i <= 5; i++) Queue(i);
+                Interlocked.Exchange(ref tick, 60_000);
+                Queue(6);
+                Assert(SpinWait.SpinUntil(() => Volatile.Read(ref attempts) == 2 && Files() == 0, TimeSpan.FromSeconds(5)),
+                    "retried after a minute and deleted the second empty file");
+                AssertEq(lines.Count, 1);
+
+                Interlocked.Exchange(ref tick, 179_000);
+                Queue(7);
+                Interlocked.Exchange(ref tick, 180_000);
+                Queue(8);
+                Assert(SpinWait.SpinUntil(() => lines.Count == 2, TimeSpan.FromSeconds(5)), "recovery logged");
+                AssertEq(attempts, 3);
+                AssertEq(Files(), 1);
+                Assert(writer.TryFindLiveFrame("2026-12-05", 36_008_000, 0, out _), "retry writes a real frame");
+                Assert(lines.Last().Contains("writing resumed", StringComparison.Ordinal), "only one line on recovery");
+            }
+            finally
+            {
+                Log.Tap = previousTap;
+                Log.Level = previousLevel;
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+        Test("timeline scrubbing default is durable and requires explicit fresh bootstrap", () =>
+        {
+            var dir = Directory.CreateTempSubdirectory("neolink-selftest-").FullName;
+            try
+            {
+                string Config(string subdir, string text, string name = "config.json")
+                {
+                    var path = Path.Combine(Directory.CreateDirectory(Path.Combine(dir, subdir)).FullName, name);
+                    File.WriteAllText(path, text);
+                    return path;
+                }
+                static Recording.TimelineScrubSettings Load(string config, string? state = null) =>
+                    new(state ?? Path.GetDirectoryName(config)!, config, NeolinkConfig.Load(config));
+
+                const string bootstrapped = """{"bootstrap_instant_timeline_scrubbing":true}""";
+                var fresh = Config("fresh", bootstrapped);
+                File.WriteAllText(Path.Combine(Path.GetDirectoryName(fresh)!, "unrelated"), "not app state");
+                Assert(Load(fresh).Enabled, "fresh JSON with an unrelated file defaults on");
+                var defaultState = Path.Combine(Path.GetDirectoryName(fresh)!, Recording.TimelineScrubSettings.FileName);
+                AssertEq(File.ReadAllText(defaultState), "true");
+                File.WriteAllText(fresh, "{}");
+                Assert(Load(fresh).Enabled, "first decision survives restart without the bootstrap flag");
+                Assert(Load(fresh).TrySet(false) && !Load(fresh).Enabled, "explicit off survives restart");
+                File.WriteAllText(fresh, bootstrapped);
+                Assert(!Load(fresh).Enabled, "fresh flag cannot override explicit off");
+                Assert(Load(fresh).TrySet(true) && Load(fresh).Enabled, "explicit on survives restart");
+                var moved = Directory.CreateDirectory(Path.Combine(dir, "moved")).FullName;
+                Assert(Load(fresh, moved).Enabled, "an explicit choice moves from the config dir to a separate state_dir");
+                File.WriteAllText(defaultState, "false");
+                Assert(Load(fresh, moved).Enabled, "the new state dir's copy wins");
+                Assert(Load(Config("fresh-toml", "bootstrap_instant_timeline_scrubbing = true", "config.toml")).Enabled,
+                    "fresh TOML sample defaults on");
+
+                var upgrade = Config("upgrade", bootstrapped);
+                var upgradeDir = Path.GetDirectoryName(upgrade)!;
+                var relocated = Directory.CreateDirectory(Path.Combine(upgradeDir, "state")).FullName;
+                const string legacy = """{"yard":{"events":false,"continuous":true,"scrub":true}}""";
+                File.WriteAllText(Path.Combine(upgradeDir, "settings.json"), legacy);
+                Assert(!Load(upgrade, relocated).Enabled, "legacy recording settings win over a new template");
+                AssertEq(File.ReadAllText(Path.Combine(upgradeDir, "settings.json")), legacy);
+                var oldSettings = new Recording.RecordingSettings(upgradeDir).Get("yard");
+                Assert(!oldSettings.Events && oldSettings.Continuous && oldSettings.Scrub, "legacy camera settings still parse");
+                File.Delete(Path.Combine(upgradeDir, "settings.json"));
+                Assert(!Load(upgrade, relocated).Enabled, "first upgrade decision survives restart");
+                Assert(Load(upgrade, relocated).TrySet(true) && Load(upgrade, relocated).Enabled,
+                    "the upgraded install can opt in explicitly");
+
+                var accounts = Config("accounts", bootstrapped);
+                File.WriteAllText(Path.Combine(Path.GetDirectoryName(accounts)!, "users.json"), "{}");
+                Assert(!Load(accounts).Enabled, "prior web state without recording defaults off");
+                var backup = Config("backup", bootstrapped);
+                File.WriteAllText(backup + ".bak", "{}");
+                Assert(!Load(backup).Enabled, "an editor backup is prior state");
+                var footage = Config("archive",
+                    """{"bootstrap_instant_timeline_scrubbing":true,"recording":{"path":"new","archive_path":"old"}}""");
+                Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(footage)!, "old", "cam", "2026-12-05", "continuous"));
+                Assert(!Load(footage).Enabled, "previous footage on another tier defaults off");
+                Assert(!Load(Config("ambiguous", """{"recording":{"path":"new"}}""")).Enabled,
+                    "recording configuration alone does not identify a fresh install");
+
+                var blocked = Config("blocked", bootstrapped);
+                var state = Path.GetDirectoryName(blocked)!;
+                Directory.CreateDirectory(Path.Combine(state, Recording.TimelineScrubSettings.FileName));
+                var unwritable = Load(blocked);
+                Assert(!unwritable.Enabled && !unwritable.TrySet(true) && !unwritable.Enabled,
+                    "I/O failure does not publish the unsaved change");
+                Assert(!Directory.EnumerateFiles(state, "*.tmp").Any(), "failed writes leave no temp files");
+            }
+            finally { Directory.Delete(dir, true); }
+        });
+
+        Test("global scrubbing captures passive wake footage without demanding frames", () =>
+        {
+            var dir = Directory.CreateTempSubdirectory("neolink-selftest-").FullName;
+            try
+            {
+                var state = new Recording.TimelineScrubSettings(dir, Path.Combine(dir, "config.json"), new NeolinkConfig());
+                var settings = new Recording.RecordingSettings(dir);
+                var events = new Recording.EventStore(Path.Combine(dir, "recordings"));
+                var tracks = new Recording.ScrubTrackStore(events);
+                var main = new Streaming.StreamHub("dozer-main");
+                var sub = new Streaming.StreamHub("dozer-sub");
+                var recorder = new Recording.ContinuousRecorder("dozer", main, events, settings, new RecordingConfig(),
+                    blocked: () => true, scrubHub: sub, scrubStore: tracks, timelineScrubSettings: state);
+                var stamp = new DateTime(2026, 12, 5, 10, 0, 0);
+                recorder.LocalNow = () => stamp;
+                using var cts = new CancellationTokenSource();
+                var run = recorder.RunAsync(cts.Token);
+                try
+                {
+                    Assert(state.TrySet(true), "enable globally with the recorder already running");
+                    Assert(!recorder.ContinuousEnabled && recorder.WakeTapActive && !recorder.IsWriting,
+                        "the global switch neither starts 24/7 capture nor supplies frames");
+                    AssertEq(sub.ViewerCount, 0);
+                    byte[] keyframe =
+                    {
+                        0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F, 0xA0,
+                        0, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80,
+                        0, 0, 0, 1, 0x65, 0x80, 0x7E, 0x7E,
+                    };
+                    sub.PublishVideo(new VideoFrame(VideoCodec.H264, true, 0, null, keyframe));
+                    Assert(SpinWait.SpinUntil(() => tracks.TryGetFrame("dozer", "2026-12-05", 36000) != null,
+                        TimeSpan.FromSeconds(5)), "passively delivered sub-stream frame was indexed");
+                    Assert(!recorder.IsWriting && !recorder.ContinuousEnabled, "no main recording or sleep veto change");
+                    AssertEq(sub.ViewerCount, 0);
+                    Assert(state.TrySet(false), "disable globally while the recorder is still running");
+                    Assert(tracks.TryGetFrame("dozer", "2026-12-05", 36000) != null, "retained index is not removed");
+                }
+                finally
+                {
+                    cts.Cancel();
+                    run.GetAwaiter().GetResult();
+                }
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+        });
+
         Test("scrub track: writer + live lookup + closed reload + encryption + default 3s cadence", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
@@ -16959,11 +17279,11 @@ public static class SelfTest
             }
         });
 
-        Test("web API: /api/timeline/scrub WebSocket (opt-in disabled, webcodecs, mse, gap)", () =>
+        Test("web API: /api/timeline/scrub WebSocket (off, webcodecs, mse, gap, mixed camera-days)", () =>
         {
             var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
-            using var cts = new CancellationTokenSource();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
             Task? server = null;
             try
             {
@@ -16990,20 +17310,41 @@ public static class SelfTest
                 }
 
                 var cam = new Web.WebCameraInfo("apicam",
-                    new List<Web.WebStreamInfo> { new("mainStream", "/apicam/mainStream", hub) },
+                    new List<Web.WebStreamInfo> { new("subStream", "/apicam/subStream", hub) },
                     new StubCameraControl("apicam"), PermittedUsers: null);
+                var eventCam = new Web.WebCameraInfo("eventcam",
+                    new List<Web.WebStreamInfo> { new("subStream", "/eventcam/subStream", hub) },
+                    new StubCameraControl("eventcam"), PermittedUsers: null);
+                var clipStart = new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Local).ToUniversalTime();
+                var detection = store.Create(eventCam.Name, clipStart, new[] { "person" });
+                var clipPath = Path.Combine(store.EventDir(detection), "clip.mp4");
+                using (var writer = Recording.ClipWriter.TryCreate(clipPath, hub)!)
+                {
+                    writer.Add(new Streaming.HubVideo(1, Au(sps, pps, idr), true, 0));
+                    writer.Dispose();
+                    Assert(writer.Completion.Wait(TimeSpan.FromSeconds(5)) && writer.WroteVideo, "synthetic event clip written");
+                }
+                detection.EndUtc = clipStart.AddSeconds(10);
+                detection.ClipSeconds = 10;
+                detection.HasClip = true;
+                detection.Ongoing = false;
+                store.Save(detection);
+                File.Copy(clipPath, store.NewSegmentPath(cam.Name, new DateTime(2026, 12, 4, 10, 0, 0)));
+
                 var recSettings = new Recording.RecordingSettings(dir);
+                var global = new Recording.TimelineScrubSettings(dir, Path.Combine(dir, "config.json"), new NeolinkConfig());
                 server = Web.WebApi.RunAsync(new Web.WebApiOptions
                 {
                     BindAddr = "127.0.0.1",
                     Port = port,
                     WebUi = false,
-                    Cameras = new[] { cam },
+                    Cameras = new[] { cam, eventCam },
                     Users = new Dictionary<string, string>(),
                     RtspPort = 8654,
                     Events = store,
                     ScrubStore = scrubStore,
                     RecordingSettings = recSettings,
+                    TimelineScrubSettings = global,
                     UserStore = new Web.UserStore(dir),
                     Version = "0.0.0-selftest",
                     ConfigPath = Path.Combine(dir, "config.json"),
@@ -17035,10 +17376,10 @@ public static class SelfTest
                     }
                 }
 
-                void SendReq(string mode, double t)
+                void SendReq(string mode, double t, string camera = "apicam")
                 {
                     var json = Encoding.UTF8.GetBytes(
-                        $"{{\"camera\":\"apicam\",\"date\":\"2026-12-05\",\"t\":{t.ToString(System.Globalization.CultureInfo.InvariantCulture)},\"mode\":\"{mode}\"}}");
+                        $"{{\"camera\":\"{camera}\",\"date\":\"2026-12-05\",\"t\":{t.ToString(System.Globalization.CultureInfo.InvariantCulture)},\"mode\":\"{mode}\"}}");
                     ws.SendAsync(json, System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token).GetAwaiter().GetResult();
                 }
 
@@ -17049,8 +17390,32 @@ public static class SelfTest
                 using (var doc = System.Text.Json.JsonDocument.Parse(disMsg.Data))
                     AssertEq(doc.RootElement.GetProperty("type").GetString(), "disabled");
 
-                // Enable per-camera scrubbing and verify normal frame streaming resumes
-                recSettings.Update("apicam", events: true, continuous: true, eventTypes: null, setEventTypes: false, scrub: true);
+                // Enable global scrubbing without turning on recording, then read retained footage.
+                Assert(global.TrySet(true), "save the global setting");
+                Assert(!recSettings.Get("apicam").Continuous, "scrubbing does not turn on continuous recording");
+
+                var eventSettings = GetJson(http, "/api/cameras/eventcam/recording");
+                Assert(eventSettings.GetProperty("scrub").GetBoolean(), "the event camera is scrub-capable");
+                int CheckCoverage(string camera, string date, string expectedTrack)
+                {
+                    using var res = http.GetAsync($"/api/recordings/{camera}/{date}?scrub=true", cts.Token).GetAwaiter().GetResult();
+                    res.EnsureSuccessStatusCode();
+                    Assert(res.Headers.TryGetValues("X-Neolink-Scrub-Track", out var values), "coverage has a track hint");
+                    AssertEq(values!.Single(), expectedTrack);
+                    using var doc = System.Text.Json.JsonDocument.Parse(res.Content.ReadAsByteArrayAsync(cts.Token)
+                        .GetAwaiter().GetResult());
+                    return doc.RootElement.GetArrayLength();
+                }
+                CheckCoverage("apicam", "2026-12-05", "1");
+                AssertEq(CheckCoverage("eventcam", "2026-12-05", "0"), 0);
+                AssertEq(CheckCoverage("apicam", "2026-12-04", "0"), 1);
+                Assert(GetJson(http, "/api/events?camera=eventcam&date=2026-12-05")[0]
+                    .GetProperty("hasClip").GetBoolean(), "event-only tile has plain footage");
+                var clip = http.GetByteArrayAsync($"/api/events/{Uri.EscapeDataString(detection.Id)}/clip", cts.Token)
+                    .GetAwaiter().GetResult();
+                AssertEq(Encoding.ASCII.GetString(clip, 4, 4), "ftyp");
+                Assert(!Directory.Exists(Path.Combine(dir, "eventcam", "2026-12-05", "continuous")),
+                    "checking scrub availability creates no tracks");
 
                 // 1) WebCodecs mode -> config + raw AVCC binary frame
                 SendReq("webcodecs", 36000);
@@ -17094,6 +17459,13 @@ public static class SelfTest
                 using (var doc = System.Text.Json.JsonDocument.Parse(gapMsg.Data))
                     AssertEq(doc.RootElement.GetProperty("type").GetString()!, "gap");
 
+                // An older socket client can still ask for the event camera and gets its usual gap.
+                SendReq("mse", 36000, "eventcam");
+                var oldMsg = Recv();
+                AssertEq(oldMsg.Type, System.Net.WebSockets.WebSocketMessageType.Text);
+                using (var doc = System.Text.Json.JsonDocument.Parse(oldMsg.Data))
+                    AssertEq(doc.RootElement.GetProperty("type").GetString()!, "gap");
+
                 ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "done", cts.Token).GetAwaiter().GetResult();
             }
             finally
@@ -17115,14 +17487,15 @@ public static class SelfTest
                 int port = FreeTcpPort();
                 var store = new Recording.EventStore(dir);
                 var recSettings = new Recording.RecordingSettings(dir);
+                var global = new Recording.TimelineScrubSettings(dir, Path.Combine(dir, "config.json"), new NeolinkConfig());
+                Assert(global.TrySet(true), "save the global setting");
                 var cams = new List<Web.WebCameraInfo>();
                 for (int i = 0; i < 40; i++)
                 {
                     var n = $"cam{i:00}";
                     cams.Add(new Web.WebCameraInfo(n,
-                        new List<Web.WebStreamInfo> { new("mainStream", $"/{n}/mainStream", new Streaming.StreamHub(n)) },
+                        new List<Web.WebStreamInfo> { new("subStream", $"/{n}/subStream", new Streaming.StreamHub(n)) },
                         new StubCameraControl(n), PermittedUsers: null));
-                    recSettings.Update(n, events: true, continuous: true, eventTypes: null, setEventTypes: false, scrub: true);
                 }
                 server = Web.WebApi.RunAsync(new Web.WebApiOptions
                 {
@@ -17135,6 +17508,7 @@ public static class SelfTest
                     Events = store,
                     ScrubStore = new Recording.ScrubTrackStore(store),
                     RecordingSettings = recSettings,
+                    TimelineScrubSettings = global,
                     UserStore = new Web.UserStore(dir),
                     Version = "0.0.0-selftest",
                     ConfigPath = Path.Combine(dir, "config.json"),
@@ -17588,10 +17962,12 @@ public static class SelfTest
                 AssertEq(Sees(admin), "both old plain");
 
                 // Saving: not for a camera out of sight, and without cameras it is for all of its own.
-                AssertEq(Save(front, "peek", """["front","back"]""").Status, 404);
-                AssertEq(Save(front, "peek", """["nosuch"]""").Status, 404);
+                var hidden = Save(front, "peek", """["front","back"]""");
+                AssertEq(hidden.Status, 400);
+                AssertEq(Save(front, "peek", """["Front","nosuch"]"""), hidden);
+                AssertEq(Save(Account("retired", new[] { "front", "retired" }), "peek", """["front","retired"]"""), hidden);
                 AssertEq(Save(watch, "peek", """["front"]""").Status, 403);
-                AssertEq(Save(Account("none", Array.Empty<string>()), "peek", null).Status, 404); // it has none to save for
+                AssertEq(Save(Account("none", Array.Empty<string>()), "peek", null), hidden);
                 AssertEq(Save(two, "script", null).Status, 200);
                 AssertEq(Sees(two), "both script");
                 AssertEq(Sees(front), "");
@@ -17993,6 +18369,203 @@ public static class SelfTest
             // A name that answers with a public and a private address.
             var mixed = new Notifications.PushNet { Resolve = (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Parse("8.8.8.8"), System.Net.IPAddress.Parse("10.0.0.1") }) };
             Assert(Fails(() => mixed.VettedAsync("mixed.example", false, CancellationToken.None).GetAwaiter().GetResult()), "one private answer refuses the name");
+        });
+
+        Test("web push: unwritable state, rejected changes, durable session removals and retry", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            var file = Path.Combine(dir, "push.json");
+            var backup = Path.Combine(dir, "before.json");
+            Directory.CreateDirectory(file); // even root cannot replace a directory with this file
+            using var cts = new CancellationTokenSource();
+            Task? server = null;
+            try
+            {
+                var users = new Web.UserStore(dir);
+                var protector = new Notifications.SecretProtector(dir);
+                var net = new Notifications.PushNet
+                {
+                    Resolve = (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Loopback }),
+                    TestPublic = _ => true,
+                };
+                long tick = DateTime.UtcNow.Ticks;
+                var push = new Notifications.PushService(dir, protector, null, net)
+                {
+                    Users = users,
+                    UtcNow = () => new DateTime(Interlocked.Read(ref tick), DateTimeKind.Utc),
+                };
+                Assert(push.Enabled && push.PublicKey.Length > 0, "startup continues with a temporary key");
+                string key = push.PublicKey;
+                Directory.Delete(file);
+                Assert(push.SetSettings(true, false), "a later save persists the key");
+                AssertEq(new Notifications.PushService(dir, protector, null, net).PublicKey, key);
+
+                const string pw = "selftest-password";
+                string Token(string name, bool admin = false) => users.IssueToken(users.Add(name, pw, admin));
+                var admin = Token("admin", admin: true);
+                var logout = Token("logout");
+                var password = Token("password");
+                var deleted = Token("deleted");
+                var byRead = Token("byread");
+                var port = FreeTcpPort();
+                server = Web.WebApi.RunAsync(new Web.WebApiOptions
+                {
+                    BindAddr = "127.0.0.1", Port = port, WebUi = false,
+                    Cameras = Array.Empty<Web.WebCameraInfo>(), Users = new Dictionary<string, string>(), RtspPort = 8654,
+                    UserStore = users, Push = push, Version = "0.0.0-selftest",
+                    ConfigPath = Path.Combine(dir, "config.json"), RestartRequested = () => { },
+                }, cts.Token);
+                using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(10) };
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (true)
+                {
+                    if (server.IsCompleted) server.GetAwaiter().GetResult();
+                    try { GetJson(http, "/api/auth/status"); break; }
+                    catch when (DateTime.UtcNow < deadline) { Thread.Sleep(100); }
+                }
+
+                System.Text.Json.JsonElement Expect(int status, HttpMethod method, string path, string token, string? json = null)
+                {
+                    using var req = new HttpRequestMessage(method, path);
+                    req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                    if (json != null) req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                    using var res = http.Send(req);
+                    string body = res.Content.ReadAsStringAsync().Result;
+                    Assert((int)res.StatusCode == status, $"{method} {path}: expected {status}, got {res.StatusCode}: {body}");
+                    return System.Text.Json.JsonDocument.Parse(body).RootElement;
+                }
+                using var phoneKey = System.Security.Cryptography.ECDiffieHellman.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+                var pub = System.Buffers.Text.Base64Url.EncodeToString(Notifications.WebPush.PublicPoint(phoneKey.ExportParameters(false)));
+                string Body(string endpoint, string name) => $$"""{"endpoint":"https://push.test/{{endpoint}}","p256dh":"{{pub}}","auth":"AAAAAAAAAAAAAAAAAAAAAA","name":"{{name}}"}""";
+                const string devices = "/api/push/devices";
+                const string settings = "/api/admin/push";
+                var kept = Expect(200, HttpMethod.Post, devices, admin, Body("keep", "Before")).GetProperty("id").GetString();
+                var manual = Expect(200, HttpMethod.Post, devices, admin, Body("manual", "Manual")).GetProperty("id").GetString();
+                foreach (var (token, path) in new[] { (logout, "logout"), (password, "password"), (deleted, "deleted"), (byRead, "byread") })
+                    Expect(200, HttpMethod.Post, devices, token, Body(path, path));
+
+                File.Move(file, backup);
+                Directory.CreateDirectory(file);
+                AssertEq(Expect(503, HttpMethod.Put, settings, admin, """{"allowPrivate":true}""").GetProperty("error").GetString(),
+                    Notifications.PushService.NotSaved);
+                var current = Expect(200, HttpMethod.Get, settings, admin);
+                Assert(current.GetProperty("enabled").GetBoolean() && !current.GetProperty("allowPrivate").GetBoolean(), "settings still match disk");
+                AssertEq(Expect(503, HttpMethod.Post, devices, admin, Body("new", "New")).GetProperty("error").GetString(),
+                    Notifications.PushService.NotSaved);
+                Expect(503, HttpMethod.Post, devices, admin, Body("keep", "Changed"));
+                var before = Expect(200, HttpMethod.Get, devices, admin);
+                AssertEq(before.GetArrayLength(), 2);
+                AssertEq(before[0].GetProperty("name").GetString(), "Before");
+                AssertEq(Expect(503, HttpMethod.Delete, $"{devices}/{manual}", admin).GetProperty("error").GetString(),
+                    Notifications.PushService.RemovalNotSaved);
+                Expect(200, HttpMethod.Put, "/api/users/logout/viewer", admin, """{"viewer":true}""");
+                Expect(200, HttpMethod.Post, "/api/auth/logout", logout);
+                Expect(200, HttpMethod.Put, "/api/users/password", admin, """{"password":"replacement-password"}""");
+                Expect(200, HttpMethod.Delete, "/api/users/deleted", admin);
+                Assert(users.RevokeToken(byRead), "another session ended before the apps list");
+                AssertEq(Expect(200, HttpMethod.Get, "/api/apps", admin).GetProperty("phones").GetArrayLength(), 1);
+                AssertEq(Expect(200, HttpMethod.Get, devices, admin)[0].GetProperty("id").GetString(), kept);
+                AssertEq(push.Count, 1);
+
+                var stale = Path.Combine(dir, "restart");
+                Directory.CreateDirectory(stale);
+                File.Copy(backup, Path.Combine(stale, "push.json"));
+                var restarted = new Notifications.PushService(stale, protector, null, net) { Users = new Web.UserStore(dir) };
+                AssertEq(restarted.DevicesOf(null).Count, 2); // only manual removal lacked durable session invalidation
+
+                Directory.Delete(file);
+                File.Move(backup, file);
+                Interlocked.Add(ref tick, TimeSpan.FromMinutes(1).Ticks);
+                Expect(200, HttpMethod.Get, "/api/apps", admin); // retries even with no newly ended sessions
+                var saved = new Notifications.PushService(dir, protector, null, net);
+                AssertEq(saved.Count, 1);
+                AssertEq(saved.DevicesOf(null)[0].Id, kept);
+                AssertEq(saved.DevicesOf(null)[0].Name, "Before");
+
+                // With no removals pending, switching off alone must still be retried.
+                File.Move(file, backup);
+                Directory.CreateDirectory(file);
+                AssertEq(Expect(503, HttpMethod.Put, settings, admin, """{"enabled":false,"allowPrivate":true}""").GetProperty("error").GetString(),
+                    Notifications.PushService.DisableNotSaved);
+                AssertEq(Expect(503, HttpMethod.Put, settings, admin, """{"enabled":true}""").GetProperty("error").GetString(),
+                    Notifications.PushService.NotSaved);
+                current = Expect(200, HttpMethod.Get, settings, admin);
+                Assert(!current.GetProperty("enabled").GetBoolean() && !current.GetProperty("allowPrivate").GetBoolean(),
+                    "turning off applies without a save, but enabling alerts or private addresses does not");
+                Expect(403, HttpMethod.Post, $"{devices}/{kept}/test", admin);
+                Directory.Delete(file);
+                File.Move(backup, file);
+                Assert(new Notifications.PushService(dir, protector, null, net).Enabled, "the old file still has alerts on");
+                Interlocked.Add(ref tick, TimeSpan.FromMinutes(1).Ticks);
+                Expect(200, HttpMethod.Get, settings, admin);
+                Assert(!new Notifications.PushService(dir, protector, null, net).Enabled, "the later save turns alerts off on disk");
+            }
+            finally
+            {
+                cts.Cancel();
+                try { server?.Wait(TimeSpan.FromSeconds(10)); } catch { }
+                try { Directory.Delete(dir, true); } catch { }
+            }
+        });
+
+        Test("web push: only a sustained series of failures removes a device, except 404 or 410", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            using var stub = new PushStub();
+            try
+            {
+                var users = new Web.UserStore(dir);
+                var token = users.IssueToken(users.Add("phoneuser", "selftest-password", admin: true));
+                var session = users.SessionOf(token)!;
+                var net = new Notifications.PushNet
+                {
+                    Resolve = (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Loopback }),
+                    TestPublic = _ => true,
+                    TestCertificate = (_, _, _, _) => true,
+                };
+                var now = DateTime.UtcNow;
+                var push = new Notifications.PushService(dir, null, null, net) { Users = users, UtcNow = () => now };
+                using var phoneKey = System.Security.Cryptography.ECDiffieHellman.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+                var pub = System.Buffers.Text.Base64Url.EncodeToString(Notifications.WebPush.PublicPoint(phoneKey.ExportParameters(false)));
+                string Register(string path)
+                {
+                    var r = new Notifications.PushRegistration($"https://push.test:{stub.Port}{path}", pub, "AAAAAAAAAAAAAAAAAAAAAA", "Phone", null, null);
+                    var (device, status, error) = push.RegisterAsync(session, r, default).GetAwaiter().GetResult();
+                    Assert(status == 200, error ?? "registration failed");
+                    return device!.Id;
+                }
+                void Try(string id, int status) => AssertEq(push.TestAsync(session.User, id, default).GetAwaiter().GetResult().Status, status);
+                var phone = Register("/health");
+                stub.Unavailable = true;
+                Try(phone, 502);
+                now = now.AddDays(2);
+                Try(phone, 502);
+                AssertEq(push.Count, 1);
+                now = now.AddHours(12);
+                Try(phone, 502);
+                stub.Unavailable = false;
+                now = now.AddHours(12);
+                Try(phone, 200);
+                stub.Unavailable = true;
+                Try(phone, 502);
+                now = now.AddHours(12);
+                Try(phone, 502);
+                AssertEq(push.Count, 1);
+                now = now.AddHours(12);
+                Try(phone, 502);
+                AssertEq(push.Count, 0);
+                AssertEq(new Notifications.PushService(dir, null, null, net).Count, 0);
+                foreach (var path in new[] { "/missing", "/gone" })
+                {
+                    Try(Register(path), 502);
+                    AssertEq(push.Count, 0);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
         });
 
         Test("web push: devices, delivery, camera limits, bursts, gone devices, refusals and sign-out", () =>
@@ -18439,11 +19012,11 @@ public static class SelfTest
                         Thread.Sleep(20);
                 }
                 Web.WebCameraInfo Cam(string name, Streaming.StreamHub h) => new(name,
-                    new List<Web.WebStreamInfo> { new("mainStream", $"/{name}/mainStream", h) },
+                    new List<Web.WebStreamInfo> { new("subStream", $"/{name}/subStream", h) },
                     new StubCameraControl(name), PermittedUsers: null);
                 var recSettings = new Recording.RecordingSettings(dir);
-                foreach (var c in new[] { "apicam", "hidecam" })
-                    recSettings.Update(c, events: true, continuous: true, eventTypes: null, setEventTypes: false, scrub: true);
+                var global = new Recording.TimelineScrubSettings(dir, Path.Combine(dir, "config.json"), new NeolinkConfig());
+                Assert(global.TrySet(true), "save the global setting");
                 var users = new Web.UserStore(dir);
                 var boss = users.Add("boss", "secret123", admin: true);
                 var watcher = users.Add("watcher", "secret123", admin: false, viewer: true);
@@ -18460,6 +19033,7 @@ public static class SelfTest
                     Events = store,
                     ScrubStore = scrubStore,
                     RecordingSettings = recSettings,
+                    TimelineScrubSettings = global,
                     UserStore = users,
                     Version = "0.0.0-selftest",
                     ConfigPath = Path.Combine(dir, "config.json"),
@@ -19439,6 +20013,7 @@ public static class SelfTest
         public int Port => ((System.Net.IPEndPoint)_listener.LocalEndpoint).Port;
 
         private readonly bool _hang;
+        public volatile bool Unavailable;
         private readonly CancellationTokenSource _stop = new();
 
         /// <summary>With <paramref name="hang"/>, it reads each request and never answers.</summary>
@@ -19505,7 +20080,9 @@ public static class SelfTest
                     var (status, extra) = path switch
                     {
                         "/gone" => ("410 Gone", ""),
+                        "/missing" => ("404 Not Found", ""),
                         "/moved" => ("301 Moved Permanently", $"Location: https://push.test:{Port}/target\r\n"),
+                        _ when Unavailable => ("503 Service Unavailable", ""),
                         _ => ("201 Created", ""),
                     };
                     await tls.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"));
@@ -19923,6 +20500,73 @@ public static class SelfTest
                     throw new NotSupportedException($"msg {msgId}");
             }
         }
+    }
+
+    /// <summary>A Baichuan session with a status LED (208/209) and a lamp that only msg 288 switches.</summary>
+    private sealed class LampCamera : Protocol.IBcCamera
+    {
+        public int LedCtrl;
+        public string Ir = "auto", StatusLed = "open";
+        public bool Lamp, RefuseLamp, NoTasks;
+        public string ExtraLedState = "";
+        public Action? OnSpotlightProbe;
+        public readonly List<(uint MsgId, System.Xml.Linq.XElement Body)> Sent = new();
+        public byte ChannelId => 0;
+        public Bc.Xml.DeviceInfoXml? DeviceInfo => null;
+        public System.Net.IPAddress? RemoteIp => null;
+        public Task<string> Closed { get; } = new TaskCompletionSource<string>().Task;
+        public Task LoginAsync(string username, string? password, CancellationToken ct, Protocol.BcLoginMode? mode = null) =>
+            Task.CompletedTask;
+        public Task StartVideoAsync(StreamKind stream, ChannelWriter<byte[]> binaryOut, Func<bool>? stallTolerable,
+            CancellationToken ct) => throw new NotSupportedException();
+        public Task PingAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task WatchMotionAsync(Action<MotionPush> onEvent, CancellationToken ct) => throw new NotSupportedException();
+        public Task WatchStatusAsync(Action<StatusPush> onEvent, CancellationToken ct) => throw new NotSupportedException();
+        public Task<byte[]?> SnapAsync(CancellationToken ct) => Task.FromResult<byte[]?>(null);
+        public Task TalkAsync(Bc.Xml.TalkAbilityXml ability, ChannelReader<byte[]> frames, CancellationToken ct) =>
+            throw new NotSupportedException();
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        public Task<BcMessage?> SendCommandAsync(uint msgId, Bc.Xml.BcXmlBody? xml = null, Bc.Xml.ExtensionXml? extension = null,
+            TimeSpan? replyTimeout = null, bool tolerateNoReply = false, CancellationToken ct = default)
+        {
+            var body = xml?.Raw.FirstOrDefault();
+            if (body != null) lock (Sent) Sent.Add((msgId, new System.Xml.Linq.XElement(body)));
+            Task<BcMessage?> Reply(string x) => Task.FromResult<BcMessage?>(new BcMessage
+            {
+                Meta = new BcMeta { MsgId = msgId, ResponseCode = 200 },
+                Xml = Bc.Xml.BcXmlBody.FromRaw(System.Xml.Linq.XElement.Parse(x)),
+            });
+            switch (msgId)
+            {
+                case BcConstants.MsgIdGetSupport:
+                    return Reply($"<Support version=\"1.1\"><item><chnID>0</chnID><ledCtrl>{LedCtrl}</ledCtrl></item></Support>");
+                case BcConstants.MsgIdGetLedStatus:
+                    return Reply("<LedState version=\"1.1\"><channelId>0</channelId><ledVersion>2</ledVersion>" +
+                                 $"<state>{Ir}</state><lightState>{StatusLed}</lightState>{ExtraLedState}</LedState>");
+                case BcConstants.MsgIdSetLedStatus:
+                    Ir = (string)body!.Element("state")!;
+                    StatusLed = (string)body.Element("lightState")!;
+                    return Task.FromResult<BcMessage?>(null);
+                case BcConstants.MsgIdFloodlightTasksGet when !NoTasks:
+                    OnSpotlightProbe?.Invoke();
+                    return Reply("<FloodlightTask version=\"1.1\"><channel>0</channel><enable>0</enable>" +
+                                 "<brightness_cur>80</brightness_cur><brightness_max>100</brightness_max><brightness_min>1</brightness_min></FloodlightTask>");
+                case BcConstants.MsgIdFloodlightManual when !RefuseLamp:
+                    Lamp = (string?)body!.Element("status") == "1";
+                    return Task.FromResult<BcMessage?>(null);
+                default: throw new Protocol.CameraCommandException(msgId, 400);
+            }
+        }
+    }
+
+    /// <summary>A stream source whose session and pushed lamp state are set by the test.</summary>
+    private sealed class LampSource : Streaming.ILiveCameraSource
+    {
+        public Protocol.IBcCamera? Camera;
+        public Streaming.LampState? Lamp { get; set; }
+        public string Name => "lumus";
+        public Protocol.IBcCamera? LiveCamera => Camera;
     }
 
     /// <summary>A stream source whose session is always the given one.</summary>

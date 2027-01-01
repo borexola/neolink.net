@@ -55,7 +55,7 @@ assert_cameras '[
   {"name": "back",  "address": "10.0.0.5", "username": "admin", "always_on": true, "channel_id": 0},
   {"name": "solo",  "address": "10.0.0.9", "username": "admin", "password": "y"}
 ]' "channel_id carried through (incl. explicit 0), absent stays absent"
-jq -e '.bind == "0.0.0.0" and .web_port == 8655' "$work/config.json" > /dev/null \
+jq -e '.bind == "0.0.0.0" and .web_port == 8655 and .bootstrap_instant_timeline_scrubbing == true' "$work/config.json" > /dev/null \
   || fail "first-start template fields missing"
 
 # --- 2. Legacy options (no channel_id anywhere) map cleanly -----------------
@@ -85,6 +85,8 @@ launch "$work/options.json"
 assert_cameras '[
   {"name": "handmade", "address": "10.0.0.3", "username": "admin", "password": "p", "channel_id": 5}
 ]' "empty options list leaves hand-managed cameras alone"
+jq -e 'has("bootstrap_instant_timeline_scrubbing") | not' "$work/config.json" >/dev/null \
+  || fail "an existing add-on config was marked fresh"
 
 # --- 4. Hand-edited (commented, non-JSON) config.json: left byte-identical --
 cat > "$work/config.json" <<'JSON'

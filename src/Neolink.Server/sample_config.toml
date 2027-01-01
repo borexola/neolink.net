@@ -6,6 +6,9 @@ bind = "0.0.0.0"
 # Default port is 8654; uncomment to change it
 # bind_port = 8654
 
+# First run only: defaults instant timeline scrubbing on when there is no previous install state.
+bootstrap_instant_timeline_scrubbing = true
+
 # You can password protect the RTSP server by adding users.
 # If you do not add [[users]] then anyone can connect without credentials.
 # Connect with e.g. rtsp://me:mepass@192.168.1.101:8654/driveway

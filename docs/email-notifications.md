@@ -141,7 +141,10 @@ UnifiedPush app, or Google's push service on an ordinary Android phone.
   straight to the phone's push service. That service sees when a message came
   and from which internet address, but cannot read it.
 - **A device goes** when the session that added it ends (sign-out, password
-  change, account removed) or the push service says it is gone.
+  change, account removed), the push service says it is gone, or attempts keep
+  failing for at least a day with no gap longer than 12 hours.
+  If `push.json` cannot be written, a removal still stops alerts for that run.
+  After a restart, a stale device stays inactive if its session was durably ended.
 - **Server settings, Notifications, Phone alerts** switches alerts off for the
   whole server. Push servers on private networks are refused unless **Allow push
   servers on the local network** is on (for a self-hosted ntfy); loopback and

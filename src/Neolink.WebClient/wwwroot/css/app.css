@@ -5144,6 +5144,11 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
 .update-banner-text { font-size: 12px; color: var(--text); line-height: 1.35; }
 .update-banner a.chip { text-decoration: none; }
 
+/* The mobile app suggestion: a large phone beside the text, the buttons below (long in French) */
+.app-banner { display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: center; }
+.app-banner-icon { font-size: 38px; line-height: 1; }
+.app-banner .sec-banner-actions { grid-column: 1 / -1; }
+
 /* Storage capacity banners: amber = a tier is >= 90% used (dismissible for the
    session), red = a tier is out of space and recording to it has halted. */
 .storage-banner {
@@ -5430,6 +5435,16 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
 /* Sub lines that must stay readable in a narrow card wrap instead of cutting off. */
 .mon-card-sub.wrap { white-space: normal; overflow: visible; }
 
+.mon-apps-toggle {
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+}
+
+.mon-apps-toggle:hover, .mon-apps-toggle[aria-expanded="true"] { border-color: var(--accent); }
+.mon-apps-toggle .mon-card-label, #mon-app-sessions-title { text-transform: uppercase; }
+
 /* Footage by camera: days on disk (solid) and archived (faded) */
 .mon-keep { gap: 8px; padding: 12px 14px; }
 
@@ -5709,6 +5724,20 @@ body.tl-colresizing, body.tl-colresizing * { cursor: col-resize !important; user
     font-size: 11px;
     color: var(--muted);
 }
+
+#mon-app-sessions > .mon-section { margin-top: 18px; }
+.mon-apps-status { margin: 0 2px 18px; }
+
+.mon-apps-list {
+    grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
+    list-style: none;
+    margin-top: 0;
+    padding: 0;
+}
+
+.mon-apps-list .mon-avail-card { gap: 3px; overflow-wrap: anywhere; }
+.mon-apps-list .mon-avail-name { white-space: normal; }
+.mon-apps-meta { font-size: 11px; color: var(--muted); }
 
 /* ------------------------------------------------------------ logs page */
 

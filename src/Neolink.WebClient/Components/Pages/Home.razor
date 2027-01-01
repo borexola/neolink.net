@@ -133,8 +133,9 @@
         }
         else if (AppNoticeShown)
         {
-            <div class="update-banner">
-                <span class="update-banner-text">📱 @T["Try Neolink.NET on your Android phone"]</span>
+            <div class="update-banner app-banner">
+                <span class="app-banner-icon" aria-hidden="true">📱</span>
+                <span class="update-banner-text">@T["Try the Neolink.NET Android app (beta)"]</span>
                 <div class="sec-banner-actions">
                     <a class="chip" href="@_mobileAppUrl" target="_blank" rel="noopener">@T["Get the app"]</a>
                     <button class="icon-btn" title="@T["Dismiss"]" @onclick="DismissAppNoticeAsync">✕</button>
@@ -2389,6 +2390,7 @@
                             <div class="notice">
                                 @T["Recording is off: this server keeps no footage. Switch it on to record detection events (clips, previews and thumbnails) for cameras that report detections. Continuous 24/7 recording stays off until you enable it per camera."]
                             </div>
+                            @TimelineScrubbingToggle
                             <div class="control-row">
                                 <span>@T["Storage path"]</span>
                                 <input class="notif-input" placeholder="/recordings" spellcheck="false"
@@ -2443,6 +2445,7 @@
                                 AdminIntError("recording.maxSegmentSizeMb", 8, 8192))
                             @AdminField(T["Continuous retention (days, blank = event value)"], "recording.continuousRetentionDays", "number",
                                 AdminIntError("recording.continuousRetentionDays", 0, 36500))
+                            @TimelineScrubbingToggle
                             @AdminToggle(T["Delete the oldest footage when a disk runs low"], "recording.deleteOldestWhenFull")
                             <div class="notice small">
                                 @T["When a recording disk runs low on space, the oldest day of footage goes first (24/7 segments before event clips, across all cameras) until there is room again, so recording never stops. Cameras with the Archive switch on have theirs moved to the archive instead. Retention by age still applies. Takes effect after a restart."]
@@ -4567,6 +4570,52 @@
         await RefreshDetectAsync();
     }
 
+    private bool? _timelineScrubbing;
+    private bool _timelineScrubbingBusy;
+    private string? _timelineScrubbingError;
+
+    private RenderFragment TimelineScrubbingToggle => @<text>
+        @if (_timelineScrubbing is { } enabled)
+        {
+            <div class="control-row">
+                <span>@T["Instant timeline scrubbing"] <span class="new-tag">@T["NEW"]</span></span>
+                <button class="chip @(enabled ? "" : "chip-off")" aria-pressed="@(enabled ? "true" : "false")"
+                        disabled="@_timelineScrubbingBusy" @onclick="() => SaveTimelineScrubbingAsync(!enabled)">
+                    @(enabled ? T["on"] : T["off"])</button>
+            </div>
+            <div class="notice small">
+                @T["Applies immediately to cameras with a sub stream. Does not turn on recording or wake sleeping cameras."]
+                @T["Stores one sub-stream keyframe every few seconds in a compact sidecar index for instant frame preview while dragging the Timeline. Uses extra disk space, roughly 0.4 to 0.7 GB per camera per day with a 720p sub stream, and follows continuous retention."]
+            </div>
+        }
+        @if (_timelineScrubbingError != null)
+        {
+            <div class="notice small error">@_timelineScrubbingError</div>
+        }
+    </text>;
+
+    private async Task SaveTimelineScrubbingAsync(bool enabled)
+    {
+        if (_timelineScrubbingBusy) return;
+        _timelineScrubbingBusy = true;
+        _timelineScrubbingError = null;
+        try
+        {
+            var req = ApiRequest(HttpMethod.Put, "/api/admin/timeline-scrubbing");
+            req.Content = JsonContent.Create(new { enabled });
+            using var res = await Http.SendAsync(req);
+            if (res.IsSuccessStatusCode)
+                _timelineScrubbing = (await res.Content.ReadFromJsonAsync<ApiTimelineScrubbing>())?.Enabled
+                    ?? _timelineScrubbing;
+            else if (res.StatusCode == System.Net.HttpStatusCode.InternalServerError)
+                _timelineScrubbingError = T["Could not save. Check that the state directory is writable."];
+            else
+                _timelineScrubbingError = T.F("Could not save: HTTP {0}", (int)res.StatusCode);
+        }
+        catch (Exception ex) { _timelineScrubbingError = T.F("Could not save: {0}", ex.Message); }
+        finally { _timelineScrubbingBusy = false; }
+    }
+
     private async Task SaveClockAsync(bool enabled)
     {
         if (_clock == null || _clockBusy) return;
@@ -6129,7 +6178,7 @@
             req.Content = JsonContent.Create(new { enabled, allowPrivate });
             using var res = await Http.SendAsync(req);
             if (!res.IsSuccessStatusCode)
-                _pushStatus = await ApiErrorAsync(res) ?? T.F("Cannot load settings ({0})", (int)res.StatusCode);
+                _pushStatus = await ApiErrorAsync(res) is { } error ? T[error] : T.F("Save failed ({0})", (int)res.StatusCode);
             using var again = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/admin/push"));
             if (again.IsSuccessStatusCode) _push = await again.Content.ReadFromJsonAsync<ApiPushAdmin>() ?? _push;
         }
@@ -6355,6 +6404,7 @@
         _emg = null; _emgStatus = null; _emgArmConfirm = false; _emgConfig = false; _emgAdvanced = false;
         _detectStatus = null;
         _clock = null; _clockStatus = null;
+        _timelineScrubbing = null; _timelineScrubbingError = null;
         // Non-admins (and open installs) get the Connection tab; the admin-only
         // tabs and their loads are skipped entirely.
         if (!_authAdmin)
@@ -6388,6 +6438,13 @@
                 _clock = await cres.Content.ReadFromJsonAsync<ApiCameraClock>();
         }
         catch { /* the camera clocks section just stays hidden */ }
+        try
+        {
+            using var sres = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/admin/timeline-scrubbing"));
+            if (sres.IsSuccessStatusCode)
+                _timelineScrubbing = (await sres.Content.ReadFromJsonAsync<ApiTimelineScrubbing>())?.Enabled;
+        }
+        catch { /* the scrubbing switch just stays hidden */ }
         try
         {
             using var ares = await Http.SendAsync(ApiRequest(HttpMethod.Get, "/api/admin/ai"));
