@@ -2859,11 +2859,14 @@
                                 <div class="notice small">
                                     @T["In memory samples the snapshots from the live stream instead of reading the clip file while it is still being recorded. Recommended when clips are stored on a NAS, where reading a file mid-write can damage it. Recording itself is untouched either way."]
                                 </div>
+                            }
 
+                            @if (_notif.Enabled || _notif.WebhookEnabled || _push?.Enabled == true)
+                            {
                                 <div class="campanel-divider"></div>
                                 <div class="campanel-subtitle">@T["SERVER ALERTS"]</div>
                                 <div class="notice small">
-                                    @T["Which server conditions are sent, through email, the webhook, or both, as enabled above."]
+                                    @T["Choose which conditions trigger server alerts. Compatible apps can receive these alerts by phone push even when email and webhooks are off. To send server alerts by webhook (including Telegram), turn on email alerts as well."]
                                 </div>
                                 @NotifToggle(T["Storage full / recovered"], _notif.AlertStorage, v => _notif.AlertStorage = v)
                                 @NotifToggle(T["Server overload"], _notif.AlertOverload, v => _notif.AlertOverload = v)
@@ -2873,22 +2876,25 @@
                                 {
                                     <div class="control-row"><span>@T["Camera offline after (minutes)"]</span>
                                         <input class="ret-input" type="number" min="1" max="1440" @bind="_notif.OfflineThresholdMinutes" /></div>
-                                    @* Written out rather than via NotifToggle so the label can carry the badge. *@
-                                    <div class="control-row">
-                                        <span>@T["Attach what the camera last saw"] <span class="new-tag">@T["NEW"]</span></span>
-                                        <button class="chip @(_notif.OfflineAttachSnapshots ? "" : "chip-off")"
-                                                @onclick="() => _notif.OfflineAttachSnapshots = !_notif.OfflineAttachSnapshots">
-                                            @(_notif.OfflineAttachSnapshots ? T["on"] : T["off"])</button>
-                                    </div>
-                                    @if (_notif.OfflineAttachSnapshots)
+                                    @if (_notif.Enabled || _notif.WebhookEnabled)
                                     {
-                                        <div class="notice small">
-                                            @T["When a camera goes offline, its alert carries snapshots from the last detection before it stopped answering, so a cut feed still tells you what was there."]
+                                        @* Written out rather than via NotifToggle so the label can carry the badge. *@
+                                        <div class="control-row">
+                                            <span>@T["Attach what the camera last saw"] <span class="new-tag">@T["NEW"]</span></span>
+                                            <button class="chip @(_notif.OfflineAttachSnapshots ? "" : "chip-off")"
+                                                    @onclick="() => _notif.OfflineAttachSnapshots = !_notif.OfflineAttachSnapshots">
+                                                @(_notif.OfflineAttachSnapshots ? T["on"] : T["off"])</button>
                                         </div>
-                                        <div class="control-row"><span>@T["Images to attach"]</span>
-                                            <input class="ret-input" type="number" min="1" max="10" @bind="_notif.OfflineSnapshotCount" /></div>
-                                        <div class="control-row"><span>@T["Only if the detection was within (minutes, 0 = any)"]</span>
-                                            <input class="ret-input" type="number" min="0" max="10080" @bind="_notif.OfflineSnapshotLookbackMinutes" /></div>
+                                        @if (_notif.OfflineAttachSnapshots)
+                                        {
+                                            <div class="notice small">
+                                                @T["Email and webhook alerts can include snapshots from the last detection before the camera went offline."]
+                                            </div>
+                                            <div class="control-row"><span>@T["Images to attach"]</span>
+                                                <input class="ret-input" type="number" min="1" max="10" @bind="_notif.OfflineSnapshotCount" /></div>
+                                            <div class="control-row"><span>@T["Only if the detection was within (minutes, 0 = any)"]</span>
+                                                <input class="ret-input" type="number" min="0" max="10080" @bind="_notif.OfflineSnapshotLookbackMinutes" /></div>
+                                        }
                                     }
                                     @if (_notif.Cameras.Count > 0)
                                     {
@@ -2919,7 +2925,7 @@
                         {
                             <div class="campanel-section">
                                 <div class="campanel-section-title">@UiIcon.Render("bell", 13) @T["PHONE ALERTS"]</div>
-                                <div class="notice small">@T["Phones and browsers that turn alerts on get one for each new event their account may see. Only what happened is sent, never a picture."]</div>
+                                <div class="notice small">@T["Phones and browsers with alerts turned on receive notifications for events their account can see. Compatible apps can also opt in to the enabled server alerts. Push notifications never include pictures."]</div>
                                 <div class="control-row">
                                     <span>@T["Send phone alerts"]</span>
                                     <button class="chip @(_push.Enabled ? "" : "chip-off")" disabled="@_pushBusy"

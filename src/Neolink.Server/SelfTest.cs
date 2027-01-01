@@ -18665,6 +18665,7 @@ public static class SelfTest
                 Expect(200, "PUT", "/api/users/normal/cameras", admin, """{"cameras":["yard"]}""");
                 var info = Json("/api/push", viewer);
                 Assert(info.GetProperty("enabled").GetBoolean(), "on by default once accounts exist");
+                Assert(info.GetProperty("healthAlerts").GetBoolean(), "health alerts are supported");
                 var vapid = info.GetProperty("vapidPublicKey").GetString()!;
                 AssertEq(Notifications.WebPush.FromBase64Url(vapid)!.Length, 65);
 
@@ -18686,7 +18687,17 @@ public static class SelfTest
                 var watcherId = Register(viewer, "/d/watcher"); // a viewer may have alerts
                 var normalId = Register(normal, "/d/normal");
                 var adminId = Register(admin, "/d/admin", ""","kinds":["vehicle"]""");
-                AssertEq(Register(viewer, "/d/watcher"), watcherId); // the same endpoint again updates it
+                var pushFile = Path.Combine(dir, "push.json");
+                Assert(!File.ReadAllText(pushFile).Contains("healthAlerts", StringComparison.Ordinal), "legacy file has no capability");
+                var legacy = new Notifications.PushService(dir, protector, settings, net) { Users = users };
+                Assert(!legacy.HasHealthDevices, "legacy file defaults to no health alerts");
+                AssertEq(Register(viewer, "/d/watcher", ",\"healthAlerts\":true"), watcherId);
+                Assert(push.DevicesOf("watcher").Single().HealthAlerts, "JSON registration opts in in place");
+                var upgraded = new Notifications.PushService(dir, protector, settings, net) { Users = users };
+                Assert(upgraded.HasHealthDevices && upgraded.DevicesOf("watcher").Single().HealthAlerts, "opt-in survives restart");
+                AssertEq(Register(viewer, "/d/watcher"), watcherId);
+                Assert(!push.HasHealthDevices && !File.ReadAllText(pushFile).Contains("healthAlerts", StringComparison.Ordinal),
+                    "re-registering without the flag opts out");
                 var mine = Json("/api/push/devices", viewer);
                 Assert(mine.GetArrayLength() == 1 && mine[0].GetProperty("id").GetString() == watcherId
                        && mine[0].GetProperty("current").GetBoolean() && mine[0].GetProperty("host").GetString() == "push.test",
@@ -18829,6 +18840,9 @@ public static class SelfTest
                 AssertEq(stub.For("/d/watcher").Count, 4);
                 // Switched off server-wide: nothing goes out, nothing new registers.
                 Expect(200, "PUT", "/api/admin/push", admin, """{"enabled":false}""");
+                var off = Json("/api/push", viewer);
+                Assert(!off.GetProperty("enabled").GetBoolean() && off.GetProperty("healthAlerts").GetBoolean(),
+                    "the runtime switch does not hide health alert support");
                 Thread.Sleep(2100);
                 push.OnEventStarted(Ev("yard~e7", "yard", "person"));
                 Expect(403, "POST", "/api/push/devices", viewer, Body("/off"));
@@ -18915,6 +18929,393 @@ public static class SelfTest
                 try { server?.Wait(TimeSpan.FromSeconds(10)); } catch { }
                 try { Directory.Delete(dir, recursive: true); } catch { }
             }
+        });
+
+        Test("phone recording health ignores out-of-order writer outcomes", () =>
+        {
+            var health = new Recording.RecordingHealth();
+            var oldEvent = health.ObservePhoneWrite("yard", continuous: false);
+            var newEvent = health.ObservePhoneWrite("Yard", continuous: false);
+            newEvent(true);
+            oldEvent(false);
+            Assert(!health.HasUnrecoveredPhoneWriteErrors, "a delayed failure cannot undo newer success");
+
+            var oldSegment = health.ObservePhoneWrite("yard", continuous: true);
+            var newSegment = health.ObservePhoneWrite("yard", continuous: true);
+            newSegment(false);
+            oldSegment(true);
+            health.MarkPhoneWriteSuccess("yard", continuous: false);
+            health.MarkPhoneWriteSuccess("garage", continuous: true);
+            Assert(health.HasUnrecoveredPhoneWriteErrors,
+                "older success or success for another recorder or camera cannot clear the fault");
+            health.MarkPhoneWriteSuccess("yard", continuous: true);
+            Assert(!health.HasUnrecoveredPhoneWriteErrors, "the same recorder's later success clears the fault");
+        });
+
+        Test("event recorder reports async primary write faults and recovers after video closes", () =>
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"neolink-selftest-{Guid.NewGuid():N}");
+            try
+            {
+                var store = new Recording.EventStore(dir);
+                var hub = new Streaming.StreamHub("yard");
+                var preview = new Streaming.StreamHub("yard-sub");
+                byte[] frame = [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0xa0,
+                    0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1, 0x65, 0x80, 0xaa];
+                void Publish(Streaming.StreamHub stream, uint timestamp) =>
+                    stream.PublishVideo(new VideoFrame(VideoCodec.H264, Keyframe: true,
+                        Microseconds: timestamp, UnixTime: null, frame));
+                Publish(hub, 0);
+                hub.SourceStopped(); // retain codec params without seeding a frame
+                Publish(preview, 0);
+                var health = new Recording.RecordingHealth();
+                var recorder = new Recording.EventRecorder("yard", hub, new StubCameraControl("yard"), store,
+                    new Config.RecordingConfig { PostSeconds = 1, MaxClipSeconds = 30 },
+                    new Recording.RecordingSettings(dir), preview, onWriteError: health.MarkWriteError,
+                    phoneWriteHealth: health);
+                using var opened = new System.Collections.Concurrent.BlockingCollection<Recording.EventRecord>();
+                using var closed = new System.Collections.Concurrent.BlockingCollection<Recording.EventRecord>();
+                string Clip(Recording.EventRecord e) => Path.Combine(store.EventDir(e), "clip.mp4");
+                int starts = 0;
+                recorder.EventStarted += e =>
+                {
+                    if (++starts == 1) Directory.CreateDirectory(Clip(e));
+                    opened.Add(e);
+                };
+                recorder.OnEventClosed = closed.Add;
+                var timeout = TimeSpan.FromSeconds(5);
+                using var stop = new CancellationTokenSource();
+                var run = Task.Run(() => recorder.RunAsync(stop.Token));
+                try
+                {
+                    Recording.EventRecord Start()
+                    {
+                        recorder.OnMotion(new Protocol.MotionPush("MD", ["person"], External: true));
+                        if (!opened.TryTake(out var e, timeout)) throw new TimeoutException("event did not open");
+                        return e;
+                    }
+                    Recording.EventRecord Finish()
+                    {
+                        recorder.OnMotion(new Protocol.MotionPush("none", [], External: true));
+                        if (!closed.TryTake(out var e, timeout)) throw new TimeoutException("event did not close");
+                        return e;
+                    }
+                    Assert(SpinWait.SpinUntil(() => hub.SubscriberCount == 1 && preview.SubscriberCount == 1,
+                        timeout), "both recorder pumps subscribed");
+                    Start();
+                    Assert(SpinWait.SpinUntil(() => health.HasUnrecoveredPhoneWriteErrors, timeout),
+                        "real background open failure reaches phone health before the event or pump ends");
+                    Assert(health.CamerasWithRecentErrors(TimeSpan.FromMinutes(2)).Count == 0,
+                        "async event failure does not stamp the legacy startup hook");
+                    Assert(Finish().HasPreview && health.HasUnrecoveredPhoneWriteErrors,
+                        "valid preview cannot clear a primary error");
+                    Start();
+                    Assert(!Finish().HasClip && health.HasUnrecoveredPhoneWriteErrors,
+                        "successfully closed empty clip cannot clear a primary error");
+                    var primary = Clip(Start());
+                    long Length()
+                    {
+                        try
+                        {
+                            using var file = Recording.FootageVault.OpenRead(primary);
+                            return file.Length;
+                        }
+                        catch (IOException) { return 0; }
+                    }
+                    Assert(SpinWait.SpinUntil(() => Length() > 0, timeout), "primary writer opened");
+                    long initLength = Length();
+                    Publish(hub, 33_333);
+                    Publish(hub, 66_666);
+                    Assert(SpinWait.SpinUntil(() => Length() > initLength, timeout), "primary video reached disk");
+                    Assert(health.HasUnrecoveredPhoneWriteErrors, "open clip cannot clear a primary error");
+                    Assert(Finish().HasClip && !health.HasUnrecoveredPhoneWriteErrors,
+                        "the same event recorder recovered after closing a primary clip with video");
+                }
+                finally
+                {
+                    stop.Cancel();
+                    try { run.WaitAsync(timeout).GetAwaiter().GetResult(); }
+                    catch (OperationCanceledException) { }
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { }
+            }
+        });
+
+        Test("phone health: monitor edges, recoveries and reminders without email", () =>
+        {
+            using var rig = new HealthPushRig();
+            var allowed = rig.AddUser("allowed", ["yard", "hall"]);
+            var limited = rig.AddUser("limited", ["hall"]);
+            rig.Register(allowed, "/legacy", health: false);
+            bool full = true, archiveFull = true, archiveReadable = true;
+            int probes = 0, images = 0;
+            var archive = Path.Combine(rig.Dir, "archive");
+            var storage = new Recording.StorageLocations(new Config.RecordingConfig { Path = rig.Dir, ArchivePath = archive }, path =>
+            {
+                probes++;
+                if (path == archive && !archiveReadable) return null;
+                return (20L << 30, (path == archive ? archiveFull : full) ? 0 : 10L << 30);
+            });
+            var stats = new Web.SystemMonitor(rig.Dir, null, () => 0);
+            void AddLoad(double cpu) => stats.AddSample(default(Web.SystemSample) with
+            {
+                CpuPercent = cpu,
+                UnixMs = new DateTimeOffset(rig.Now).ToUnixTimeMilliseconds(),
+            });
+            for (int i = 0; i < 4; i++) AddLoad(95);
+            var writing = new Recording.RecordingHealth();
+            writing.MarkWriteError("hidden");
+            writing.MarkPhoneWriteError("hidden", continuous: false);
+            var cam = new Notifications.CameraHealth("yard", Online: false, Asleep: false);
+            var hall = new Notifications.CameraHealth("hall", Online: false, Asleep: false);
+            var cfg = new Notifications.NotificationSettings
+            {
+                Enabled = false, AlertStorage = true, AlertOverload = true, AlertWriteFailure = true,
+                AlertCameraOffline = true, OfflineThresholdMinutes = 1, OfflineAttachSnapshots = true,
+            };
+            var store = new Notifications.NotificationStore(rig.Dir, rig.Protector);
+            void Save() => store.Save(cfg, null);
+            Save();
+            var monitor = new Notifications.AlertMonitor(new Notifications.Notifier(store, "private-host"),
+                "private-host", storage, stats, () => [cam, hall, new("hidden", false, false)], writing, rig.Push)
+            {
+                UtcNow = () => rig.Now,
+                LastDetectionImages = (_, _) =>
+                {
+                    images++;
+                    return Task.FromResult<IReadOnlyList<Notifications.EmailAttachment>>([]);
+                },
+            };
+            void Tick() => monitor.TickAsync().GetAwaiter().GetResult();
+            Tick();
+            AssertEq(probes, 0);
+            var allowedId = rig.Register(allowed, "/allowed", cameras: ["yard"], kinds: ["vehicle"]);
+            var limitedId = rig.Register(limited, "/limited");
+            Tick();
+            var first = rig.Wait("/allowed", 2);
+            var second = rig.Wait("/limited", 2);
+            AssertEq(first[0].GetProperty("id").GetString(), second[0].GetProperty("id").GetString());
+            AssertEq(first[1].GetProperty("id").GetString(), second[1].GetProperty("id").GetString());
+
+            rig.Now = rig.Now.AddMinutes(1);
+            AddLoad(95);
+            Tick();
+            Tick();
+            rig.WaitResults(allowedId, 4);
+            rig.WaitResults(limitedId, 4);
+            rig.Now = rig.Now.AddHours(6);
+            AssertEq(writing.CamerasWithRecentErrors(TimeSpan.FromMinutes(2), rig.Now).Count, 0);
+            cam = cam with { Online = true, Asleep = true };
+            Tick();
+            rig.Wait("/allowed", 6);
+            rig.Wait("/limited", 7);
+            full = false;
+            archiveReadable = false;
+            cam = cam with { Asleep = false };
+            hall = hall with { Online = true };
+            for (int i = 0; i < 4; i++) AddLoad(10);
+            Tick();
+            rig.Wait("/limited", 8);
+            archiveReadable = true;
+            archiveFull = false;
+            AddLoad(10);
+            writing.MarkPhoneWriteSuccess("hidden", continuous: false);
+            Tick();
+            rig.Wait("/allowed", 9);
+            rig.Wait("/limited", 11);
+
+            cam = cam with { Online = false };
+            Tick();
+            rig.Now = rig.Now.AddMinutes(1);
+            Tick();
+            rig.Wait("/allowed", 10);
+            cfg.OfflineThresholdMinutes = 2;
+            Save();
+            writing.MarkPhoneWriteError("hidden", continuous: true);
+            Tick();
+            AssertEq(rig.Wait("/allowed", 11)[^1].GetProperty("kind").GetString(), "writefail");
+            cam = cam with { Online = true };
+            Tick();
+            rig.Wait("/allowed", 12);
+
+            cam = cam with { Online = false };
+            Tick();
+            rig.Now = rig.Now.AddMinutes(2);
+            Tick();
+            rig.Wait("/allowed", 13);
+            cfg.CameraOfflineOverrides["yard"] = 0;
+            Save();
+            Tick();
+            cfg.CameraOfflineOverrides.Clear();
+            cam = cam with { Online = true };
+            Save();
+            Tick();
+            full = true;
+            Tick(); // The storage alert is a barrier after any wrongly queued camera recovery.
+
+            void Check(string path, params (string Kind, bool Recovery, string? Camera)[] expected)
+            {
+                var payloads = rig.Wait(path, expected.Length);
+                var ids = new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < payloads.Count; i++)
+                {
+                    var p = payloads[i];
+                    AssertEq(p.GetProperty("v").GetInt32(), 1);
+                    AssertEq(p.GetProperty("type").GetString(), "health");
+                    Assert(p.EnumerateObject().All(prop => prop.Name is "v" or "type" or "id" or "kind" or "recovery" or "camera"),
+                        "health payload contains only the wire contract");
+                    var id = p.GetProperty("id").GetString()!;
+                    Assert(id.Length == 32 && id.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') && ids.Add(id),
+                        "each transition and reminder has its own lowercase hex ID");
+                    var hasCamera = p.TryGetProperty("camera", out var property);
+                    AssertEq(hasCamera, expected[i].Camera != null);
+                    var camera = hasCamera ? property.GetString() : null;
+                    AssertEq((p.GetProperty("kind").GetString(), p.GetProperty("recovery").GetBoolean(), camera), expected[i]);
+                }
+                Assert(rig.Stub.For(path).All(r => !r.Headers.ContainsKey("topic")), "the provider cannot collapse health alerts");
+                if (path == "/allowed" && Environment.GetEnvironmentVariable("NEOLINK_HEALTH_PUSH_INTEROP") is { Length: > 0 } dump)
+                    File.WriteAllText(dump, System.Text.Json.JsonSerializer.Serialize(payloads));
+            }
+            Check("/allowed", ("storage", false, null), ("writefail", false, null), ("overload", false, null),
+                ("camera", false, "yard"), ("storage", false, null), ("writefail", false, null),
+                ("storage", true, null), ("overload", true, null), ("writefail", true, null),
+                ("camera", false, "yard"), ("writefail", false, null), ("camera", true, "yard"),
+                ("camera", false, "yard"), ("storage", false, null));
+            Check("/limited", ("storage", false, null), ("writefail", false, null), ("overload", false, null),
+                ("camera", false, "hall"), ("storage", false, null), ("camera", false, "hall"),
+                ("writefail", false, null), ("camera", true, "hall"), ("storage", true, null), ("overload", true, null),
+                ("writefail", true, null), ("writefail", false, null), ("storage", false, null));
+            AssertEq(rig.Stub.For("/legacy").Count, 0);
+            AssertEq(images, 0);
+            Assert(rig.Push.SetSettings(false, null), "turn off phone alerts");
+            var sampled = probes;
+            Tick();
+            AssertEq(probes, sampled);
+        });
+
+        Test("phone health: FIFO queue, bounded backlog and current camera authorization", () =>
+        {
+            using var rig = new HealthPushRig();
+            var session = rig.AddUser("queued");
+            var device = rig.Register(session, "/queued");
+            var unblock = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Stub.BeforeResponse = _ => unblock.Task;
+            var test = rig.Push.TestAsync(session.User, device, default);
+            try
+            {
+                AssertEq(rig.Wait("/queued", 1)[0].GetProperty("type").GetString(), "test");
+                rig.Push.ReportHealth("camera", true, "yard");
+                rig.Push.ReportHealth("camera", false, "yard");
+                rig.Push.ReportHealth("camera", true, "hall");
+                rig.Push.ReportHealth("camera", true, "hidden");
+                for (int i = 0; i < Notifications.PushService.MaxWaitingHealth; i++)
+                    rig.Push.ReportHealth("storage", i % 2 == 0);
+                rig.Push.ReportHealth("writefail", true);
+
+                AssertEq(rig.Register(session, "/queued", cameras: ["yard", "hidden"]), device);
+                Assert(rig.Users.SetCameras(session.User, ["yard", "hall"]), "revoke access to hidden");
+                rig.Push.OnEventStarted(new Recording.EventRecord
+                {
+                    Id = "yard~queue-barrier", Camera = "yard", StartUtc = DateTime.UtcNow, Labels = ["person"],
+                });
+            }
+            finally { unblock.TrySetResult(); }
+            AssertEq(test.GetAwaiter().GetResult().Status, 200);
+            var got = rig.Wait("/queued", Notifications.PushService.MaxWaitingHealth);
+            AssertEq(got[1].GetProperty("camera").GetString(), "yard");
+            AssertEq(got[2].GetProperty("camera").GetString(), "yard");
+            Assert(!got[1].GetProperty("recovery").GetBoolean() && got[2].GetProperty("recovery").GetBoolean(),
+                "the queued problem is followed by its recovery");
+            for (int i = 3; i < got.Count - 1; i++)
+            {
+                AssertEq(got[i].GetProperty("kind").GetString(), "storage");
+                AssertEq(got[i].GetProperty("recovery").GetBoolean(), (i - 3) % 2 != 0);
+            }
+            AssertEq(got[^1].GetProperty("id").GetString(), "yard~queue-barrier");
+            rig.Push.ReportHealth("writefail", true);
+            var retry = rig.Wait("/queued", got.Count + 1)[^1];
+            AssertEq(retry.GetProperty("kind").GetString(), "writefail");
+            Assert(!retry.GetProperty("recovery").GetBoolean(), "queue overflow did not stamp the warning as sent");
+        });
+
+        Test("phone health: eligible devices get their own accepted warning before recovery", () =>
+        {
+            using var rig = new HealthPushRig();
+            var owner = rig.AddUser("eligible");
+            var restricted = rig.AddUser("restricted", ["hall"]);
+            var denied = rig.Register(restricted, "/restricted");
+            var filtered = rig.Register(owner, "/filtered", cameras: ["hall"]);
+            var upgraded = rig.Register(owner, "/upgraded", health: false);
+            var rejected = rig.Register(owner, "/rejected");
+            var accepted = rig.Register(owner, "/accepted");
+            var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Stub.BeforeResponse = path => path == "/rejected" ? hold.Task : Task.CompletedTask;
+            rig.Stub.UnavailablePath = "/rejected";
+            try
+            {
+                rig.Push.ReportHealth("camera", true, "yard");
+                rig.Wait("/rejected", 1);
+                rig.WaitResults(accepted, 1);
+                rig.Push.ReportHealth("camera", false, "yard");
+            }
+            finally { hold.TrySetResult(); }
+            rig.Wait("/accepted", 2);
+            Assert(rig.WaitResults(rejected, 2).All(error => error != null), "provider failure suppresses the queued recovery");
+            AssertEq(rig.Stub.For("/rejected").Count, 1);
+            AssertEq(rig.Stub.For("/restricted").Count, 0);
+            AssertEq(rig.Stub.For("/filtered").Count, 0);
+            AssertEq(rig.Stub.For("/upgraded").Count, 0);
+
+            rig.Push.ReportHealth("camera", true, "yard");
+            rig.WaitResults(rejected, 3);
+            var rejectedWarning = rig.Wait("/rejected", 2)[^1];
+            rig.Stub.UnavailablePath = null;
+            Assert(rig.Users.SetCameras(restricted.User, ["yard"]), "allow the account during the outage");
+            AssertEq(rig.Register(owner, "/filtered", cameras: ["yard"]), filtered);
+            AssertEq(rig.Register(owner, "/upgraded"), upgraded);
+            rig.Now = rig.Now.AddSeconds(30);
+            rig.Push.ReportHealth("camera", true, "yard");
+            var acceptedWarning = rig.Wait("/rejected", 3)[^1];
+            AssertEq(acceptedWarning.GetProperty("id").GetString(), rejectedWarning.GetProperty("id").GetString());
+            AssertEq(rig.Wait("/filtered", 1)[0].GetProperty("id").GetString(), acceptedWarning.GetProperty("id").GetString());
+            Assert(!rig.Wait("/restricted", 1)[0].GetProperty("recovery").GetBoolean(), "newly allowed account starts with a warning");
+            Assert(!rig.Wait("/upgraded", 1)[0].GetProperty("recovery").GetBoolean(), "newly capable device starts with a warning");
+            rig.WaitResults(accepted, 3);
+            rig.WaitResults(denied, 1);
+            rig.Push.ReportHealth("camera", false, "yard");
+            Assert(rig.Wait("/rejected", 4)[^1].GetProperty("recovery").GetBoolean(), "accepted retry allows recovery");
+            Assert(rig.Wait("/accepted", 4)[^1].GetProperty("recovery").GetBoolean(), "no duplicate warning for the healthy device");
+            Assert(rig.Wait("/restricted", 2)[^1].GetProperty("recovery").GetBoolean(), "the newly allowed device gets recovery");
+            Assert(rig.Wait("/filtered", 2)[^1].GetProperty("recovery").GetBoolean(), "the newly filtered device gets recovery");
+            Assert(rig.Wait("/upgraded", 2)[^1].GetProperty("recovery").GetBoolean(), "the upgraded device gets recovery");
+        });
+
+        Test("phone health: devices can receive their first warning after backoff", () =>
+        {
+            using var rig = new HealthPushRig();
+            var owner = rig.AddUser("paused");
+            var paused = rig.Register(owner, "/paused");
+            var unblock = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            rig.Stub.BeforeResponse = _ => unblock.Task;
+            rig.Push.SendTimeout = TimeSpan.FromSeconds(1);
+            try
+            {
+                for (int i = 0; i < 3; i++)
+                    AssertEq(rig.Push.TestAsync(owner.User, paused, default).GetAwaiter().GetResult().Status, 502);
+                Assert(rig.Push.Paused(paused), "three timeouts pause the device");
+                rig.Push.ReportHealth("storage", true);
+                AssertEq(rig.Stub.For("/paused").Count, 3);
+            }
+            finally { unblock.TrySetResult(); }
+            rig.Push.SendTimeout = TimeSpan.FromSeconds(8);
+            rig.Now = rig.Now.AddMinutes(11);
+            rig.Push.ReportHealth("storage", true);
+            var warning = rig.Wait("/paused", 4)[^1];
+            AssertEq(warning.GetProperty("kind").GetString(), "storage");
+            Assert(!warning.GetProperty("recovery").GetBoolean(), "backoff did not stamp the warning as sent");
         });
 
         Test("web push: a stalled host never delays a healthy one, and no camera's alert is lost", () =>
@@ -20001,6 +20402,87 @@ public static class SelfTest
         return (claims.GetProperty("aud").GetString()!, claims.GetProperty("sub").GetString()!, claims.GetProperty("exp").GetInt64());
     }
 
+    private sealed class HealthPushRig : IDisposable
+    {
+        public readonly string Dir = Directory.CreateTempSubdirectory("neolink-health-selftest-").FullName;
+        public readonly PushStub Stub = new();
+        public readonly Notifications.SecretProtector Protector;
+        public readonly Web.UserStore Users;
+        public readonly Notifications.PushService Push;
+        public DateTime Now { get; set; } = DateTime.UtcNow;
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string,
+            System.Collections.Concurrent.ConcurrentQueue<string?>> _results = new();
+        private readonly System.Security.Cryptography.ECDiffieHellman _key =
+            System.Security.Cryptography.ECDiffieHellman.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        private readonly byte[] _auth = System.Security.Cryptography.RandomNumberGenerator.GetBytes(16);
+
+        public HealthPushRig()
+        {
+            Protector = new Notifications.SecretProtector(Dir);
+            Users = new Web.UserStore(Dir);
+            var net = new Notifications.PushNet
+            {
+                Resolve = (_, _) => Task.FromResult(new[] { System.Net.IPAddress.Loopback }),
+                TestPublic = ip => ip.Equals(System.Net.IPAddress.Loopback),
+                TestCertificate = (_, _, _, _) => true,
+            };
+            Push = new Notifications.PushService(Dir, Protector, null, net)
+            {
+                Users = Users,
+                UtcNow = () => Now,
+                Delivered = (device, error) => _results.GetOrAdd(device, _ => new()).Enqueue(error),
+            };
+        }
+
+        public Web.UserStore.SessionRef AddUser(string name, List<string>? cameras = null)
+        {
+            var user = Users.Add(name, "selftest-password", admin: false);
+            Users.SetCameras(name, cameras);
+            return Users.SessionOf(Users.IssueToken(user))!;
+        }
+
+        public string Register(Web.UserStore.SessionRef user, string path, bool health = true,
+            List<string>? cameras = null, List<string>? kinds = null)
+        {
+            var key = Notifications.WebPush.PublicPoint(_key.ExportParameters(false));
+            var req = new Notifications.PushRegistration($"https://push.test:{Stub.Port}{path}",
+                System.Buffers.Text.Base64Url.EncodeToString(key),
+                System.Buffers.Text.Base64Url.EncodeToString(_auth), "Health test", cameras, kinds, health);
+            var (device, status, error) = Push.RegisterAsync(user, req, default).GetAwaiter().GetResult();
+            Assert(status == 200, error ?? "registration failed");
+            return device!.Id;
+        }
+
+        public string?[] WaitResults(string device, int count)
+        {
+            var results = _results.GetOrAdd(device, _ => new());
+            Assert(SpinWait.SpinUntil(() => results.Count >= count, TimeSpan.FromSeconds(15)),
+                $"expected {count} delivery results, got {results.Count}");
+            return results.ToArray();
+        }
+
+        public List<System.Text.Json.JsonElement> Wait(string path, int count)
+        {
+            var until = DateTime.UtcNow.AddSeconds(15);
+            while (Stub.For(path).Count < count && DateTime.UtcNow < until) Thread.Sleep(20);
+            var requests = Stub.For(path);
+            Assert(requests.Count == count, $"expected {count} push requests to {path}, got {requests.Count}");
+            var key = _key.ExportParameters(true);
+            return requests.Select(req =>
+            {
+                using var json = System.Text.Json.JsonDocument.Parse(Notifications.WebPush.Decrypt(req.Body, key, _auth));
+                return json.RootElement.Clone();
+            }).ToList();
+        }
+
+        public void Dispose()
+        {
+            Stub.Dispose();
+            _key.Dispose();
+            try { Directory.Delete(Dir, recursive: true); } catch { }
+        }
+    }
+
     /// <summary>A push service on loopback TLS: keeps every request, answers 201, or 410 at /gone and a redirect at /moved.</summary>
     private sealed class PushStub : IDisposable
     {
@@ -20014,6 +20496,8 @@ public static class SelfTest
 
         private readonly bool _hang;
         public volatile bool Unavailable;
+        public volatile string? UnavailablePath;
+        public Func<string, Task>? BeforeResponse { get; set; }
         private readonly CancellationTokenSource _stop = new();
 
         /// <summary>With <paramref name="hang"/>, it reads each request and never answers.</summary>
@@ -20077,12 +20561,13 @@ public static class SelfTest
                     var path = first[1].Split('?')[0];
                     lock (_got) _got.Add(new Request(first[0], path, headers, all[(end + 4)..need], DateTime.UtcNow));
                     if (_hang) await Task.Delay(Timeout.Infinite, _stop.Token);
+                    if (BeforeResponse != null) await BeforeResponse(path).WaitAsync(_stop.Token);
                     var (status, extra) = path switch
                     {
                         "/gone" => ("410 Gone", ""),
                         "/missing" => ("404 Not Found", ""),
                         "/moved" => ("301 Moved Permanently", $"Location: https://push.test:{Port}/target\r\n"),
-                        _ when Unavailable => ("503 Service Unavailable", ""),
+                        _ when Unavailable || path == UnavailablePath => ("503 Service Unavailable", ""),
                         _ => ("201 Created", ""),
                     };
                     await tls.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"));

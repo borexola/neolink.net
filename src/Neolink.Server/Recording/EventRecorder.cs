@@ -67,7 +67,8 @@ public sealed class EventRecorder
         EventStore store, RecordingConfig cfg, RecordingSettings settings,
         IStreamHub? previewHub = null, IReadOnlyDictionary<string, IStreamHub>? hubsByKind = null,
         Func<bool>? hasRoom = null, Action<string>? onWriteError = null,
-        Neolink.Ai.AiDescriber? ai = null, Func<bool>? prerollWanted = null)
+        Neolink.Ai.AiDescriber? ai = null, Func<bool>? prerollWanted = null,
+        RecordingHealth? phoneWriteHealth = null)
     {
         _prerollWanted = prerollWanted;
         _ai = ai;
@@ -81,6 +82,7 @@ public sealed class EventRecorder
         _settings = settings;
         _hasRoom = hasRoom;
         _onWriteError = onWriteError;
+        _phoneWriteHealth = phoneWriteHealth;
     }
 
     private readonly Func<bool>? _prerollWanted;
@@ -100,6 +102,7 @@ public sealed class EventRecorder
     /// <summary>Free-space guard for the clips tier; null = never blocks.</summary>
     private readonly Func<bool>? _hasRoom;
     private readonly Action<string>? _onWriteError;
+    private readonly RecordingHealth? _phoneWriteHealth;
     private bool _fullLogged;
 
     /// <summary>AI event descriptions (opt-in per camera AND globally); null = feature absent.
@@ -907,7 +910,7 @@ public sealed class EventRecorder
             try
             {
                 _writer = ClipWriter.TryCreate(Path.Combine(_store.EventDir(rec), "clip.mp4"),
-                    _activeRecordHub ?? _hub);
+                    _activeRecordHub ?? _hub, _phoneWriteHealth?.ObservePhoneWrite(_camera, continuous: false));
                 if (_writer == null)
                 {
                     Log.Warn($"{_camera}: stream not ready; event stored without a clip");
@@ -927,6 +930,8 @@ public sealed class EventRecorder
             catch (Exception ex)
             {
                 Log.Warn($"{_camera}: cannot start clip: {ex.Message}");
+                if (ex is IOException or UnauthorizedAccessException)
+                    _phoneWriteHealth?.MarkPhoneWriteError(_camera, continuous: false);
                 _onWriteError?.Invoke(_camera);
                 _writer?.Dispose();
                 _writer = null;

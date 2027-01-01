@@ -752,7 +752,8 @@ foreach (var cam in config.Cameras)
                     onWriteError: recordingHealth.MarkWriteError,
                     ai: aiDescriber,
                     // A generic camera buffers no pre-roll until its ONVIF events are known to work.
-                    prerollWanted: cam.IsGenericRtsp && events != null ? () => events.EverSubscribed : null);
+                    prerollWanted: cam.IsGenericRtsp && events != null ? () => events.EverSubscribed : null,
+                    phoneWriteHealth: recordingHealth);
                 eventEmailer ??= new Neolink.Notifications.EventEmailer(
                     notificationStore, notifier, recordingSettings, eventStore)
                 {
@@ -800,7 +801,8 @@ foreach (var cam in config.Cameras)
                     // recorder's frame demand would hold it awake until it dies.
                     blocked: () => camServices.Any(s => s.SleepFriendly),
                     scrubHub: scrubStream?.Hub,
-                    scrubStore: scrubStore, timelineScrubSettings: timelineScrubSettings);
+                    scrubStore: scrubStore, timelineScrubSettings: timelineScrubSettings,
+                    phoneWriteHealth: recordingHealth);
                 continuousRecorder = continuous;
                 tasks.Add(Task.Run(() => continuous.RunAsync(shutdown.Token)));
             }
@@ -1082,7 +1084,7 @@ var alertMonitor = new Neolink.Notifications.AlertMonitor(
         // "Intentionally offline", a dozing battery camera OR one the user
         // suspended, must not raise a camera-offline alert.
         (c.Asleep?.Invoke() ?? false) || (c.Suspended?.Invoke() ?? false))),
-    recording: recordingHealth);
+    recording: recordingHealth, push: pushService);
 if (eventEmailer != null)
     alertMonitor.LastDetectionImages = eventEmailer.LastDetectionImagesAsync;
 tasks.Add(Task.Run(() => alertMonitor.RunAsync(shutdown.Token)));

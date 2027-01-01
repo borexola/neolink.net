@@ -265,7 +265,11 @@ public sealed class SystemMonitor
             recCams,
             Math.Round(storageRate, 2),
             StorageMetrics.FilesCompleted);
+        AddSample(sample);
+    }
 
+    internal void AddSample(SystemSample sample)
+    {
         lock (_gate)
         {
             _ring[_next] = sample;

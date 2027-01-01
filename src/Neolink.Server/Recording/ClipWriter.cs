@@ -87,14 +87,14 @@ public sealed class ClipWriter : IDisposable
     internal readonly record struct FragmentedScan(byte[] Init, InitLayout Layout,
         List<SampleRec> Samples, int AudioRate, long FragEnd);
 
-    private ClipWriter(string path, VideoCodec codec, byte[] init, int audioRate)
+    private ClipWriter(string path, VideoCodec codec, byte[] init, int audioRate, Action<bool>? onWriteOutcome)
     {
         _path = path;
         _codec = codec;
         _audioRate = audioRate;
         _approxBytes = init.Length; // the init segment is already on its way to disk
         var boxes = FindHeaderBoxes(init);
-        new Thread(() => WriteLoop(init, boxes))
+        new Thread(() => WriteLoop(init, boxes, onWriteOutcome))
         {
             IsBackground = true,
             Name = "clip-writer",
@@ -123,7 +123,9 @@ public sealed class ClipWriter : IDisposable
     public long ApproxBytes => Volatile.Read(ref _approxBytes);
 
     /// <summary>Prepares a clip file; null when codec params are not known yet. Never blocks on disk.</summary>
-    public static ClipWriter? TryCreate(string path, IStreamHub hub)
+    public static ClipWriter? TryCreate(string path, IStreamHub hub) => TryCreate(path, hub, null);
+
+    internal static ClipWriter? TryCreate(string path, IStreamHub hub, Action<bool>? onWriteOutcome)
     {
         var codec = hub.Codec;
         var sps = hub.Sps;
@@ -135,7 +137,7 @@ public sealed class ClipWriter : IDisposable
         var audio = hub.Audio is { IsAac: true, AudioSpecificConfig: not null } a ? a : null;
         var init = FMp4.BuildInit(codec.Value, sps, pps, hub.Vps, hub.Width, hub.Height,
             audio?.AudioSpecificConfig, audio?.SampleRate ?? 0, audio?.Channels ?? 0);
-        return new ClipWriter(path, codec.Value, init, audio?.SampleRate ?? 0);
+        return new ClipWriter(path, codec.Value, init, audio?.SampleRate ?? 0, onWriteOutcome);
     }
 
     /// <summary>
@@ -267,8 +269,21 @@ public sealed class ClipWriter : IDisposable
 
     // ------------------------------------------------------------------ writer thread
 
-    private void WriteLoop(byte[] init, Dictionary<string, List<int>> boxes)
+    private void WriteLoop(byte[] init, Dictionary<string, List<int>> boxes, Action<bool>? onWriteOutcome)
     {
+        void ReportOutcome(bool succeeded)
+        {
+            var callback = onWriteOutcome;
+            onWriteOutcome = null;
+            try { callback?.Invoke(succeeded); }
+            catch (Exception ex) { Log.Warn($"{_path}: recording health callback failed: {ex.Message}"); }
+        }
+
+        void ReportWriteError(Exception error)
+        {
+            if (error is IOException or UnauthorizedAccessException) ReportOutcome(succeeded: false);
+        }
+
         Stream? file = null;
         bool failed = false;
         var syncPoints = new List<(ulong Time, long Offset)>();
@@ -292,6 +307,7 @@ public sealed class ClipWriter : IDisposable
         {
             failed = true;
             _faulted = true;
+            ReportWriteError(ex);
             Log.Warn($"{_path}: cannot create clip file: {ex.Message}");
         }
 
@@ -323,10 +339,12 @@ public sealed class ClipWriter : IDisposable
             {
                 failed = true;
                 _faulted = true;
+                ReportWriteError(ex);
                 Log.Warn($"{_path}: clip write failed: {ex.Message}");
             }
         }
 
+        bool finalized = false;
         _wroteVideo = samples.Any(s => s.Track == 1);
         if (!failed && !_wroteVideo)
         {
@@ -339,16 +357,17 @@ public sealed class ClipWriter : IDisposable
         }
         else if (!failed)
         {
+            bool classicWriteStarted = false;
             try
             {
-                FinalizeClassic(file!, init, samples);
+                FinalizeClassic(file!, init, samples, ref classicWriteStarted);
                 file!.Flush();
                 StorageMetrics.FileCompleted();
+                finalized = true;
             }
             catch (Exception ex)
             {
-                // The file is still a valid fragmented MP4: fall back to the
-                // legacy finalize (duration patch + mfra keyframe index).
+                ReportWriteError(ex);
                 Log.Warn($"{_path}: classic finalize failed ({ex.Message}); keeping fragmented layout");
                 try
                 {
@@ -356,9 +375,12 @@ public sealed class ClipWriter : IDisposable
                     PatchDurations(file!, boxes);
                     file!.Flush();
                     StorageMetrics.FileCompleted();
+                    // A partial classic write can leave a torn tail or header.
+                    finalized = !classicWriteStarted;
                 }
                 catch (Exception ex2)
                 {
+                    ReportWriteError(ex2);
                     Log.Warn($"{_path}: clip finalize failed: {ex2.Message}");
                 }
             }
@@ -373,8 +395,11 @@ public sealed class ClipWriter : IDisposable
             // can throw HERE, and an unhandled exception on this raw thread would
             // take down the whole process.
             _faulted = true;
+            ReportWriteError(ex);
             Log.Warn($"{_path}: closing clip file failed: {ex.Message}");
+            finalized = false;
         }
+        if (finalized) ReportOutcome(succeeded: true);
         _done.TrySetResult();
     }
 
@@ -416,14 +441,17 @@ public sealed class ClipWriter : IDisposable
     /// the cause of minute-long timeline seeks over remote links. A crash
     /// anywhere in here leaves a valid fragmented file behind.
     /// </summary>
-    private void FinalizeClassic(Stream file, byte[] init, List<SampleRec> samples)
+    private void FinalizeClassic(Stream file, byte[] init, List<SampleRec> samples,
+        ref bool classicWriteStarted)
     {
         if (!samples.Any(s => s.Track == 1))
             throw new InvalidOperationException("no video samples");
         var layout = AnalyzeInit(init);
         file.Seek(0, SeekOrigin.End);
         long moovPos = file.Position;
-        file.Write(BuildClassicMoov(init, layout, samples, _audioRate));
+        var moov = BuildClassicMoov(init, layout, samples, _audioRate);
+        classicWriteStarted = true;
+        file.Write(moov);
         CommitFreeSpan(file, layout.MoovOff, moovPos);
     }
 

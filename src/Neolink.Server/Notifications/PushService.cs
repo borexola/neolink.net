@@ -4,6 +4,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Neolink.Recording;
 using Neolink.Web;
 
@@ -22,6 +23,8 @@ public sealed class PushDevice
     public List<string>? Cameras { get; set; }
     /// <summary>Only events with one of these labels alert; null = all.</summary>
     public List<string>? Kinds { get; set; }
+    public bool HealthAlerts { get; init; }
+    internal object HealthRegistration { get; init; } = new();
     /// <summary>The device goes when this session ends (sign-out, password change, account removed, expiry).</summary>
     public required UserStore.SessionRef Session { get; set; }
     public DateTime CreatedUtc { get; init; }
@@ -31,7 +34,7 @@ public sealed class PushDevice
 }
 
 public sealed record PushRegistration(string? Endpoint, string? P256dh, string? Auth, string? Name,
-    List<string>? Cameras, List<string>? Kinds);
+    List<string>? Cameras, List<string>? Kinds, bool HealthAlerts = false);
 
 /// <summary>
 /// Phone alerts by standard Web Push (RFC 8030/8291/8292): any UnifiedPush distributor, an FCM
@@ -55,6 +58,7 @@ public sealed class PushService
     private static readonly TimeSpan MaxFailureGap = TimeSpan.FromHours(12);
     private const int MinFailures = 3;
     private const int PerHost = 2;
+    internal const int MaxWaitingHealth = 64;
     /// <summary>Web Push asks for a contact. This is only text for the push service, used instead of
     /// this server's own web address: nothing is ever sent to this page.</summary>
     private const string Contact = "https://github.com/borexola/neolink.net";
@@ -93,6 +97,8 @@ public sealed class PushService
         public string P256dh { get; set; } = "";
         public List<string>? Cameras { get; set; }
         public List<string>? Kinds { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool HealthAlerts { get; set; }
         public UserStore.SessionRef? Session { get; set; }
         public DateTime CreatedUtc { get; set; }
         public DateTime? LastSentUtc { get; set; }
@@ -106,12 +112,39 @@ public sealed class PushService
         public bool Scheduled;
     }
 
-    /// <summary>A device's delivery: one request at a time, the newest waiting one merged in, paused when it stops answering.</summary>
+    private sealed class HealthCondition(string? camera)
+    {
+        public readonly string? Camera = camera;
+        public bool Cancelled;
+        public HealthIncident? Current;
+    }
+
+    private sealed class HealthIncident(byte[] warning)
+    {
+        public readonly byte[] Warning = warning;
+        public readonly Dictionary<string, HealthDelivery> Devices = new();
+    }
+
+    private sealed class HealthDelivery(HealthCondition condition, object registration)
+    {
+        public readonly HealthCondition Condition = condition;
+        public readonly object Registration = registration;
+        public bool WarningPending;
+        public DateTime? LastAccepted;
+        public byte[]? Reminder;
+    }
+
+    private sealed record HealthPayload(int V, string Type, string Id, string Kind, bool Recovery,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Camera);
+
+    private readonly record struct Message(byte[] Payload, string? Topic, HealthDelivery? Health = null, bool Recovery = false);
+
+    /// <summary>A device's delivery: one request at a time, paused when it stops answering.</summary>
     private sealed class Flight
     {
         public bool Busy;
-        /// <summary>Waiting alerts in arrival order, one per topic (camera): the newest for a camera replaces its older one.</summary>
-        public readonly List<(byte[] Payload, string Topic)> Waiting = new();
+        /// <summary>Arrival order; detections merge per topic, health alerts never merge.</summary>
+        public readonly List<Message> Waiting = new();
         public int Unanswered;
         public int Failures;
         public DateTime FirstFailure, LastFailure;
@@ -134,6 +167,7 @@ public sealed class PushService
     private readonly Dictionary<string, (string Header, DateTimeOffset Renew)> _jwts = new();
     private readonly Dictionary<string, Burst> _bursts = new();
     private readonly Dictionary<string, Flight> _flights = new();
+    private readonly Dictionary<(string Kind, string? Camera), HealthCondition> _health = new();
     private readonly Dictionary<string, SemaphoreSlim> _hosts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HashSet<string>> _seen = new();
     private readonly Dictionary<string, Queue<DateTime>> _actions = new(StringComparer.OrdinalIgnoreCase);
@@ -210,7 +244,8 @@ public sealed class PushService
         return new PushDevice
         {
             Id = f.Id, User = f.User, Name = f.Name, Endpoint = endpoint, P256dh = f.P256dh, Auth = auth,
-            Cameras = f.Cameras, Kinds = f.Kinds, Session = f.Session, CreatedUtc = f.CreatedUtc, LastSentUtc = f.LastSentUtc,
+            Cameras = f.Cameras, Kinds = f.Kinds, HealthAlerts = f.HealthAlerts, Session = f.Session,
+            CreatedUtc = f.CreatedUtc, LastSentUtc = f.LastSentUtc,
         };
     }
 
@@ -228,12 +263,17 @@ public sealed class PushService
             var previous = (_enabled, _allowPrivate);
             _enabled = enabled ?? _enabled;
             _allowPrivate = allowPrivate ?? _allowPrivate;
-            if (TrySaveLocked()) return true;
+            if (TrySaveLocked())
+            {
+                if (!_enabled) CancelHealthLocked(null, null);
+                return true;
+            }
             (_enabled, _allowPrivate) = previous;
             if (enabled == false && _enabled)
             {
                 _enabled = false;
                 _pendingDisable = true;
+                CancelHealthLocked(null, null);
             }
             return false;
         }
@@ -290,16 +330,22 @@ public sealed class PushService
                     return (null, 409, $"this account already has {MaxPerAccount} devices: remove one first");
                 if (_devices.Count >= MaxDevices) return (null, 409, "this server has too many devices");
             }
+            var publicKey = r.P256dh!.TrimEnd('=');
+            var authKey = r.Auth!.TrimEnd('=');
+            var sameHealthRegistration = previous is { HealthAlerts: true } && r.HealthAlerts
+                && previous.Session == session && previous.P256dh == publicKey && previous.Auth == authKey;
             var device = new PushDevice
             {
                 Id = previous?.Id ?? Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant(),
                 User = previous?.User ?? session.User,
                 Endpoint = uri!.AbsoluteUri,
-                P256dh = r.P256dh!.TrimEnd('='),
-                Auth = r.Auth!.TrimEnd('='),
+                P256dh = publicKey,
+                Auth = authKey,
                 Name = name,
                 Cameras = r.Cameras?.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
                 Kinds = kinds,
+                HealthAlerts = r.HealthAlerts,
+                HealthRegistration = sameHealthRegistration ? previous!.HealthRegistration : new object(),
                 Session = session,
                 CreatedUtc = previous?.CreatedUtc ?? DateTime.UtcNow,
                 LastSentUtc = previous?.LastSentUtc,
@@ -368,6 +414,7 @@ public sealed class PushService
     {
         _devices.Remove(d);
         _flights.Remove(d.Id);
+        foreach (var condition in _health.Values) condition.Current?.Devices.Remove(d.Id);
         foreach (var key in _bursts.Keys.Where(k => k.StartsWith(d.Id + "\n", StringComparison.Ordinal)).ToList()) _bursts.Remove(key);
         _pendingRemoval = true;
     }
@@ -377,6 +424,88 @@ public sealed class PushService
     {
         lock (_gate) return _flights.TryGetValue(id, out var f) && f.PausedUntil > UtcNow();
     }
+
+    internal bool HasHealthDevices
+    {
+        get
+        {
+            if (Users is not { Enabled: true } users) return false;
+            lock (_gate) return _enabled && _devices.Any(d => d.HealthAlerts && users.LiveUser(d.Session) != null);
+        }
+    }
+
+    internal void ReportHealth(string kind, bool active, string? camera = null)
+    {
+        if (Users is not { Enabled: true } users) return;
+        lock (_gate)
+        {
+            if (!_enabled) return;
+            var key = (kind, camera);
+            if (!_health.TryGetValue(key, out var condition))
+            {
+                if (!active) return;
+                _health[key] = condition = new HealthCondition(camera);
+            }
+
+            if (!active)
+            {
+                if (condition.Current is not { } current) return;
+                condition.Current = null;
+                var recovery = EncodeHealth(kind, true, camera);
+                foreach (var d in _devices)
+                    if (current.Devices.TryGetValue(d.Id, out var delivery)
+                        && (delivery.WarningPending || delivery.LastAccepted != null)
+                        && delivery.Registration == d.HealthRegistration && CanReceiveHealth(d, users, camera))
+                        QueueLocked(d, new Message(recovery, Topic: null, Health: delivery, Recovery: true));
+                return;
+            }
+
+            var incident = condition.Current ??= new HealthIncident(EncodeHealth(kind, false, camera));
+            var now = UtcNow();
+            byte[]? reminder = null;
+            foreach (var d in _devices)
+            {
+                if (!CanReceiveHealth(d, users, camera)) continue;
+                if (!incident.Devices.TryGetValue(d.Id, out var delivery) || delivery.Registration != d.HealthRegistration)
+                    incident.Devices[d.Id] = delivery = new HealthDelivery(condition, d.HealthRegistration);
+                if (delivery.WarningPending || (delivery.LastAccepted is { } last && now - last < Notifier.RemindEvery))
+                    continue;
+                var payload = delivery.LastAccepted == null ? incident.Warning
+                    : delivery.Reminder ??= reminder ??= EncodeHealth(kind, false, camera);
+                delivery.WarningPending = QueueLocked(d, new Message(payload, Topic: null, Health: delivery));
+            }
+        }
+    }
+
+    internal void CancelHealth(string? kind = null, string? camera = null)
+    {
+        lock (_gate) CancelHealthLocked(kind, camera);
+    }
+
+    private void CancelHealthLocked(string? kind, string? camera)
+    {
+        if (camera != null)
+        {
+            if (_health.Remove((kind!, camera), out var condition)) condition.Cancelled = true;
+            return;
+        }
+        foreach (var key in _health.Keys.Where(k => kind == null || k.Kind == kind).ToArray())
+        {
+            _health[key].Cancelled = true;
+            _health.Remove(key);
+        }
+    }
+
+    private static byte[] EncodeHealth(string kind, bool recovery, string? camera) =>
+        JsonSerializer.SerializeToUtf8Bytes(new HealthPayload(1, "health", Guid.NewGuid().ToString("N"), kind, recovery, camera),
+            JsonSerializerOptions.Web);
+
+    private static bool CanReceiveHealth(PushDevice device, UserStore users, string? camera) =>
+        device.HealthAlerts && users.LiveUser(device.Session) is { } owner && MayReceiveHealthCamera(device, owner, camera);
+
+    private static bool MayReceiveHealthCamera(PushDevice device, UserRecord owner, string? camera) =>
+        camera == null || (owner.MaySee(camera) && (device.Cameras == null
+            || device.Cameras.Contains(camera, StringComparer.OrdinalIgnoreCase)));
 
     // ------------------------------------------------------------------ events
 
@@ -417,7 +546,7 @@ public sealed class PushService
                     if (now - b.Last >= CollapseWindow && !b.Scheduled)
                     {
                         b.Last = now;
-                        QueueLocked(d, EventPayload(rec, labels, 1), rec.Camera);
+                        QueueLocked(d, new Message(EventPayload(rec, labels, 1), rec.Camera));
                         continue;
                     }
                     b.Pending++;
@@ -457,7 +586,7 @@ public sealed class PushService
             var d = _devices.FirstOrDefault(x => x.Id == id);
             if (payload == null || d == null || !_enabled || users?.LiveUser(d.Session) is not { } owner || !owner.MaySee(camera)) return;
             b.Last = DateTime.UtcNow;
-            QueueLocked(d, payload, camera);
+            QueueLocked(d, new Message(payload, camera));
         }
     }
 
@@ -482,33 +611,41 @@ public sealed class PushService
     private string Server => (string.IsNullOrWhiteSpace(ServerName) ? "Neolink.NET server" : ServerName) is var s && s.Length > 64 ? s[..64] : s;
 
     /// <summary>Starts the device's delivery, or leaves the message as the next one when a request is still out.</summary>
-    private void QueueLocked(PushDevice d, byte[] payload, string topic)
+    private bool QueueLocked(PushDevice d, Message message)
     {
         if (!_flights.TryGetValue(d.Id, out var f)) _flights[d.Id] = f = new Flight();
-        if (f.PausedUntil > UtcNow()) return;
+        if (f.PausedUntil > UtcNow()) return false;
         if (f.Busy)
         {
-            int at = f.Waiting.FindIndex(w => w.Topic == topic);
-            if (at >= 0) f.Waiting[at] = (payload, topic); // it carries the count
-            else f.Waiting.Add((payload, topic));
-            return;
+            if (message.Health != null)
+            {
+                if (f.Waiting.Count(w => w.Health != null) >= MaxWaitingHealth) return false;
+                f.Waiting.Add(message);
+                return true;
+            }
+            int at = f.Waiting.FindIndex(w => w.Topic == message.Topic);
+            if (at >= 0) f.Waiting[at] = message; // it carries the count
+            else f.Waiting.Add(message);
+            return true;
         }
         f.Busy = true;
-        _ = Task.Run(() => FlyAsync(d, f, payload, topic));
+        _ = Task.Run(() => FlyAsync(d, f, message));
+        return true;
     }
 
     /// <summary>Sends, then whatever arrived meanwhile; the first result is returned.</summary>
-    private async Task<string?> FlyAsync(PushDevice d, Flight f, byte[] payload, string topic, CancellationToken ct = default)
+    private async Task<string?> FlyAsync(PushDevice d, Flight f, Message message, CancellationToken ct = default)
     {
         string? first = null;
         bool isFirst = true;
         while (true)
         {
             string? error;
-            try { error = await DeliverAsync(d, f, payload, topic, ct).ConfigureAwait(false); }
+            try { error = await DeliverAsync(d, f, message, ct).ConfigureAwait(false); }
             catch (Exception ex)
             {
                 error = "unexpected error";
+                lock (_gate) CompleteHealthWarning(message, now: null);
                 Log.Warn($"Phone alert to device {d.Id} failed: {Log.Flatten(ex)}");
             }
             if (isFirst) (first, isFirst) = (error, false);
@@ -518,16 +655,26 @@ public sealed class PushService
                     && _devices.FirstOrDefault(x => x.Id == d.Id) is { } current)
                 {
                     d = current;
-                    (payload, topic) = f.Waiting[0];
+                    message = f.Waiting[0];
                     f.Waiting.RemoveAt(0);
                     ct = default;
                     continue;
                 }
+                foreach (var abandoned in f.Waiting) CompleteHealthWarning(abandoned, now: null);
                 f.Waiting.Clear();
                 f.Busy = false;
                 return first;
             }
         }
+    }
+
+    private static void CompleteHealthWarning(Message message, DateTime? now)
+    {
+        if (message is not { Health: { } delivery, Recovery: false }) return;
+        delivery.WarningPending = false;
+        if (now == null) return;
+        delivery.LastAccepted = now;
+        delivery.Reminder = null;
     }
 
     // ------------------------------------------------------------------ delivery
@@ -559,7 +706,7 @@ public sealed class PushService
             server = Server,
             time = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
         });
-        var error = await FlyAsync(d, f, payload, "test", ct).ConfigureAwait(false);
+        var error = await FlyAsync(d, f, new Message(payload, "test"), ct).ConfigureAwait(false);
         return error == null ? (200, null) : (502, NotTaken);
     }
 
@@ -567,7 +714,7 @@ public sealed class PushService
     private const string NoLongerActive = "this device is no longer active";
 
     /// <summary>One POST to the push service; null on success, else why not. Keeps the device's health.</summary>
-    private async Task<string?> DeliverAsync(PushDevice d, Flight f, byte[] payload, string topic, CancellationToken ct)
+    private async Task<string?> DeliverAsync(PushDevice d, Flight f, Message message, CancellationToken ct)
     {
         string? error;
         bool unanswered;
@@ -577,7 +724,7 @@ public sealed class PushService
         try
         {
             await _sending.WaitAsync(ct).ConfigureAwait(false);
-            try { (error, unanswered) = await PostAsync(d, payload, topic, ct).ConfigureAwait(false); }
+            try { (error, unanswered) = await PostAsync(d, message, ct).ConfigureAwait(false); }
             finally { _sending.Release(); }
         }
         finally { host.Release(); }
@@ -585,6 +732,7 @@ public sealed class PushService
         var now = UtcNow();
         lock (_gate)
         {
+            CompleteHealthWarning(message, error == null ? now : null);
             // An old delivery result does not apply to a device that has since re-registered.
             if (_devices.Contains(d))
             {
@@ -645,26 +793,29 @@ public sealed class PushService
     }
 
     /// <summary>The error (null = taken), and whether the push service failed to answer at all.</summary>
-    private async Task<(string? Error, bool Unanswered)> PostAsync(PushDevice d, byte[] payload, string topic, CancellationToken ct)
+    private async Task<(string? Error, bool Unanswered)> PostAsync(PushDevice d, Message message, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(SendTimeout);
         try
         {
             if (PushNet.CheckUrl(d.Endpoint, out var uri) is { } bad) return (bad, false);
-            var body = WebPush.Encrypt(payload, WebPush.FromBase64Url(d.P256dh)!, WebPush.FromBase64Url(d.Auth)!);
+            var body = WebPush.Encrypt(message.Payload, WebPush.FromBase64Url(d.P256dh)!, WebPush.FromBase64Url(d.Auth)!);
             using var req = new HttpRequestMessage(HttpMethod.Post, uri) { Content = new ByteArrayContent(body) };
             req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
             req.Content.Headers.ContentEncoding.Add("aes128gcm");
             req.Headers.TryAddWithoutValidation("TTL", TtlSeconds.ToString());
             req.Headers.TryAddWithoutValidation("Urgency", "high");
-            // Same topic: an undelivered alert for this camera is replaced, not stacked.
-            req.Headers.TryAddWithoutValidation("Topic", TopicOf(topic));
+            // Health alerts have no Topic, so the push service cannot merge them.
+            if (message.Topic is { } topic) req.Headers.TryAddWithoutValidation("Topic", TopicOf(topic));
             req.Headers.TryAddWithoutValidation("Authorization", Vapid(uri!));
             Task<HttpResponseMessage> sending;
             lock (_gate)
             {
-                if (!_enabled || !_devices.Contains(d) || Users?.LiveUser(d.Session) == null)
+                if (!_enabled || !_devices.Contains(d) || Users?.LiveUser(d.Session) is not { } owner
+                    || (message.Health is { } health && (!d.HealthAlerts || health.Condition.Cancelled
+                        || health.Registration != d.HealthRegistration || (message.Recovery && health.LastAccepted == null)
+                        || !MayReceiveHealthCamera(d, owner, health.Condition.Camera))))
                     return (NoLongerActive, false);
                 sending = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             }
@@ -772,8 +923,8 @@ public sealed class PushService
                 Id = d.Id, User = d.User, Name = d.Name, Host = d.Host,
                 ProtectedEndpoint = Seal(d.Endpoint), ProtectedAuth = Seal(d.Auth),
                 Endpoint = Plain(d.Endpoint), Auth = Plain(d.Auth),
-                P256dh = d.P256dh, Cameras = d.Cameras, Kinds = d.Kinds, Session = d.Session,
-                CreatedUtc = d.CreatedUtc, LastSentUtc = d.LastSentUtc,
+                P256dh = d.P256dh, Cameras = d.Cameras, Kinds = d.Kinds, HealthAlerts = d.HealthAlerts,
+                Session = d.Session, CreatedUtc = d.CreatedUtc, LastSentUtc = d.LastSentUtc,
             }).ToList(),
         };
         Neolink.Config.PrivateFile.Write(_file, JsonSerializer.Serialize(model, JsonOpts));

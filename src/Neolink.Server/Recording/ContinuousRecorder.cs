@@ -32,6 +32,7 @@ public sealed class ContinuousRecorder
     private readonly long _maxSegmentBytes;
     private readonly Func<bool>? _hasRoom;
     private readonly Action<string>? _onWriteError;
+    private readonly RecordingHealth? _phoneWriteHealth;
     private readonly Func<bool>? _blocked;
     private readonly IStreamHub? _scrubHub;
     private readonly ScrubTrackStore? _scrubStore;
@@ -69,7 +70,7 @@ public sealed class ContinuousRecorder
         Func<bool>? hasRoom = null, Action<string>? onWriteError = null,
         Func<bool>? blocked = null,
         IStreamHub? scrubHub = null, ScrubTrackStore? scrubStore = null,
-        TimelineScrubSettings? timelineScrubSettings = null)
+        TimelineScrubSettings? timelineScrubSettings = null, RecordingHealth? phoneWriteHealth = null)
     {
         _camera = camera;
         _hub = hub;
@@ -80,6 +81,7 @@ public sealed class ContinuousRecorder
         _maxSegmentBytes = (long)cfg.MaxSegmentSizeMb * 1024 * 1024;
         _hasRoom = hasRoom;
         _onWriteError = onWriteError;
+        _phoneWriteHealth = phoneWriteHealth;
         _blocked = blocked;
         _scrubHub = scrubHub;
         _scrubStore = scrubStore;
@@ -337,11 +339,14 @@ public sealed class ContinuousRecorder
                         // Never blocks on disk: the file is opened and written by the
                         // writer's own background thread.
                         path = _store.NewSegmentPath(_camera, LocalNow());
-                        writer = ClipWriter.TryCreate(path, hub);
+                        writer = ClipWriter.TryCreate(path, hub,
+                            _phoneWriteHealth?.ObservePhoneWrite(_camera, continuous: true));
                     }
                     catch (Exception ex)
                     {
                         Log.Warn($"{_camera}: cannot start recording segment: {ex.Message}");
+                        if (ex is IOException or UnauthorizedAccessException)
+                            _phoneWriteHealth?.MarkPhoneWriteError(_camera, continuous: true);
                         _onWriteError?.Invoke(_camera);
                         retryAfter = DateTime.UtcNow + WriteErrorBackoff;
                         continue;

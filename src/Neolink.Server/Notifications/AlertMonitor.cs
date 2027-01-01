@@ -9,13 +9,7 @@ namespace Neolink.Notifications;
 /// <summary>A camera's health as the alert monitor sees it.</summary>
 public readonly record struct CameraHealth(string Name, bool Online, bool Asleep);
 
-/// <summary>
-/// Polls the server's health every 30s and reports each critical condition to the
-/// <see cref="Notifier"/> (which handles edge-detection, de-duplication and email).
-/// Level-triggered and idempotent: it just states the CURRENT truth each tick, so
-/// there is no state to get out of sync. Every tick is wrapped: a probe hiccup
-/// can never stop the loop or touch anything else.
-/// </summary>
+/// <summary>Polls server health and reports problems, recoveries and reminders.</summary>
 public sealed class AlertMonitor
 {
     private static readonly TimeSpan Period = TimeSpan.FromSeconds(30);
@@ -24,6 +18,7 @@ public sealed class AlertMonitor
     private static readonly TimeSpan WriteErrorWindow = TimeSpan.FromMinutes(2);
 
     private readonly Notifier _notifier;
+    private readonly PushService? _push;
     private readonly StorageLocations? _storage;
     private readonly SystemMonitor? _monitor;
     private readonly Func<IEnumerable<CameraHealth>> _cameras;
@@ -31,12 +26,17 @@ public sealed class AlertMonitor
     private readonly Dictionary<string, DateTime> _offlineSince = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, IReadOnlyList<EmailAttachment>> _offlineImages =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _phoneOfflineSince = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<StorageRole> _phoneFullTiers = new();
     private readonly string _server;
+    internal Func<DateTime> UtcNow { get; init; } = () => DateTime.UtcNow;
 
     public AlertMonitor(Notifier notifier, string serverName, StorageLocations? storage,
-        SystemMonitor? monitor, Func<IEnumerable<CameraHealth>> cameras, RecordingHealth? recording)
+        SystemMonitor? monitor, Func<IEnumerable<CameraHealth>> cameras, RecordingHealth? recording,
+        PushService? push = null)
     {
         _notifier = notifier;
+        _push = push;
         _server = string.IsNullOrWhiteSpace(serverName) ? "server" : serverName;
         _storage = storage;
         _monitor = monitor;
@@ -63,20 +63,45 @@ public sealed class AlertMonitor
         }
     }
 
-    private async Task TickAsync()
+    internal async Task TickAsync()
     {
         var cfg = _notifier.Store.Snapshot();
-        if (!cfg.Enabled) return;
+        bool phone = _push?.HasHealthDevices == true;
+        if (!phone) _push?.CancelHealth();
+        if (!phone || !cfg.AlertCameraOffline) _phoneOfflineSince.Clear();
+        if (!phone || !cfg.AlertStorage) _phoneFullTiers.Clear();
+        if (!cfg.Enabled && !phone) return;
 
-        if (cfg.AlertStorage && _storage != null) ReportStorage();
-        if (cfg.AlertOverload && _monitor != null) ReportOverload();
-        if (cfg.AlertCameraOffline) await ReportCamerasAsync(cfg).ConfigureAwait(false);
-        if (cfg.AlertWriteFailure && _recording != null) ReportWriteFailures();
+        if (cfg.AlertStorage && _storage != null) ReportStorage(cfg.Enabled, phone);
+        else if (phone) _push!.CancelHealth("storage");
+        if (cfg.AlertOverload && _monitor != null) ReportOverload(cfg.Enabled, phone);
+        else if (phone) _push!.CancelHealth("overload");
+        if (cfg.AlertCameraOffline) await ReportCamerasAsync(cfg, phone).ConfigureAwait(false);
+        else if (phone) _push!.CancelHealth("camera");
+        if (cfg.AlertWriteFailure && _recording != null) ReportWriteFailures(cfg.Enabled, phone);
+        else if (phone) _push!.CancelHealth("writefail");
     }
 
-    private void ReportStorage()
+    private void ReportStorage(bool legacy, bool phone)
     {
-        var full = _storage!.Sample().FirstOrDefault(s => s.Full);
+        var samples = _storage!.Sample();
+        var full = samples.FirstOrDefault(s => s.Full);
+        if (phone)
+        {
+            if (full != null)
+            {
+                foreach (var tier in samples)
+                    if (tier.Full) _phoneFullTiers.Add(tier.Role);
+                _push!.ReportHealth("storage", active: true);
+            }
+            else if (_phoneFullTiers.Count > 0 && _phoneFullTiers.All(role =>
+                samples.Any(s => s.Role == role && s.Online && s.TotalBytes > 0 && !s.Full)))
+            {
+                _phoneFullTiers.Clear();
+                _push!.ReportHealth("storage", active: false);
+            }
+        }
+        if (!legacy) return;
         _notifier.Report("storage", full != null,
             () => new Alert("storage", false, $"{_server}: storage full",
                 "Recording has stopped: a drive is out of space",
@@ -88,12 +113,14 @@ public sealed class AlertMonitor
                 "A recording drive that had filled up now has free space, and recording has resumed."));
     }
 
-    private void ReportOverload()
+    private void ReportOverload(bool legacy, bool phone)
     {
-        var since = DateTimeOffset.UtcNow.Subtract(OverloadWindow).ToUnixTimeMilliseconds();
+        var since = new DateTimeOffset(UtcNow()).Subtract(OverloadWindow).ToUnixTimeMilliseconds();
         var samples = _monitor!.Since(since);
         double avg = samples.Count > 0 ? samples.Average(s => s.CpuPercent) : 0;
         bool overloaded = samples.Count >= 5 && avg >= OverloadCpuPercent;
+        if (phone && samples.Count >= 5) _push!.ReportHealth("overload", overloaded);
+        if (!legacy) return;
         _notifier.Report("overload", overloaded,
             () => new Alert("overload", false, $"{_server}: sustained high load",
                 "The server has been running at very high CPU",
@@ -104,26 +131,24 @@ public sealed class AlertMonitor
                 "Server load has returned to normal", "CPU usage has dropped back to normal levels."));
     }
 
-    private async Task ReportCamerasAsync(NotificationSettings cfg)
+    private async Task ReportCamerasAsync(NotificationSettings cfg, bool phone)
     {
         // One budget for the whole tick, not per camera: a site with six cameras
         // off the air must not push the storage and overload checks minutes late.
         var deadline = DateTime.UtcNow + ImageFetchBudget;
+        var missing = phone ? new HashSet<string>(_phoneOfflineSince.Keys, StringComparer.OrdinalIgnoreCase) : null;
         foreach (var cam in _cameras())
         {
             int minutes = cfg.OfflineMinutesFor(cam.Name);
-            bool active;
-            if (cam.Asleep || minutes <= 0 || cam.Online)
+            if (phone)
             {
-                // Battery doze is intentional, not an outage; minutes<=0 disables it.
-                _offlineSince.Remove(cam.Name);
-                active = false;
+                missing!.Remove(cam.Name);
+                bool phoneActive = IsOffline(cam, minutes, _phoneOfflineSince);
+                if (cam.Asleep || minutes <= 0) _push!.CancelHealth("camera", cam.Name);
+                else if (phoneActive || cam.Online) _push!.ReportHealth("camera", phoneActive, cam.Name);
             }
-            else
-            {
-                if (!_offlineSince.ContainsKey(cam.Name)) _offlineSince[cam.Name] = DateTime.UtcNow;
-                active = DateTime.UtcNow - _offlineSince[cam.Name] >= TimeSpan.FromMinutes(minutes);
-            }
+            if (!cfg.Enabled) continue;
+            bool active = IsOffline(cam, minutes, _offlineSince);
 
             var name = cam.Name; var min = minutes;
             // What the camera last saw, fetched once per outage (the answer cannot
@@ -164,10 +189,31 @@ public sealed class AlertMonitor
                 () => new Alert($"camera:{name}", true, $"{_server}: {name} is back online",
                     $"Camera \"{name}\" is back online", $"{name} has reconnected and is streaming again.", name));
         }
+        if (missing != null)
+            foreach (var name in missing)
+            {
+                _phoneOfflineSince.Remove(name);
+                _push!.CancelHealth("camera", name);
+            }
     }
 
-    private void ReportWriteFailures()
+    private bool IsOffline(CameraHealth cam, int minutes, Dictionary<string, DateTime> since)
     {
+        if (cam.Asleep || minutes <= 0 || cam.Online)
+        {
+            since.Remove(cam.Name);
+            return false;
+        }
+
+        var now = UtcNow();
+        if (!since.TryGetValue(cam.Name, out var start)) since[cam.Name] = start = now;
+        return now - start >= TimeSpan.FromMinutes(minutes);
+    }
+
+    private void ReportWriteFailures(bool legacy, bool phone)
+    {
+        if (phone) _push!.ReportHealth("writefail", _recording!.HasUnrecoveredPhoneWriteErrors);
+        if (!legacy) return;
         var bad = _recording!.CamerasWithRecentErrors(WriteErrorWindow);
         _notifier.Report("writefail", bad.Count > 0,
             () => new Alert("writefail", false, $"{_server}: recording write errors",

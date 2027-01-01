@@ -42,7 +42,7 @@ public sealed record EmailAttachment(string Name, string ContentType, byte[] Dat
 /// </summary>
 public sealed class Notifier
 {
-    private static readonly TimeSpan RemindEvery = TimeSpan.FromHours(6);
+    internal static readonly TimeSpan RemindEvery = TimeSpan.FromHours(6);
 
     private readonly NotificationStore _store;
     private readonly string _serverName;

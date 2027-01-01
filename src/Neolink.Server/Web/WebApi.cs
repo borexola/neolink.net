@@ -2880,10 +2880,11 @@ public static class WebApi
             UserStore.SessionRef? SessionRefOf(HttpContext ctx) => SessionToken(ctx) is { } t ? userStore.SessionOf(t) : null;
             IResult NoAccounts() => Results.Json(new { error = "authentication disabled" }, statusCode: 404);
 
-            // What a client needs to subscribe: the key it subscribes with, and whether alerts are on.
+            // Subscription key, runtime availability and supported alerts.
             app.MapGet("/api/push", () => Results.Json(new
             {
                 enabled = push.Enabled && userStore.Enabled,
+                healthAlerts = true,
                 vapidPublicKey = push.PublicKey,
                 kinds = CameraRecordingSettings.KnownLabels,
                 maxDevices = Neolink.Notifications.PushService.MaxPerAccount,
